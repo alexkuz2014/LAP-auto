@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/lap-core", "crates/lap-planner"]
+
+[workspace.package]
+edition = "2021"
+version = "0.2.0"
+rust-version = "1.85"
