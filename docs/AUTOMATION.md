@@ -97,3 +97,5 @@ QR/OTP, токены, экраны авторизации Google, файлы AVD
 
 Смежные границы: [проверка источников для пресета сбора](RESOURCE-SOURCES.md), [Android runtime](RUST-RUNTIME.md),
 [multi-AVD](MULTI-RUNTIME.md), [планировщик и архитектура](SAAS-ARCHITECTURE.md).
+
+Библиотека [lap-screen-text](../rust/crates/lap-screen-text/README.md) умеет локально распознать текст в явно выбранной области кадра с уже установленным Tesseract. Это read-only инструмент разработчика: интерфейс игры ему не известен, вывод OCR не разрешает нажатие. В GUI не включён, для обычного запуска LAP-auto Tesseract не нужен.

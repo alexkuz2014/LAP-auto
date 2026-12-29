@@ -109,11 +109,20 @@ try {
 [System.IO.Directory]::CreateDirectory((Join-Path $out 'docs')) | Out-Null
 $binName = [System.IO.Path]::GetFileName($exe)
 Copy-Item -LiteralPath $exe -Destination (Join-Path $out $binName)
-Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $out 'README.md')
-Copy-Item -LiteralPath (Join-Path $repo 'docs/RUST-RUNTIME.md') -Destination (Join-Path $out 'docs/RUST-RUNTIME.md')
-Copy-Item -LiteralPath (Join-Path $repo 'docs/SAAS-ARCHITECTURE.md') -Destination (Join-Path $out 'docs/SAAS-ARCHITECTURE.md')
-Copy-Item -LiteralPath (Join-Path $repo 'docs/MULTI-RUNTIME.md') -Destination (Join-Path $out 'docs/MULTI-RUNTIME.md')
-$files = @($binName, 'README.md', 'docs/RUST-RUNTIME.md', 'docs/SAAS-ARCHITECTURE.md', 'docs/MULTI-RUNTIME.md')
+# Public package docs only. Keep the links introduced by the local lab and
+# evidence matrix working in every native ZIP (Windows and both Linux ABIs).
+$packageDocs = @(
+    'README.md'
+    'docs/RUST-RUNTIME.md'
+    'docs/SAAS-ARCHITECTURE.md'
+    'docs/MULTI-RUNTIME.md'
+    'docs/AUTOMATION.md'
+    'docs/RESOURCE-SOURCES.md'
+)
+foreach ($doc in $packageDocs) {
+    Copy-Item -LiteralPath (Join-Path $repo $doc) -Destination (Join-Path $out $doc)
+}
+$files = @($binName) + $packageDocs
 if ($checker) {
     $checkerName = [IO.Path]::GetFileName($checker)
     Copy-Item -LiteralPath $checker -Destination (Join-Path $out $checkerName)
@@ -128,4 +137,4 @@ $hashLines = foreach ($name in $files | Sort-Object) {
     (($hashLines -join "`n") + "`n"),
     [System.Text.UTF8Encoding]::new($false)
 )
-Write-Host 'Staged native executable, README, runtime and SaaS guides, and SHA256SUMS.'
+Write-Host 'Staged native executables, public runtime and automation guides, resource evidence, and SHA256SUMS.'

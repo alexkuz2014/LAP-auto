@@ -16,7 +16,13 @@ trap 'rm -rf -- "$scratch"' EXIT
 (
     cd -- "$package"
     [[ -z $(find . ! -type d ! -type f -print -quit) ]]
-    for name in SHA256SUMS lap-auto-linux lap-multi-check README.md docs/RUST-RUNTIME.md docs/MULTI-RUNTIME.md; do
+    required=(SHA256SUMS lap-auto-linux lap-multi-check README.md
+        docs/RUST-RUNTIME.md docs/SAAS-ARCHITECTURE.md docs/MULTI-RUNTIME.md
+        docs/AUTOMATION.md docs/RESOURCE-SOURCES.md)
+    printf '%s\n' "${required[@]}" | sort > "$scratch/required-names"
+    find . -type f -printf '%P\n' | sort > "$scratch/actual-names"
+    cmp --silent "$scratch/required-names" "$scratch/actual-names" || { echo 'Unexpected package file list' >&2; exit 1; }
+    for name in "${required[@]}"; do
         [[ -s $name ]] || { echo "Missing required file: $name" >&2; exit 1; }
     done
     find . -type f ! -path './SHA256SUMS' -printf '%P\0' | xargs -0r sha256sum -- | sort > "$scratch/actual"

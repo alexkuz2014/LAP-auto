@@ -8,6 +8,8 @@ on:
       - 'docs/RUST-RUNTIME.md'
       - 'docs/SAAS-ARCHITECTURE.md'
       - 'docs/MULTI-RUNTIME.md'
+      - 'docs/AUTOMATION.md'
+      - 'docs/RESOURCE-SOURCES.md'
       - '.github/workflows/rust-package.yml'
   workflow_dispatch:
 
@@ -105,7 +107,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test core, emulator, planner, Android, tracker, provisioning and local tools
-        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link -p lap-multi-config -p lap-routines -p lap-city-preset --all-targets
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link -p lap-multi-config -p lap-routines -p lap-city-preset -p lap-screen-text --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-linux --all-targets
@@ -123,24 +125,80 @@ jobs:
         shell: pwsh
         run: ./scripts/prepare-package.ps1 -Executable target/${{ matrix.rust_target }}/release/${{ matrix.file }} -OutputDirectory target/packages/${{ matrix.platform }} -MultiChecker target/${{ matrix.rust_target }}/release/${{ matrix.checker_file }}
       - name: Upload downloadable ZIP
+        id: uploaded-package
         uses: actions/upload-artifact@v7
         with:
           name: lap-auto-rust-${{ matrix.platform }}
           path: rust/target/packages/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 30
-      - name: Download the published Linux package into a clean directory
+      - name: Require this upload's artifact ID for Linux readback
         if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.uploaded-package.outputs.artifact-id }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo '::error::No valid uploaded artifact ID.'; exit 1; }
+      # Artifact storage may not list a just-finalized upload immediately.
+      # Retry only the exact immutable ID; never accept an older artifact by name.
+      # Fresh directories also prevent an interrupted extraction from passing.
+      - name: Download the published Linux package by artifact ID
+        id: linux-readback-first
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: lap-auto-rust-${{ matrix.platform }}
-          path: ${{ runner.temp }}/lap-native-readback
+          artifact-ids: ${{ steps.uploaded-package.outputs.artifact-id }}
+          path: ${{ runner.temp }}/lap-native-readback-first
+          digest-mismatch: error
+      - name: Wait for first artifact visibility retry
+        if: runner.os == 'Linux' && steps.linux-readback-first.outcome == 'failure'
+        shell: bash
+        run: sleep 8
+      - name: Retry exact Linux artifact ID
+        id: linux-readback-retry
+        if: runner.os == 'Linux' && steps.linux-readback-first.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.uploaded-package.outputs.artifact-id }}
+          path: ${{ runner.temp }}/lap-native-readback-retry
+          digest-mismatch: error
+      - name: Wait for final artifact visibility retry
+        if: runner.os == 'Linux' && steps.linux-readback-retry.outcome == 'failure'
+        shell: bash
+        run: sleep 20
+      - name: Final exact Linux artifact ID download (must succeed)
+        id: linux-readback-final
+        if: runner.os == 'Linux' && steps.linux-readback-retry.outcome == 'failure'
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.uploaded-package.outputs.artifact-id }}
+          path: ${{ runner.temp }}/lap-native-readback-final
+          digest-mismatch: error
       - name: Verify the downloaded Linux files and run offline release fixtures
         if: runner.os == 'Linux'
         shell: bash
         env:
-          READBACK: ${{ runner.temp }}/lap-native-readback
-        run: bash scripts/smoke-linux-download.sh "$READBACK"
+          FIRST_OUTCOME: ${{ steps.linux-readback-first.outcome }}
+          RETRY_OUTCOME: ${{ steps.linux-readback-retry.outcome }}
+          FINAL_OUTCOME: ${{ steps.linux-readback-final.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$FIRST_OUTCOME" == success ]]; then
+            readback="$RUNNER_TEMP/lap-native-readback-first"
+          elif [[ "$RETRY_OUTCOME" == success ]]; then
+            readback="$RUNNER_TEMP/lap-native-readback-retry"
+          elif [[ "$FINAL_OUTCOME" == success ]]; then
+            readback="$RUNNER_TEMP/lap-native-readback-final"
+          else
+            echo '::error::The exact uploaded artifact could not be downloaded.'
+            exit 1
+          fi
+          bash scripts/smoke-linux-download.sh "$readback"
       # Only save after the full test/build/smoke workflow succeeded. Trim the
       # workspace's own outputs first; keep reusable third-party dependencies.
       - name: Remove workspace artifacts before dependency cache save
