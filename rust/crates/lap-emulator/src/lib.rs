@@ -957,7 +957,9 @@ mod tests {
         fs::write(discovery.path().join("lap-live-fixture.marker"),b"fixture only").unwrap();
         let mut command=Command::new(std::env::current_exe().unwrap());
         command.args(["--ignored","--exact","tests::private_live_process_fixture"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        strict_environment(&mut command,&std::env::current_exe().unwrap(),discovery.path(),None).unwrap();
+        // Match production: Windows canonicalization uses a verbatim path prefix.
+        let root=fs::canonicalize(discovery.path()).unwrap();
+        strict_environment(&mut command,&std::env::current_exe().unwrap(),&root,None).unwrap();
         #[cfg(windows)]
         let child=OwnedChild::WindowsJob(windows_owned::WindowsOwnedChild::spawn(&command,false).unwrap());
         #[cfg(not(windows))]
@@ -969,7 +971,7 @@ mod tests {
     fn visible_manual_login_does_not_require_discovery_but_controls_remain_denied(){
         let mut c=config();c.headless=false;
         let service=ManagedEmulator::new(c).unwrap();let mut owned=fixture_owned(true);
-        let root=owned._discovery.path().to_path_buf();
+        let root=fs::canonicalize(owned._discovery.path()).unwrap();
         let mut stage=Stage::Preflight;
         service.await_startup(&mut owned,&root,&mut stage,Duration::from_millis(5),Duration::from_millis(200)).unwrap();
         assert_eq!(stage,Stage::VisibleStartup);
@@ -990,9 +992,12 @@ mod tests {
 
     #[test]
     fn headless_process_without_private_discovery_never_becomes_ready(){
-        let service=ManagedEmulator::new(config()).unwrap();let mut owned=fixture_owned(false);let root=owned._discovery.path().to_path_buf();
+        let service=ManagedEmulator::new(config()).unwrap();let mut owned=fixture_owned(false);let root=fs::canonicalize(owned._discovery.path()).unwrap();
         let mut stage=Stage::Preflight;
-        assert!(service.await_startup(&mut owned,&root,&mut stage,Duration::from_millis(5),Duration::from_millis(200)).is_err());
+        assert!(find_registration(&root,&service.config).unwrap().is_none());
+        let failure=service.await_startup(&mut owned,&root,&mut stage,Duration::from_millis(5),Duration::from_millis(200)).unwrap_err();
+        assert_eq!(stage,Stage::Discovery);
+        assert!(failure.to_string().contains("did not publish an authenticated private discovery record"));
         assert_eq!(stage,Stage::Discovery);assert!(owned.session.is_none());owned.kill_owned().unwrap();assert!(owned.has_exited().unwrap());
     }
 
