@@ -276,3 +276,34 @@ fn scoped_poller_preserves_identity_ignores_backlog_and_never_uses_extensions() 
     assert_eq!(replies.iter().filter(|(_,r)|r=="device-18:PNG").map(|(u,_)|*u).collect::<Vec<_>>(),[18]);
     assert!(replies.iter().all(|(user,text)|*user!=19 && !text.contains("hidden local diagnostic") && !text.contains("private-code")));
 }
+
+#[test]
+fn leased_extension_displays_only_once_during_lease_and_remains_optional() {
+    struct Leased(Arc<AtomicBool>);
+    impl BotExtension for Leased {
+        fn accepts(&self,name:&str)->bool{name=="/inspectgame"}
+        fn handle(&self,_:i64,_:&str)->Option<String>{panic!("must not drop delivery lease")}
+        fn with_reply(&self,owner:i64,cmd:&str,send:&mut dyn FnMut(&str))->bool{
+            assert_eq!(owner,23);
+            if cmd=="/inspectgame ru"{return true;} // revoked: no reply
+            self.0.store(true,Ordering::SeqCst);send("fixed-status");send("do not send");self.0.store(false,Ordering::SeqCst);true
+        }
+    }
+    struct Sink(Arc<AtomicBool>,Mutex<Vec<String>>);
+    impl Transport for Sink {
+        fn updates(&self,_:Option<i64>,_:u32)->TransportResult<Vec<Update>>{unreachable!()}
+        fn message(&self,chat:i64,text:&str)->TransportResult<()>{
+            assert_eq!(chat,23);assert!(self.0.load(Ordering::SeqCst));self.1.lock().unwrap().push(text.to_owned());Ok(())
+        }
+        fn photo(&self,_:i64,_:Frame,_:Option<&str>)->TransportResult<()>{panic!("no image")}
+    }
+    let hold=Arc::new(AtomicBool::new(false));
+    let hub=crate::ExtensionHub::new(vec![Arc::new(Leased(hold.clone()))]);
+    let tx=Sink(hold,Mutex::new(vec![]));
+    assert!(menu_rows(Some(&hub)).iter().flatten().any(|b|*b=="/inspectgame"));
+    assert!(!menu_rows(None).iter().flatten().any(|b|*b=="/inspectgame"));
+    for c in ["/inspectgame","/inspectgame ru"] {
+        perform(&tx,&FakeControl::default(),23,Command::Extension(c.into()),Some(&hub)).unwrap();
+    }
+    assert_eq!(*tx.1.lock().unwrap(),["fixed-status"]);
+}

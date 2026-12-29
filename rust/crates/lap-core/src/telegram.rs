@@ -37,6 +37,13 @@ pub struct BotConfig {
 pub trait BotExtension: Send + Sync {
     fn handle(&self, owner_id: i64, command: &str) -> Option<String>;
 
+    /// Optional synchronous delivery. Screen-derived replies must remain inside
+    /// the device's privacy lease up to the transport call. Returning true
+    /// without delivering means "recognized, revoked": never fall back or retry.
+    fn with_reply(&self, owner_id:i64, command:&str, deliver:&mut dyn FnMut(&str)) -> bool {
+        if let Some(text)=self.handle(owner_id, command) { deliver(&text); true } else { false }
+    }
+
     /// Existing planner command names. Override explicitly to introduce other
     /// command names; unknown messages are not delivered to extensions.
     fn accepts(&self, command_name: &str) -> bool {
@@ -401,7 +408,7 @@ fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
     // Parameterized operations appear with syntax in help, not as misleading
     // one-touch actions. Every button is an exact supported command.
     if let Some(ext) = extension {
-        for names in [["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice(), ["/reminders", "/reminders_due"].as_slice(), ["/reminders_on", "/reminders_off"].as_slice(), ["/linked", "/linked_tasks", "/linked_resources"].as_slice(), ["/linked_today", "/linked_report", "/linked_audit"].as_slice()] {
+        for names in [["/inspectgame"].as_slice(), ["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice(), ["/reminders", "/reminders_due"].as_slice(), ["/reminders_on", "/reminders_off"].as_slice(), ["/linked", "/linked_tasks", "/linked_resources"].as_slice(), ["/linked_today", "/linked_report", "/linked_audit"].as_slice()] {
             let row = names.iter().copied().filter(|name| ext.accepts(name)).collect::<Vec<_>>();
             if !row.is_empty() { rows.push(row); }
         }
@@ -432,8 +439,13 @@ fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: 
             let head = text.split_ascii_whitespace().next().unwrap_or_default();
             // Authentication and arbitrary input commands are not an extension
             // route, even if a future adapter claims those names.
-            let response = extension.filter(|e| !matches!(head, "/id" | "/login" | "/signin" | "/sign_in" | "/auth" | "/password" | "/token" | "/secret" | "/otp" | "/code" | "/verify" | "/pin" | "/email" | "/pair" | "/type" | "/shell" | "/exec") && e.accepts(head)).and_then(|e| e.handle(chat, &text));
-            transport.message(chat, &response.as_deref().map(limited_status).unwrap_or_else(|| help_text(extension)))
+            let ext = extension.filter(|e| !matches!(head, "/id" | "/login" | "/signin" | "/sign_in" | "/auth" | "/password" | "/token" | "/secret" | "/otp" | "/code" | "/verify" | "/pin" | "/email" | "/pair" | "/type" | "/shell" | "/exec") && e.accepts(head));
+            let mut sent = None;
+            let handled = ext.is_some_and(|ext| ext.with_reply(chat, &text, &mut |reply| {
+                if sent.is_none() { sent = Some(transport.message(chat, &limited_status(reply))); }
+            }));
+            if let Some(result)=sent { result } else if handled { Ok(()) }
+            else { transport.message(chat,&help_text(extension)) }
         },
         Command::Status => match control.status() {
             Ok(text) => transport.message(chat, &limited_status(&text)),

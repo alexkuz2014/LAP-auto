@@ -29,6 +29,14 @@ impl BotExtension for ExtensionHub {
         }
         chosen.handle(owner_id,command)
     }
+    fn with_reply(&self, owner:i64, command:&str, deliver:&mut dyn FnMut(&str))->bool {
+        if owner<=0 || command.len()>512 { return false; }
+        let Some(head)=command.split_ascii_whitespace().next() else { return false; };
+        let mut candidates=self.modules.iter().filter(|module|module.accepts(head));
+        let Some(chosen)=candidates.next() else { return false; };
+        if candidates.next().is_some() { deliver("Команда конфликтует между модулями и не выполнена."); return true; }
+        chosen.with_reply(owner,command,deliver)
+    }
     fn help(&self)->Option<&str> { (!self.help.is_empty()).then_some(self.help.as_str()) }
 }
 
