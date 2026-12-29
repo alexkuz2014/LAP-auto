@@ -1,7 +1,10 @@
-//! Strict registry launch only. Own an actual Windows Job Object from before
+//! Owned Windows emulator launch (single and strict registry). Own an actual Windows Job Object from before
 //! the suspended launcher is resumed. Membership is checked against that exact
 //! retained job, not any job, not a process scan, not a guessed wrapper PID.
 use super::{err, strict_env_name, ControlError};
+use super::launch_diagnostic::Capture;
+use std::sync::Arc;
+use std::os::windows::io::FromRawHandle;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
@@ -12,13 +15,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use winapi::shared::winerror::WAIT_TIMEOUT;
 use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
-use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE, SetHandleInformation};
 use winapi::um::jobapi::IsProcessInJob;
 use winapi::um::jobapi2::{AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject};
 use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
-use winapi::um::processthreadsapi::{CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION};
+use winapi::um::namedpipeapi::CreatePipe;
+use winapi::um::processthreadsapi::{CreateProcessW, GetExitCodeProcess, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION};
 use winapi::um::synchapi::WaitForSingleObject;
-use winapi::um::winbase::{CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW, WAIT_OBJECT_0};
+use winapi::um::winbase::{CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW, WAIT_OBJECT_0, HANDLE_FLAG_INHERIT};
 use winapi::um::winnt::{HANDLE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE};
 
 // WinSDK ProcThreadAttributeValue(ProcThreadAttributeHandleList=2,
@@ -73,7 +77,7 @@ fn command_line(command: &Command) -> Result<Vec<u16>, ControlError> {
     line.push(0);
     Ok(line)
 }
-fn environment_block(command: &Command) -> Result<Vec<u16>, ControlError> {
+fn environment_block(command: &Command, require_explicit_root: bool) -> Result<Vec<u16>, ControlError> {
     let mut values = BTreeMap::<String, OsString>::new();
     // The strict launcher constructs an explicit env_clear allowlist. Reject
     // any unexpected key rather than inherit arbitrary ambient credentials.
@@ -83,7 +87,7 @@ fn environment_block(command: &Command) -> Result<Vec<u16>, ControlError> {
             .ok_or_else(|| err("Unexpected Windows emulator environment variable."))?;
         if values.insert(key.to_ascii_uppercase(), value.to_owned()).is_some() { return Err(err("Ambiguous Windows emulator environment.")); }
     }
-    if !values.contains_key("ANDROID_AVD_HOME") || !values.contains_key("ANDROID_EMULATOR_DISCOVERY_DIR") {
+    if (require_explicit_root && !values.contains_key("ANDROID_AVD_HOME")) || !values.contains_key("ANDROID_EMULATOR_DISCOVERY_DIR") {
         return Err(err("Strict Windows launch requires explicit AVD and discovery paths."));
     }
     let mut block = Vec::new();
@@ -114,7 +118,7 @@ impl HandleAttributes {
             return Err(err("Could not initialize the private Windows handle list."));
         }
         let result = Self { _storage: storage, list };
-        // SAFETY: handles points to the exact inheritable NUL handle array,
+        // SAFETY: handles points to the exact inheritable stdio handle array,
         // retained by the caller through CreateProcessW; no other handles listed.
         if unsafe { UpdateProcThreadAttribute(result.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handles.as_mut_ptr() as _, std::mem::size_of_val(handles), ptr::null_mut(), ptr::null_mut()) } == 0 {
@@ -129,15 +133,16 @@ impl Drop for HandleAttributes {
 
 pub(super) struct WindowsOwnedChild {
     job: OwnedHandle,
-    _launcher: OwnedHandle,
+    launcher: OwnedHandle,
+    pub(super) capture: Arc<Capture>,
 }
 impl WindowsOwnedChild {
-    pub(super) fn spawn(command: &Command) -> Result<Self, ControlError> {
+    pub(super) fn spawn(command: &Command, require_explicit_root:bool) -> Result<Self, ControlError> {
         let executable = Path::new(command.get_program());
         if !executable.is_absolute() { return Err(err("Strict Windows launch requires an absolute SDK executable.")); }
         let application = wide(executable.as_os_str())?;
         let mut line = command_line(command)?;
-        let mut environment = environment_block(command)?;
+        let mut environment = environment_block(command,require_explicit_root)?;
         let current = wide(command.get_current_dir().ok_or_else(|| err("Strict Windows launch requires an explicit working directory."))?.as_os_str())?;
         // SAFETY: CreateJobObjectW returns a non-inherited, unnamed kernel handle.
         let job = OwnedHandle::new(unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) }, "Could not create an owned Windows emulator job.")?;
@@ -154,19 +159,29 @@ impl WindowsOwnedChild {
         // SAFETY: only NUL is opened, read/write shared, in an inheritable handle.
         let nul = OwnedHandle::new(unsafe { CreateFileW(nul_name.as_ptr(), GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, &mut security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, ptr::null_mut()) }, "Could not open private emulator stdio.")?;
-        let mut handles = [nul.0];
+        // Merge stdout and stderr into a single bounded in-memory classifier.
+        // Child inherits only the write half and NUL stdin. The parent's read
+        // handle cannot leak to descendants and block EOF detection.
+        let mut read_handle=ptr::null_mut();let mut write_handle=ptr::null_mut();
+        if unsafe{CreatePipe(&mut read_handle,&mut write_handle,&mut security,0)}==0{return Err(err("Could not create private emulator output pipe."));}
+        let read=OwnedHandle(read_handle);let write=OwnedHandle(write_handle);
+        if unsafe{SetHandleInformation(read.0,HANDLE_FLAG_INHERIT,0)}==0{return Err(err("Could not protect private emulator output reader."));}
+        let read=std::mem::ManuallyDrop::new(read);
+        let file=unsafe{std::fs::File::from_raw_handle(read.0 as _)};
+        let capture=Capture::start(file).map_err(|_|err("Could not start emulator output filter."))?;
+        let mut handles = [nul.0,write.0];
         let attributes = HandleAttributes::handle_list(&mut handles)?;
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = std::mem::size_of_val(&startup) as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = nul.0;
-        startup.StartupInfo.hStdOutput = nul.0;
-        startup.StartupInfo.hStdError = nul.0;
+        startup.StartupInfo.hStdOutput = write.0;
+        startup.StartupInfo.hStdError = write.0;
         startup.lpAttributeList = attributes.list;
         let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: executable path explicit, writable command line, double-NUL
-        // private Unicode environment, explicit cwd, extended startup and NUL
-        // only inherited. CREATE_SUSPENDED prevents worker spawn before job attach.
+        // private Unicode environment, explicit cwd, extended startup and only
+        // NUL plus output pipe handle inherited. CREATE_SUSPENDED prevents worker spawn before job attach.
         if unsafe { CreateProcessW(application.as_ptr(), line.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), 1,
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
             environment.as_mut_ptr() as _, current.as_ptr(), &mut startup.StartupInfo, &mut process) } == 0 {
@@ -189,7 +204,13 @@ impl WindowsOwnedChild {
             return Err(err("Could not resume the owned emulator launcher."));
         }
         drop(primary);
-        Ok(Self { job, _launcher: child })
+        drop(write);
+        Ok(Self { job, launcher: child, capture })
+    }
+    pub(super) fn launcher_exit_code(&self)->Option<i32>{
+        if unsafe{WaitForSingleObject(self.launcher.0,0)}!=WAIT_OBJECT_0{return None;}
+        let mut code=0;
+        if unsafe{GetExitCodeProcess(self.launcher.0,&mut code)}==0{None}else{Some(code as i32)}
     }
     /// Job accounting, not just wrapper exit: QEMU may be a separate worker.
     pub(super) fn is_exited(&self) -> Result<bool, ControlError> {
@@ -262,12 +283,56 @@ mod tests {
         let _ = worker.wait();
     }
     #[test]
+    #[ignore]
+    fn native_job_wrapper_exit_fixture() {
+        let Some(root)=fixture_dir() else{return};
+        let worker=fixture_command(&root,"windows_owned::tests::native_job_worker_fixture").spawn().unwrap();
+        std::fs::write(root.join("worker.pid"),worker.id().to_string()).unwrap();
+        // Simulates the Windows SDK launcher which leaves a GUI/QEMU worker
+        // in the same job. Dropping std Child does not kill its process.
+        std::process::exit(0);
+    }
+    #[test]
+    fn native_job_remains_live_after_wrapper_exit_in_single_mode() {
+        let fixture=tempfile::tempdir().unwrap();let root=std::fs::canonicalize(fixture.path()).unwrap();
+        std::fs::write(root.join("lap-job-fixture.marker"),b"test only").unwrap();
+        let command=fixture_command(&root,"windows_owned::tests::native_job_wrapper_exit_fixture");
+        let child=WindowsOwnedChild::spawn(&command,false).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while child.launcher_exit_code().is_none(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(50));}
+        let pid: u32=std::fs::read_to_string(root.join("worker.pid")).unwrap().parse().unwrap();
+        assert_eq!(child.launcher_exit_code(),Some(0));assert!(!child.is_exited().unwrap());assert!(child.contains_live_pid(pid).unwrap());
+        child.terminate_and_wait(Duration::from_secs(5)).unwrap();assert!(child.is_exited().unwrap());
+    }
+    #[test]
+    #[ignore]
+    fn native_job_early_exit_fixture(){
+        if fixture_dir().is_none(){return;}
+        use std::io::Write;
+        println!("\nERROR | Not enough disk space to run AVD PRIVATE_NAME");
+        eprintln!("PRIVATE-TOKEN fixture stderr");
+        std::io::stdout().flush().unwrap();std::io::stderr().flush().unwrap();std::process::exit(29);
+    }
+    #[test]
+    fn native_job_captures_safe_reason_from_early_exit_without_raw_text(){
+        use super::super::launch_diagnostic::{Stage,StartupDiagnostic};
+        let fixture=tempfile::tempdir().unwrap();let root=std::fs::canonicalize(fixture.path()).unwrap();
+        std::fs::write(root.join("lap-job-fixture.marker"),b"test only").unwrap();
+        let mut command=fixture_command(&root,"windows_owned::tests::native_job_early_exit_fixture");command.arg("--nocapture");
+        let child=WindowsOwnedChild::spawn(&command,false).unwrap();let deadline=Instant::now()+Duration::from_secs(5);
+        while !child.is_exited().unwrap(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(50));}
+        child.capture.wait_for_drain();
+        let diag=StartupDiagnostic::new(Stage::ProcessExit,child.launcher_exit_code(),Some(&child.capture));
+        assert_eq!(diag.code(),"emu_disk_space");assert_eq!(diag.exit_code(),Some(29));
+        assert!(!format!("{diag:?} {}",diag.message()).contains("PRIVATE"));
+    }
+    #[test]
     fn native_job_contains_worker_and_excludes_unrelated_process() {
         let fixture = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(fixture.path()).unwrap();
         std::fs::write(root.join("lap-job-fixture.marker"), b"test only").unwrap();
         let command = fixture_command(&root, "windows_owned::tests::native_job_launcher_fixture");
-        let child = WindowsOwnedChild::spawn(&command).unwrap();
+        let child = WindowsOwnedChild::spawn(&command,true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(root.join("worker.pid")) {
@@ -288,11 +353,11 @@ mod tests {
         assert_eq!(String::from_utf16(&quote_windows_arg(OsStr::new("a\"b")).unwrap()).unwrap(), "\"a\\\"b\"");
         let mut command = Command::new("unused.exe");
         command.env_clear().env("ANDROID_AVD_HOME", "fixture-avd").env("ANDROID_EMULATOR_DISCOVERY_DIR", "fixture-discovery").env("SystemRoot", "fixture-root");
-        let block = String::from_utf16(&environment_block(&command).unwrap()).unwrap();
+        let block = String::from_utf16(&environment_block(&command,true).unwrap()).unwrap();
         assert!(block.ends_with("\0\0"));
         assert!(block.contains("ANDROID_AVD_HOME=fixture-avd\0"));
         command.env("BOT_TOKEN", "FAKE_SECRET");
-        let error = environment_block(&command).unwrap_err();
+        let error = environment_block(&command,true).unwrap_err();
         assert!(!error.to_string().contains("FAKE_SECRET"));
     }
 }

@@ -26,4 +26,4 @@ tokio-stream = { version = "0.1", features = ["net"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["fileapi", "handleapi", "jobapi", "jobapi2", "minwinbase", "processthreadsapi", "synchapi", "winbase", "winnt", "winerror"] }
+winapi = { version = "0.3", features = ["fileapi", "handleapi", "jobapi", "jobapi2", "minwinbase", "namedpipeapi", "processthreadsapi", "synchapi", "winbase", "winnt", "winerror"] }

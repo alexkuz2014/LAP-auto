@@ -9,6 +9,7 @@
 //! check both unauthenticated rejection and authorized status before control.
 //! See AOSP qemu-setup.cpp, emu-master-dev, and android/android-grpc/docs.
 
+#[cfg(not(windows))]
 use command_group::{CommandGroup, GroupChild};
 use lap_session_registry::{BackendFactory, InstanceBackend, LiveBinding, ValidatedInstance};
 use lap_core::{Control, ControlError, ControlKey, Frame};
@@ -28,6 +29,9 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
 mod registry_binding;
+mod launch_diagnostic;
+pub use launch_diagnostic::StartupDiagnostic;
+use launch_diagnostic::Stage;
 #[cfg(windows)]
 mod windows_owned;
 use registry_binding::{RegistryIdentity, StrictEvidence};
@@ -41,6 +45,7 @@ use proto::{Empty, EmulatorStatus, Image, ImageFormat, KeyboardEvent, Touch, Tou
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 8192;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+const VISIBLE_START_GRACE: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REGISTRATION: u64 = 65536;
@@ -89,6 +94,7 @@ pub struct ManagedEmulator {
     resources: Option<EmulatorResources>,
     registry_identity: Option<RegistryIdentity>,
     owned: Mutex<Option<Owned>>,
+    last_startup: Mutex<Option<StartupDiagnostic>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +104,7 @@ struct Session {
 }
 
 enum OwnedChild {
+    #[cfg(not(windows))]
     Group { child: GroupChild, strict: bool },
     #[cfg(windows)]
     WindowsJob(windows_owned::WindowsOwnedChild),
@@ -105,6 +112,7 @@ enum OwnedChild {
 impl OwnedChild {
     fn exited(&mut self) -> Result<bool, ControlError> {
         match self {
+            #[cfg(not(windows))]
             Self::Group { child, strict } => {
                 let leader_exited = child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_some();
                 // For Unix strict mode never assume a reaped leader proves its
@@ -131,13 +139,28 @@ impl OwnedChild {
         match self {
             // On Unix launcher normally execs the QEMU worker. Require exact
             // retained live child; refuse an unverified descendant/PID reuse.
+            #[cfg(not(windows))]
             Self::Group { child, .. } => Ok(child.id() == pid),
             #[cfg(windows)] Self::WindowsJob(child) => child.contains_live_pid(pid),
         }
     }
+    fn startup_diagnostic(&mut self, stage: Stage) -> StartupDiagnostic {
+        #[cfg(windows)]
+        match self { Self::WindowsJob(child) => {
+            if child.is_exited().unwrap_or(false) { child.capture.wait_for_drain(); }
+            StartupDiagnostic::new(stage,child.launcher_exit_code(),Some(&child.capture))
+        }}
+        #[cfg(not(windows))]
+        match self { Self::Group { child, .. } => StartupDiagnostic::new(stage,child.try_wait().ok().flatten().and_then(|s|s.code()),None) }
+    }
+    fn stop_classifying(&self) {
+        #[cfg(windows)]
+        match self { Self::WindowsJob(child) => child.capture.stop_classifying() }
+    }
     fn terminate_and_wait(&mut self) -> Result<(), ControlError> {
         if self.exited()? { return Ok(()); }
         match self {
+            #[cfg(not(windows))]
             Self::Group { child, strict } => {
                 let strict = *strict;
                 if child.kill().is_err() && child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_none() {
@@ -162,6 +185,7 @@ struct Owned {
     session: Option<Session>,
     registry_evidence: Option<StrictEvidence>,
     strict: bool,
+    visible_only: bool,
     exited: bool,
 }
 
@@ -304,6 +328,7 @@ fn avd_list_command(executable: &Path, avd_root: Option<&Path>) -> Command {
     command.arg("-list-avds")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     remove_sensitive_env(&mut command);
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
     if let Some(root) = avd_root { command.env("ANDROID_AVD_HOME", root); }
     command
 }
@@ -370,16 +395,20 @@ fn append_resource_args(command:&mut Command,resources:EmulatorResources) -> Res
     Ok(())
 }
 
-const STRICT_ENV: &[&str] = &["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PATHEXT", "PATH", "USERNAME", "USERDOMAIN", "COMSPEC", "HOME", "USER", "LANG", "LC_ALL", "TZ", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_AVD_HOME", "ANDROID_EMULATOR_DISCOVERY_DIR"];
+const STRICT_ENV: &[&str] = &["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PATHEXT", "PATH", "USERNAME", "USERDOMAIN", "COMSPEC", "HOME", "USER", "LANG", "LC_ALL", "TZ", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_AVD_HOME", "ANDROID_EMULATOR_DISCOVERY_DIR", "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME", "ANDROID_SDK_HOME"];
 fn strict_env_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| STRICT_ENV.contains(&name.to_ascii_uppercase().as_str()))
 }
-fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path, parent: &Path) -> Result<(), ControlError> {
+fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path, parent: Option<&Path>) -> Result<(), ControlError> {
     command.env_clear();
     for (key,value) in std::env::vars_os() {
-        if strict_env_name(&key) && !key.eq_ignore_ascii_case("ANDROID_AVD_HOME") && !key.eq_ignore_ascii_case("ANDROID_EMULATOR_DISCOVERY_DIR") { command.env(key,value); }
+        // Preserve default SDK AVD location variables only for an existing
+        // manually selected SDK without an explicit AVD root.
+        if strict_env_name(&key) && !key.eq_ignore_ascii_case("ANDROID_EMULATOR_DISCOVERY_DIR")
+            && !(parent.is_some() && ["ANDROID_AVD_HOME","ANDROID_USER_HOME","ANDROID_EMULATOR_HOME","ANDROID_SDK_HOME"].iter().any(|name|key.eq_ignore_ascii_case(name))) { command.env(key,value); }
     }
-    command.env("ANDROID_AVD_HOME",parent).env("ANDROID_EMULATOR_DISCOVERY_DIR",discovery);
+    if let Some(parent)=parent { command.env("ANDROID_AVD_HOME",parent); }
+    command.env("ANDROID_EMULATOR_DISCOVERY_DIR",discovery);
     command.current_dir(executable.parent().ok_or_else(|| err("SDK executable has no directory."))?);
     Ok(())
 }
@@ -658,7 +687,7 @@ impl ManagedEmulator {
             return Err(err("An existing SDK emulator path and valid AVD name are required."));
         }
         // Construction does not inspect the host or execute the emulator.
-        Ok(Self { config, resources: None, registry_identity: None, owned: Mutex::new(None) })
+        Ok(Self { config, resources: None, registry_identity: None, owned: Mutex::new(None), last_startup: Mutex::new(None) })
     }
     /// Configure fixed, validated per-AVD resource overrides without any I/O.
     pub fn new_with_resources(config:EmulatorConfig,resources:EmulatorResources)->Result<Self,ControlError>{
@@ -688,12 +717,18 @@ impl ManagedEmulator {
         if !running { *state = None; }
         Ok(running)
     }
+    /// Last failed launch, containing only enum-derived guidance and an optional
+    /// launcher exit code. A new successful launch clears the previous result.
+    pub fn startup_diagnostic(&self) -> Option<StartupDiagnostic> {
+        self.last_startup.lock().ok().and_then(|value|*value)
+    }
     fn lock(&self) -> Result<MutexGuard<'_, Option<Owned>>, ControlError> {
         self.owned.lock().map_err(|_| err("Emulator control state is unavailable."))
     }
     fn session(&self, owned: &mut Option<Owned>) -> Result<Session, ControlError> {
         let owned = owned.as_mut().ok_or_else(|| err("Start the owned emulator first."))?;
         if owned.has_exited()? { return Err(err("The owned emulator has exited.")); }
+        if owned.visible_only {return Err(err("Visible Android is for local sign-in only; gRPC/capture/control is disabled."));}
         let original = owned.session.clone().ok_or_else(|| err("The owned emulator does not have a verified authenticated session."))?;
         if let Some(identity) = &self.registry_identity {
             let root = fs::canonicalize(owned._discovery.path()).map_err(|_| err("Could not resolve the owned registry discovery directory."))?;
@@ -710,11 +745,11 @@ impl ManagedEmulator {
     }
 }
 
-impl Control for ManagedEmulator {
-    fn start(&self) -> Result<(), ControlError> {
+impl ManagedEmulator {
+    fn start_owned(&self, phase:&mut Stage, diagnostic:&mut Option<StartupDiagnostic>) -> Result<(), ControlError> {
         let mut state = self.lock()?;
         if let Some(owned) = state.as_mut() {
-            if !owned.has_exited()? && owned.session.is_some() {
+            if !owned.has_exited()? && (owned.session.is_some() || owned.visible_only) {
                 if self.registry_identity.is_some() { self.session(&mut state)?; }
                 return Ok(());
             }
@@ -732,31 +767,63 @@ impl Control for ManagedEmulator {
         let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
-        if strict { strict_environment(&mut command, &executable, &root, avd_root.as_deref().ok_or_else(|| err("Registry AVD parent is required."))?)?; }
+        // A visible single-instance sign-in is deliberately local-only. It
+        // still requests protected private gRPC defaults, never explicit -grpc;
+        // we do not discover or connect to its endpoint until headless restart.
+        let visible_only = !strict && !self.config.headless;
+        if strict && avd_root.is_none() { return Err(err("Registry AVD parent is required.")); }
+        if strict || cfg!(windows) { strict_environment(&mut command,&executable,&root,avd_root.as_deref())?; }
+        *phase=Stage::Spawn;
+        // Both Windows modes must retain the complete native Job, not only
+        // the launcher handle. CREATE_NO_WINDOW suppresses the console, not
+        // the emulator's GUI; the -no-window flag above controls that.
         #[cfg(windows)]
-        let child = if strict {
-            OwnedChild::WindowsJob(windows_owned::WindowsOwnedChild::spawn(&command)?)
-        } else {
-            OwnedChild::Group { child: command.group().kill_on_drop(true).spawn().map_err(|_| err("Could not launch the configured SDK emulator."))?, strict:false }
-        };
+        let child = OwnedChild::WindowsJob(windows_owned::WindowsOwnedChild::spawn(&command,strict)?);
         #[cfg(not(windows))]
         let child = OwnedChild::Group { child: command.group_spawn().map_err(|_| err("Could not launch the configured SDK emulator."))?, strict };
         // Keep the handle as soon as spawn succeeds. If startup and cleanup
         // both fail, retain ownership so registry cannot falsely release the slot.
-        *state = Some(Owned { child, _discovery: discovery, session: None, registry_evidence: None, strict, exited: false });
+        *state = Some(Owned { child, _discovery: discovery, session: None, registry_evidence: None, strict, visible_only, exited: false });
         let owned = state.as_mut().ok_or_else(|| err("Owned emulator state unavailable."))?;
-        let result = (|| {
-            let deadline = Instant::now() + START_TIMEOUT;
+        let result = self.await_startup(owned,&root,phase,START_TIMEOUT,VISIBLE_START_GRACE);
+        if result.is_err() {
+            // Capture the process's own exit code BEFORE shutdown; otherwise
+            // our cleanup termination code would falsely be reported as cause.
+            if owned.has_exited().unwrap_or(false) { *phase=Stage::ProcessExit; }
+            *diagnostic=Some(owned.child.startup_diagnostic(*phase));
+            owned.session = None;
+            let _ = owned.close();
+            if owned.exited { *state = None; }
+        } else {
+            owned.child.stop_classifying();
+        }
+        result
+    }
+    fn await_startup(&self, owned:&mut Owned, root:&Path, phase:&mut Stage, timeout:Duration, visible_grace:Duration) -> Result<(),ControlError> {
+            *phase=Stage::Discovery;
+            if owned.visible_only {
+                *phase=Stage::VisibleStartup;
+                // No TCP connection, guest command, capture or gRPC capability
+                // verification is needed for an official manual sign-in window.
+                let deadline = Instant::now()+visible_grace;
+                loop {
+                    if owned.has_exited()? { *phase=Stage::ProcessExit; return Err(err("The owned visible emulator exited during startup.")); }
+                    if Instant::now()>=deadline {return Ok(());}
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
-                if owned.has_exited()? { return Err(err("The owned emulator exited before authenticated startup.")); }
+                if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited before authenticated startup.")); }
                 let candidate = if let Some(identity) = &self.registry_identity {
-                    registry_binding::strict_registration(&root, &self.config, identity, |pid| owned.child.owns_advertised_pid(pid))?.map(|(session,evidence)| (session, Some(evidence)))
-                } else { find_registration(&root, &self.config)?.map(|session| (session,None)) };
+                    registry_binding::strict_registration(root, &self.config, identity, |pid| owned.child.owns_advertised_pid(pid))?.map(|(session,evidence)| (session, Some(evidence)))
+                } else { find_registration(root, &self.config)?.map(|session| (session,None)) };
                 if let Some((session,evidence)) = candidate {
+                    *phase=Stage::Auth;
                     run_rpc(session.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
-                    if owned.has_exited()? { return Err(err("The owned emulator exited during authenticated startup.")); }
+                    if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited during authenticated startup.")); }
                     if let Some(ref evidence) = evidence {
-                        if !owned.child.owns_advertised_pid(evidence.pid)? { return Err(err("The owned registry worker exited during authenticated startup.")); }
+                        if !owned.child.owns_advertised_pid(evidence.pid)? { *phase=Stage::ProcessExit;return Err(err("The owned registry worker exited during authenticated startup.")); }
                     }
                     owned.session = Some(session);
                     owned.registry_evidence = evidence;
@@ -765,19 +832,31 @@ impl Control for ManagedEmulator {
                 thread::sleep(Duration::from_millis(200));
             }
             Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))
-        })();
-        if result.is_err() {
-            owned.session = None;
-            let _ = owned.close();
-            if owned.exited { *state = None; }
+    }
+
+}
+
+impl Control for ManagedEmulator {
+    fn start(&self) -> Result<(), ControlError> {
+        let mut phase=Stage::Preflight;
+        let mut diagnostic=None;
+        match self.start_owned(&mut phase,&mut diagnostic) {
+            Ok(()) => {if let Ok(mut last)=self.last_startup.lock(){*last=None;} Ok(())},
+            Err(error) => {
+                let diag=diagnostic.unwrap_or_else(||StartupDiagnostic::new(phase,None,None));
+                if let Ok(mut last)=self.last_startup.lock(){*last=Some(diag);}
+                // Existing internal errors are already static or gRPC code-only.
+                let exit=diag.exit_code().map(|code|format!("; launcher exit {code}")).unwrap_or_default();
+                Err(ControlError::new(format!("{} {} [{}{}]", error.message(),diag.message(),diag.code(),exit)))
+            }
         }
-        result
     }
 
     fn status(&self) -> Result<String, ControlError> {
         let mut state = self.lock()?;
         if state.is_none() { return Ok("stopped".to_string()); }
         if state.as_mut().unwrap().has_exited()? { *state = None; return Ok("stopped".to_string()); }
+        if state.as_ref().is_some_and(|owned|owned.visible_only){return Ok("visible".into());}
         let session = self.session(&mut state)?;
         let status = run_rpc(session, |mut rpc| async move { rpc.status().await })?;
         Ok(if status.booted { "ready" } else { "booting" }.to_string())
@@ -807,6 +886,15 @@ impl Control for ManagedEmulator {
     fn stop(&self) -> Result<(), ControlError> {
         let mut state = self.lock()?;
         if state.is_none() { return Ok(()); }
+        // A visible sign-in intentionally has no authenticated control session.
+        // Force-killing it on a normal mode switch can lose recently saved Google
+        // sign-in state. The user must close the official window normally first;
+        // only a proved-empty owned job may be released/replaced. Drop still
+        // retains kill-on-close ownership for unexpected application exit.
+        if let Some(owned)=state.as_mut().filter(|owned|owned.visible_only) {
+            if owned.has_exited()? { *state=None;return Ok(()); }
+            return Err(err("Закройте официальное окно Android обычным способом, дождитесь его завершения и нажмите повторно. Принудительное завершение может потерять данные входа."));
+        }
         // Strict graceful shutdown is permitted only with a freshly verified
         // owned binding; otherwise terminate the retained child/job directly.
         if self.registry_identity.is_some() && self.session(&mut state).is_err() {
@@ -854,6 +942,66 @@ mod tests {
     }
     fn image(rotation: Option<i32>) -> Image {
         Image { image: png(480,854), format: Some(ImageFormat { format:0, width:480, height:854, rotation:rotation.map(|rotation| proto::Rotation { rotation }), ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    #[ignore]
+    fn private_live_process_fixture(){
+        let Some(root)=std::env::var_os("ANDROID_EMULATOR_DISCOVERY_DIR").map(PathBuf::from).filter(|p|p.join("lap-live-fixture.marker").is_file()) else{return};
+        let deadline=Instant::now()+Duration::from_secs(8);
+        while Instant::now()<deadline&&!root.join("lap-live-fixture.closed").is_file(){thread::sleep(Duration::from_millis(25));}
+    }
+
+    fn fixture_owned(visible_only:bool)->Owned {
+        let discovery=private_discovery().unwrap();
+        fs::write(discovery.path().join("lap-live-fixture.marker"),b"fixture only").unwrap();
+        let mut command=Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored","--exact","tests::private_live_process_fixture"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        strict_environment(&mut command,&std::env::current_exe().unwrap(),discovery.path(),None).unwrap();
+        #[cfg(windows)]
+        let child=OwnedChild::WindowsJob(windows_owned::WindowsOwnedChild::spawn(&command,false).unwrap());
+        #[cfg(not(windows))]
+        let child=OwnedChild::Group{child:command.group_spawn().unwrap(),strict:false};
+        Owned{child,_discovery:discovery,session:None,registry_evidence:None,strict:false,visible_only,exited:false}
+    }
+
+    #[test]
+    fn visible_manual_login_does_not_require_discovery_but_controls_remain_denied(){
+        let mut c=config();c.headless=false;
+        let service=ManagedEmulator::new(c).unwrap();let mut owned=fixture_owned(true);
+        let root=owned._discovery.path().to_path_buf();
+        let mut stage=Stage::Preflight;
+        service.await_startup(&mut owned,&root,&mut stage,Duration::from_millis(5),Duration::from_millis(200)).unwrap();
+        assert_eq!(stage,Stage::VisibleStartup);
+        assert!(owned.session.is_none());
+        assert!(find_registration(&root,&service.config).unwrap().is_none());
+        *service.lock().unwrap()=Some(owned);
+        assert!(service.is_owned_running().unwrap());
+        assert_eq!(service.status().unwrap(),"visible");
+        service.start().unwrap(); // same owned visible window, never relaunch or authenticate
+        assert!(service.screenshot().is_err());assert!(service.tap(1,1).is_err());assert!(service.swipe(1,1,2,2,20).is_err());assert!(service.key(ControlKey::Back).is_err());
+        // A regular mode switch must never kill a local sign-in session.
+        assert!(service.stop().is_err());assert!(service.is_owned_running().unwrap());
+        fs::write(root.join("lap-live-fixture.closed"),b"fixture normal close").unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while service.is_owned_running().unwrap(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(25));}
+        service.stop().unwrap(); // normal-close proof permits explicit headless restart
+    }
+
+    #[test]
+    fn headless_process_without_private_discovery_never_becomes_ready(){
+        let service=ManagedEmulator::new(config()).unwrap();let mut owned=fixture_owned(false);let root=owned._discovery.path().to_path_buf();
+        let mut stage=Stage::Preflight;
+        assert!(service.await_startup(&mut owned,&root,&mut stage,Duration::from_millis(5),Duration::from_millis(200)).is_err());
+        assert_eq!(stage,Stage::Discovery);assert!(owned.session.is_none());owned.kill_owned().unwrap();assert!(owned.has_exited().unwrap());
+    }
+
+    #[test]
+    fn failed_preflight_retains_only_typed_startup_diagnostic(){
+        let temp=tempfile::tempdir().unwrap();let mut cfg=config();cfg.emulator_path=temp.path().join("PRIVATE_INVALID_PATH.exe");
+        let service=ManagedEmulator::new(cfg).unwrap();
+        let error=service.start().unwrap_err().to_string();let diag=service.startup_diagnostic().unwrap();
+        assert_eq!(diag.code(),"emu_preflight");assert_eq!(diag.stage(),"preflight");assert_eq!(diag.exit_code(),None);assert!(!error.contains("PRIVATE_INVALID_PATH"));
     }
 
     #[test]

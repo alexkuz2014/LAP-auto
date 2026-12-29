@@ -27,10 +27,15 @@ if (Test-Path -LiteralPath $out) {
 $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('lap-auto-rust-smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smokeDir | Out-Null
 
-function Test-HeadlessFlag([string]$Flag, [string]$ExecutablePath = $exe) {
+function Test-HeadlessFlag(
+    [string]$Flag,
+    [string]$ExecutablePath = $exe,
+    [string]$Sandbox = $smokeDir,
+    [switch]$NoExternalPrograms
+) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $ExecutablePath
-    $psi.WorkingDirectory = $smokeDir
+    $psi.WorkingDirectory = $Sandbox
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -38,14 +43,20 @@ function Test-HeadlessFlag([string]$Flag, [string]$ExecutablePath = $exe) {
     # Carry only native OS essentials. In particular do not inherit real
     # Telegram tokens, account data, app configuration, or runtime settings.
     $psi.Environment.Clear()
-    foreach ($key in @('PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE')) {
+    foreach ($key in @('PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL', 'LC_CTYPE')) {
         $value = [Environment]::GetEnvironmentVariable($key)
         if ($null -ne $value) {
             $psi.Environment[$key] = $value
         }
     }
-    foreach ($key in @('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA')) {
-        $psi.Environment[$key] = $smokeDir
+    foreach ($key in @('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')) {
+        $psi.Environment[$key] = $Sandbox
+    }
+    if ($NoExternalPrograms) {
+        # The diagnostic fixture must not consult installed SDKs, tools in
+        # the runner's PATH, or any of the runner's real profile directories.
+        # Windows can still load its normal system DLLs.
+        $psi.Environment['PATH'] = $Sandbox
     }
     $psi.ArgumentList.Add($Flag)
     $proc = [System.Diagnostics.Process]::Start($psi)
@@ -79,6 +90,15 @@ try {
     if ($IsWindows) {
         # Conditional on the new Windows local planner/lifecycle implementation.
         Test-HeadlessFlag '--check-local'
+        # Run the *release* diagnostic entrypoint from a separate portable
+        # copy with a spaced path. It must create/read back only its own
+        # bounded mock diagnostics and return success without an Android
+        # process or network; a GUI subsystem need not print anything.
+        $portable = Join-Path $smokeDir 'portable diagnostic fixture'
+        New-Item -ItemType Directory -Path $portable | Out-Null
+        $portableExe = Join-Path $portable ([IO.Path]::GetFileName($exe))
+        Copy-Item -LiteralPath $exe -Destination $portableExe
+        Test-HeadlessFlag -Flag '--check-diagnostics' -ExecutablePath $portableExe -Sandbox $portable -NoExternalPrograms
     }
 } finally {
     # Delete only the uniquely created empty-config sandbox, not user data.

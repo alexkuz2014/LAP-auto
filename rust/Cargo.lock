@@ -1762,6 +1762,7 @@ dependencies = [
  "lap-session-registry",
  "lap-tracker",
  "tray-icon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
