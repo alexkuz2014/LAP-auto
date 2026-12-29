@@ -155,3 +155,22 @@ port/backend, symlink/замена writable root, cross-owner, отсутств�
 GUI, Telegram, игра, Google и инфраструктура не запускались.
 
 Модуль включён в desktop workspace и fixture CI. Следующим шагом нужен настоящий runtime backend на собственных AVD и маршрутизация GUI/Telegram, без использования личных учётных данных в CI.
+
+### Telegram: scoped transport adapter, not an enabled group feature
+
+The Rust `TelegramRoutes` adapter accepts an explicit in-memory local grant
+for each (positive Telegram sender ID, exact owned instance ID). Only one
+grant set may exist for a registry. The bot must claim it once with exactly
+the granted sender allowlist; polling exit retires it. Newly permitted senders must issue
+`/devices` then `/select ID`; a failed selection clears the previous target.
+There is no implicit first device, registry-wide selection, shared planner,
+or remote permission command. `make_private` and `close` invalidate pending
+results and wait for an in-flight call/upload before a local private operation
+can begin. They cannot recall a photo already sent.
+
+**No client currently enables this group transport.** The Windows group stays
+local-only, and the Linux CLI still controls one AVD. A future host must
+obtain and display local grant consent, revoke on any operator/allowlist
+change, wait for quiescence before preview/login/teardown, and pass native
+tests. The scoped transport and registry tests use synthetic senders, fake
+devices, and no Telegram credentials, network requests or real AVDs.

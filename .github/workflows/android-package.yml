@@ -106,12 +106,7 @@ jobs:
           grep -Fq "package: name='org.lapauto.android'" /tmp/lap-android-badging.txt
           grep -Fq "sdkVersion:'30'" /tmp/lap-android-badging.txt
           grep -Fq "targetSdkVersion:'35'" /tmp/lap-android-badging.txt
-          "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > /tmp/lap-android-manifest.txt
-          grep -Fq 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION' /tmp/lap-android-manifest.txt
-          if grep -Eq 'android.permission.INTERNET|BIND_ACCESSIBILITY_SERVICE|INJECT_EVENTS' /tmp/lap-android-manifest.txt; then
-            echo '::error::Local-only consent demo unexpectedly requests networking or input-control permissions.'
-            exit 1
-          fi
+          bash scripts/check-apk-boundary.sh "$tools/aapt2" "$apk"
           "$tools/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/lap-android-signature.txt
           grep -Fq 'CN=Android Debug' /tmp/lap-android-signature.txt || { echo '::error::Expected a debug signing certificate.'; exit 1; }
           work="$(mktemp -d)"

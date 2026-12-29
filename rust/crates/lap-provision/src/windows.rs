@@ -195,39 +195,35 @@ fn wait_child(mut command: Command, interactive: bool, cancel: &AtomicBool, time
         }
     }
 }
-fn accel_ok(output: &[u8]) -> bool {
-    // Official emulator -accel-check prints 'accel:\n0\n<message>\naccel'.
-    // Accept only a successful numeric code, not a substring like "usable"
-    // which also appears in failure descriptions. No raw host details logged.
-    let Ok(text) = std::str::from_utf8(output) else { return false };
-    let mut lines = text.lines().map(str::trim);
-    lines.next()==Some("accel:") && lines.next()==Some("0")
-}
-fn check_accel(runtime: &ProvisionedRuntime, cancel: &AtomicBool) -> Result<(), ProvisionError> {
+pub(super) fn check_accel(runtime: &ProvisionedRuntime, cancel: &AtomicBool) -> Result<(), ProvisionError> {
+    use super::acceleration::sdk_helper;
+    use std::os::windows::process::CommandExt;
+
     check_cancel(cancel)?;
-    // Capture only a bounded diagnostic, no device start. Tokio pipe reading
-    // prevents deadlocks and drop terminates just the process we launched.
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| err("Could not create acceleration-check worker."))?;
-    rt.block_on(async {
-        use tokio::io::AsyncReadExt;
-        let mut command = Command::new(&runtime.emulator_path);
-        command.arg("-accel-check").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        sanitize_env(&mut command);
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut command = tokio::process::Command::from(command); command.kill_on_drop(true);
-        let mut child = command.spawn().map_err(|_| err("Could not check Android emulator acceleration."))?;
-        let mut stdout = child.stdout.take().ok_or_else(|| err("Could not read acceleration-check output."))?.take(8193);
-        let mut bytes=Vec::new();
-        let result=tokio::time::timeout(Duration::from_secs(15), async {
-            stdout.read_to_end(&mut bytes).await.map_err(|_| err("Could not read acceleration-check output."))?;
-            if bytes.len()>8192 { return Err(err("Unexpectedly large acceleration-check output.")); }
-            let status=child.wait().await.map_err(|_| err("Could not check Android emulator acceleration."))?;
-            if !status.success() || !accel_ok(&bytes) { return Err(err("Hardware acceleration is unavailable. Enable Windows Hypervisor Platform / BIOS virtualization and restart Windows; see Android's official acceleration guide.")); }
-            check_cancel(cancel)
-        }).await.map_err(|_| err("Android emulator acceleration check timed out."))?;
-        result
-    })
+    let helper = sdk_helper(&runtime.emulator_path).ok_or_else(|| err("Выберите полный локальный путь SDK\\emulator\\emulator.exe из SDK Manager. Для проверки нужны обычные файлы установленного пакета Android Emulator, включая emulator-check.exe (не ссылки)."))?;
+    let mut command = Command::new(&helper);
+    sanitize_env(&mut command);
+    command.arg("accel").current_dir(helper.parent().expect("SDK helper directory"))
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    super::acceleration::run(command, cancel, Duration::from_secs(15))
+}
+
+fn validate_managed_package_directories(config: &ProvisionConfig) -> Result<(), ProvisionError> {
+    for name in ["user","licenses","emulator","system-images","system-images/android-35","system-images/android-35/google_apis_playstore","system-images/android-35/google_apis_playstore/x86_64","cmdline-tools","cmdline-tools/latest","cmdline-tools/latest/bin","cmdline-tools/latest/lib"] {
+        let path=config.sdk_root.join(name);
+        if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) {return Err(err("Managed SDK contains an unsafe directory; refusing setup."));}
+    }
+    Ok(())
+}
+
+fn install_official_packages(config: &ProvisionConfig, java: &Path, cancel: &AtomicBool, progress: &impl Fn(ProvisionEvent)) -> Result<(), ProvisionError> {
+    ensure_tools(config, cancel, progress)?;
+    emit(progress,"licenses","An official SDK Manager console will open. Review each package license yourself; no answers are automated.");
+    let mut licenses = java_command(config, java, false); licenses.arg("--licenses");
+    wait_child(licenses, true, cancel, LICENSE_TIMEOUT, false)?;
+    emit(progress,"packages","Installing official Android Emulator and Google Play Android 15 (x86_64). This may take several minutes.");
+    let mut install = java_command(config, java, false); install.args(["--install", "--channel=0", "emulator", PLAY_IMAGE]);
+    wait_child(install, false, cancel, PACKAGE_TIMEOUT, false)
 }
 
 pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, cancel: &AtomicBool, progress: &impl Fn(ProvisionEvent)) -> Result<ProvisionedRuntime,ProvisionError> {
@@ -249,23 +245,17 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
     if fs::symlink_metadata(&lock_path).is_ok() && !real_file(&lock_path) { return Err(err("Managed setup lock is not a regular file.")); }
     let _lock = OpenOptions::new().write(true).create(true).share_mode(0).open(&lock_path)
         .map_err(|_| err("Managed provisioning is already running. Close other setup windows before retrying."))?;
-    for name in ["user", "licenses", "emulator", "system-images", "cmdline-tools"] {
-        let path=config.sdk_root.join(name);
-        if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) { return Err(err("Managed SDK contains an unsafe directory; refusing setup.")); }
-    }
+    validate_managed_package_directories(config)?;
     create_private_dir(&config.sdk_root.join("user"))?;
-    let java = match plan.java_home { Some(java) => java, None => ensure_java(config,cancel,progress)? };
-    ensure_tools(config,cancel,progress)?;
-    // User must see and choose every package license prompt. The install step
-    // has stdin closed; unread/declined licenses cannot be blindly accepted.
-    emit(progress,"licenses","An official SDK Manager console will open. Read each license and accept only terms you choose; no answers are automated.");
-    let mut licenses=java_command(config,&java,false); licenses.arg("--licenses");
-    wait_child(licenses,true,cancel,LICENSE_TIMEOUT,false)?;
-    emit(progress,"packages","Installing official Android Emulator and Google Play Android 15 (x86_64). This may take several minutes.");
-    let mut install=java_command(config,&java,false); install.args(["--install","--channel=0","emulator",PLAY_IMAGE]);
-    wait_child(install,false,cancel,PACKAGE_TIMEOUT,false)?;
-    let emulator=emulator_at(&config.sdk_root).ok_or_else(|| err("Official SDK Manager did not install the Android Emulator."))?;
-    if !real_file(&config.sdk_root.join("system-images/android-35/google_apis_playstore/x86_64/system.img")) { return Err(err("Official SDK Manager did not install the requested Google Play system image.")); }
+    let mut java = plan.java_home;
+    let installed = super::multi::prepare_managed_packages(config, || {
+        let home = match java.take() { Some(home) => home, None => ensure_java(config, cancel, progress)? };
+        install_official_packages(config, &home, cancel, progress)?;
+        java = Some(home);
+        Ok(())
+    })?;
+    if !installed { emit(progress,"sdk","Reusing verified Android SDK and Google Play image. No package download or license review is needed."); }
+    let emulator = emulator_at(&config.sdk_root).ok_or_else(|| err("Managed Android Emulator executable not found."))?;
     let runtime=ProvisionedRuntime{emulator_path:emulator,avd_name:MANAGED_AVD.into(),avd_root:Some(config.avd_root.clone())};
     emit(progress,"acceleration","Checking official emulator hardware acceleration."); check_accel(&runtime,cancel)?;
     if runtime_at(&config.sdk_root,&config.avd_root,MANAGED_AVD).is_none() {
@@ -273,6 +263,7 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
         // different existing data for explicit user inspection/recovery.
         if fs::symlink_metadata(config.avd_root.join(format!("{MANAGED_AVD}.ini"))).is_ok() || fs::symlink_metadata(config.avd_root.join(format!("{MANAGED_AVD}.avd"))).is_ok() { return Err(err("An existing LAP_Auto AVD is incomplete or incompatible. It was not overwritten or wiped.")); }
         emit(progress,"avd","Creating the application-owned LAP_Auto Google Play AVD.");
+        let java = match java { Some(home) => home, None => ensure_java(config, cancel, progress)? };
         let mut avd=java_command(config,&java,true); avd.args(["create","avd","-n",MANAGED_AVD,"-k",PLAY_IMAGE]);
         wait_child(avd,false,cancel,TOOL_TIMEOUT,true)?;
     }
@@ -307,10 +298,7 @@ pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],can
         let mut existing=fs::read_dir(&config.avd_root).map_err(|_|err("Could not check the app-owned AVD directory."))?;
         if existing.next().is_some() {return Err(err("The managed SDK is incomplete or unverified while existing AVD data is present. Stop devices and complete managed SDK setup separately; no AVD data was changed."));}
     }
-    for name in ["user","licenses","emulator","system-images","system-images/android-35","system-images/android-35/google_apis_playstore","system-images/android-35/google_apis_playstore/x86_64","cmdline-tools","cmdline-tools/latest","cmdline-tools/latest/bin","cmdline-tools/latest/lib"] {
-        let path=config.sdk_root.join(name);
-        if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) {return Err(err("Managed SDK contains an unsafe directory; refusing setup."));}
-    }
+    validate_managed_package_directories(config)?;
     let java=if fresh || !plan.sdk_ready {
         create_private_dir(&config.sdk_root.join("user"))?;
         Some(match java_candidates(config).iter().find_map(|candidate|java_at(candidate)){
@@ -321,13 +309,7 @@ pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],can
         // Initial empty managed installation follows the same official review
         // gates, without creating an unsolicited default LAP_Auto profile.
         let java=java.as_deref().ok_or_else(||err("Could not prepare Java SDK tools."))?;
-        ensure_tools(config,cancel,progress)?;
-        emit(progress,"licenses","An official SDK Manager console will open. Review each package license yourself; no answers are automated.");
-        let mut licenses=java_command(config,java,false);licenses.arg("--licenses");
-        wait_child(licenses,true,cancel,LICENSE_TIMEOUT,false)?;
-        emit(progress,"packages","Installing official Android Emulator and Google Play Android 15 (x86_64), once for all selected profiles.");
-        let mut install=java_command(config,java,false);install.args(["--install","--channel=0","emulator",PLAY_IMAGE]);
-        wait_child(install,false,cancel,PACKAGE_TIMEOUT,false)?;
+        install_official_packages(config,java,cancel,progress)?;
         if !verified_managed_sdk(config){return Err(err("Official SDK package metadata or Google Play system image did not verify; no AVD profiles were created."));}
     }else{emit(progress,"sdk","Reusing verified app-owned SDK and Google Play image without download or update.");}
     let emulator=emulator_at(&config.sdk_root).ok_or_else(||err("Managed Android Emulator executable not found."))?;
@@ -370,11 +352,6 @@ pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],can
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn acceleration_parser_requires_numeric_success() {
-        assert!(accel_ok(b"accel:\r\n0\r\nWHPX is installed and usable.\r\naccel\r\n"));
-        assert!(!accel_ok(b"accel:\n1\nWHPX not usable\naccel\n"));
-        assert!(!accel_ok(b"0\n"));
-    }
     #[test] fn sdk_command_env_has_only_explicit_requirements() {
         let mut command = Command::new("unused-java.exe");
         command.env("BOT_TOKEN","fake-only").env("JAVA_TOOL_OPTIONS","fake-only");

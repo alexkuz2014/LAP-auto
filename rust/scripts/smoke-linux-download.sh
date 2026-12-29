@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Verify an EXTRACTED Linux artifact on its own architecture, without a real
+# home/config, account, Android SDK, or Telegram. Never run this against a
+# package from an untrusted source: SHA256SUMS is not a signature.
+set -euo pipefail
+export LC_ALL=C
+umask 077
+if [[ $# != 1 ]]; then echo "Usage: bash smoke-linux-download.sh EXTRACTED_PACKAGE" >&2; exit 2; fi
+package=$(realpath -e -- "$1")
+[[ -d $package ]] || exit 1
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+# Inventory the extracted files ourselves instead of following paths supplied
+# by the manifest. Detect missing, modified, duplicate, or unlisted payloads.
+(
+    cd -- "$package"
+    [[ -z $(find . ! -type d ! -type f -print -quit) ]]
+    for name in SHA256SUMS lap-auto-linux lap-multi-check README.md docs/RUST-RUNTIME.md docs/MULTI-RUNTIME.md; do
+        [[ -s $name ]] || { echo "Missing required file: $name" >&2; exit 1; }
+    done
+    find . -type f ! -path './SHA256SUMS' -printf '%P\0' | xargs -0r sha256sum -- | sort > "$scratch/actual"
+    sort SHA256SUMS > "$scratch/expected"
+    cmp --silent "$scratch/actual" "$scratch/expected" || { echo 'Package manifest mismatch' >&2; exit 1; }
+)
+
+# Artifact ZIPs do not guarantee executable bits. Restore them on fresh copies
+# only; don't change the downloaded package or consult the build tree.
+cd -- "$scratch"
+mkdir home bin
+install -m 700 -- "$package/lap-auto-linux" "$package/lap-multi-check" bin/
+cat > bin/emulator <<'SH'
+#!/bin/sh
+: > "$HOME/unexpected-start"
+exit 99
+SH
+chmod 700 bin/emulator
+cat > config <<CFG
+AVD_NAME=SmokeOnly
+EMULATOR_PATH=$scratch/bin/emulator
+CFG
+run_clean() { timeout -k 2 15 env -i HOME="$scratch/home" PATH="$scratch/bin" LC_ALL=C "$@" </dev/null; }
+expect_exit() {
+    local expected=$1 status=0
+    shift
+    run_clean "$@" > stdout 2> stderr || status=$?
+    if [[ $status != "$expected" ]]; then echo "Unexpected status $status; expected $expected for $1 $2" >&2; exit 1; fi
+}
+
+expect_exit 0 bin/lap-auto-linux --version
+grep -Eq '^lap-auto-linux [0-9]+\.[0-9]+\.[0-9]+' stdout
+expect_exit 0 bin/lap-auto-linux --check-config --config config
+expect_exit 0 bin/lap-auto-linux --check-config --visible --config config
+expect_exit 2 bin/lap-auto-linux --check-config --start --config config
+chmod 644 config
+expect_exit 2 bin/lap-auto-linux --check-config --config config
+[[ ! -e home/unexpected-start ]]
+
+# Real release checker against synthetic AVD registrations, not guest data.
+for id in 1 2; do
+    mkdir "Smoke${id}.avd"
+    printf 'path=%s/Smoke%s.avd\n' "$scratch" "$id" > "Smoke${id}.ini"
+    printf 'fixture=metadata\n' > "Smoke${id}.avd/config.ini"
+done
+jq -n --arg root "$scratch" '{
+  version: 1, budget: {ram_mib:8192,cpu_millicores:5000},
+  instances: ([1,2] | map(tostring as $i | {
+    id:("p"+$i), avd_name:("Smoke"+$i), writable_avd_dir:($root+"/Smoke"+$i+".avd"),
+    memory_mb:3072, cpu_cores:2
+  }))
+}' > multi.json
+expect_exit 0 bin/lap-multi-check --check-multi multi.json --host-ram-mib 16384 --host-logical-cores 8 --host-free-disk-gib 100 --json
+jq -e '.instance_count == 2 and .requested_guest_ram_mib == 6144' stdout > /dev/null
+expect_exit 3 bin/lap-multi-check --check-multi multi.json --host-ram-mib 4096
+echo 'PASS downloaded Linux package: complete hashes, CLI config/privacy gates, two-profile offline checker.'

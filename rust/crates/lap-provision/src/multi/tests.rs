@@ -18,6 +18,7 @@ fn fake_sdk(c:&ProvisionConfig){
     fake_file(&tools.join(PIN_MARKER),TOOLS_SHA256.as_bytes());
     let emulator=c.sdk_root.join("emulator");
     fake_file(&emulator.join(exe_name("emulator")),b"fixture, not an executable");
+    fake_file(&emulator.join(exe_name("emulator-check")),b"fixture, not an executable");
     fake_file(&emulator.join("package.xml"),b"<?xml version='1.0'?><repository><localPackage path='emulator'/></repository>");
     let image=managed_image_dir(c);
     fake_file(&image.join("system.img"),b"fake image");
@@ -77,4 +78,17 @@ fn fake_avd(c:&ProvisionConfig,name:&str){
     assert!(!verified_managed_sdk(&c));
     fake_file(&managed_image_dir(&c).join("package.xml"),b"<!DOCTYPE a SYSTEM 'file:///private'><repository><localPackage path='wrong'/></repository>");
     assert!(!verified_managed_sdk(&c));
+}
+
+#[test]
+fn retry_verifies_packages_before_calling_any_installer() {
+    let (_temp, mut c) = fixture();
+    assert!(prepare_managed_packages(&c, || panic!("no license consent")).is_err());
+    c.review_licenses = true;
+    assert!(prepare_managed_packages(&c, || Ok(())).is_err(), "success exit without installed metadata");
+    assert!(prepare_managed_packages(&c, || { fake_sdk(&c); Ok(()) }).unwrap());
+    // Models a retry after the hardware check failed but before AVD creation.
+    assert!(!c.avd_root.join("LAP_Auto.ini").exists());
+    assert!(!prepare_managed_packages(&c, || panic!("verified SDK must not reopen licenses or run SDK Manager")).unwrap());
+    assert!(!c.avd_root.join("LAP_Auto.ini").exists());
 }

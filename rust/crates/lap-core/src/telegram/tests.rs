@@ -86,7 +86,7 @@ impl Transport for FakeTransport {
         else { self.stop.store(true, Ordering::Release); Ok(vec![]) }
     }
     fn message(&self, chat: i64, text: &str) -> TransportResult<()> { self.replies.lock().unwrap().push((chat,text.into())); Ok(()) }
-    fn photo(&self, chat:i64, _frame:Frame)->TransportResult<()>{ self.replies.lock().unwrap().push((chat,"PNG".into())); Ok(()) }
+    fn photo(&self, chat:i64, _frame:Frame, target:Option<&str>)->TransportResult<()>{ self.replies.lock().unwrap().push((chat,target.map_or_else(|| "PNG".into(),|id|format!("{id}:PNG")))); Ok(()) }
 }
 
 #[test]
@@ -234,4 +234,45 @@ fn random_challenges_are_hex_and_distinct() {
     assert_eq!(first.len(), 32);
     assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_ne!(first, second);
+}
+
+#[test]
+fn scoped_poller_preserves_identity_ignores_backlog_and_never_uses_extensions() {
+    use scoped::perform_scoped;
+    #[derive(Default)]
+    struct Routes(Mutex<Vec<(i64,String)>>);
+    impl ScopedDeviceControl for Routes {
+        fn begin_polling(&self,_:&BTreeSet<i64>)->Result<(),ControlError>{Ok(())}
+        fn end_polling(&self)->Result<(),ControlError>{Ok(())}
+
+        fn devices(&self,user:i64)->Vec<String>{ vec![format!("device-{user}")] }
+        fn select(&self, user:i64,target:Option<&str>)->Result<(),ControlError> {
+            self.0.lock().unwrap().push((user,format!("select:{}",target.unwrap_or(""))));
+            target.map(|_|()).ok_or_else(||ControlError::new("hidden local diagnostic"))
+        }
+        fn dispatch(&self,user:i64,action:DeviceAction,deliver:&mut dyn FnMut(DeviceResponse))->Result<(),ControlError>{
+            self.0.lock().unwrap().push((user,format!("{action:?}")));
+            match action {
+                DeviceAction::Screen=> deliver(DeviceResponse::Photo{target: format!("device-{user}"), frame:Frame{png:PNG_SIGNATURE.into(),width:1,height:1}}),
+                DeviceAction::Status=>return Err(ControlError::new("hidden local diagnostic")),
+                _=>deliver(DeviceResponse::Done{target: format!("device-{user}")}),
+            }
+            Ok(())
+        }
+    }
+    let now=unix_now()+2;let stop=Arc::new(AtomicBool::new(false));
+    let m=|seq,user,body|msg(seq,user,user,"private",now,body);
+    let transport=FakeTransport{batches:Mutex::new(VecDeque::from([
+        vec![m(1,17,"/start")],
+        vec![m(2,17,"/devices"),m(3,17,"/select device-17"),m(4,18,"/select device-18"),
+             m(5,18,"/screen"),m(5,18,"/screen"),m(6,17,"/status"),m(7,17,"/plan"),m(8,19,"/stop"),
+             m(9,17,"/select device-17 wrong"),msg(10,17,17,"group",now,"/start"),m(11,17,"/login private-code")],
+    ])),polls:Mutex::new(vec![]),replies:Mutex::new(vec![]),stop:stop.clone()};
+    let devices=Routes::default();
+    poll(&transport,&BTreeSet::from([17,18]),&stop,|user,cmd|perform_scoped(&transport,&devices,&stop,user,cmd)).unwrap();
+    assert_eq!(*devices.0.lock().unwrap(),[(17,"select:device-17".into()),(18,"select:device-18".into()),(18,"Screen".into()),(17,"Status".into()),(17,"select:".into())]);
+    let replies=transport.replies.lock().unwrap();
+    assert!(replies.iter().any(|(user,text)|*user==17 && text.contains("device-17") && !text.contains("device-18")));
+    assert_eq!(replies.iter().filter(|(_,r)|r=="device-18:PNG").map(|(u,_)|*u).collect::<Vec<_>>(),[18]);
+    assert!(replies.iter().all(|(user,text)|*user!=19 && !text.contains("hidden local diagnostic") && !text.contains("private-code")));
 }

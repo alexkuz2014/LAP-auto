@@ -2,16 +2,17 @@
 //! egui; no icon fonts, bitmap assets, remote resources, or random emoji.
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
-pub const BG: Color32 = Color32::from_rgb(10, 15, 23);
-pub const PANEL: Color32 = Color32::from_rgb(16, 24, 35);
-pub const CARD: Color32 = Color32::from_rgb(20, 31, 44);
-pub const BORDER: Color32 = Color32::from_rgb(39, 56, 73);
-pub const TEXT: Color32 = Color32::from_rgb(234, 241, 247);
-pub const MUTED: Color32 = Color32::from_rgb(154, 174, 193);
-pub const ACCENT: Color32 = Color32::from_rgb(112, 232, 179);
-pub const ACCENT_DARK: Color32 = Color32::from_rgb(20, 66, 53);
-pub const WARN: Color32 = Color32::from_rgb(247, 194, 112);
-pub const ERROR: Color32 = Color32::from_rgb(247, 136, 142);
+pub const BG: Color32 = Color32::from_rgb(21, 20, 24);
+pub const PANEL: Color32 = Color32::from_rgb(28, 26, 32);
+pub const CARD: Color32 = Color32::from_rgb(36, 33, 40);
+pub const BORDER: Color32 = Color32::from_rgb(69, 61, 72);
+pub const TEXT: Color32 = Color32::from_rgb(249, 242, 238);
+pub const MUTED: Color32 = Color32::from_rgb(197, 184, 197);
+pub const ACCENT: Color32 = Color32::from_rgb(255, 166, 147);
+pub const ACCENT_DARK: Color32 = Color32::from_rgb(70, 43, 48);
+pub const VIOLET: Color32 = Color32::from_rgb(204, 176, 247);
+pub const WARN: Color32 = Color32::from_rgb(247, 201, 133);
+pub const ERROR: Color32 = Color32::from_rgb(255, 145, 153);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab { Overview, Device, Tools, Settings }
@@ -26,7 +27,10 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = PANEL;
-    style.visuals.extreme_bg_color = Color32::from_rgb(12, 19, 28);
+    style.visuals.hyperlink_color = VIOLET;
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+    style.visuals.extreme_bg_color = Color32::from_rgb(23, 21, 26);
     style.visuals.faint_bg_color = CARD;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.selection.bg_fill = ACCENT_DARK;
@@ -34,8 +38,8 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.widgets.inactive.bg_fill = CARD;
     style.visuals.widgets.inactive.weak_bg_fill = CARD;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 45, 59);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(30, 45, 59);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 48, 59);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 48, 59);
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     style.visuals.widgets.active.bg_fill = ACCENT_DARK;
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
@@ -63,7 +67,11 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let at = |x:f32,y:f32| egui::pos2(rect.left()+rect.width()*x,rect.top()+rect.height()*y);
     let radius = |v:f32| rect.width()*v;
     match icon {
-        Icon::Overview => { for x in [0.17,0.56] { for y in [0.17,0.56] {icon_rect(p,rect,x,y,0.27,0.27,s);} } }
+        Icon::Overview => { // Rising sun on the horizon.
+            path(p,rect,&[[0.08,0.64],[0.92,0.64]],s);
+            path(p,rect,&[[0.23,0.60],[0.26,0.43],[0.36,0.30],[0.50,0.26],[0.64,0.30],[0.74,0.43],[0.77,0.60]],s);
+            path(p,rect,&[[0.28,0.82],[0.72,0.82]],s);
+        }
         Icon::Planner => { icon_rect(p,rect,0.18,0.16,0.64,0.72,s);path(p,rect,&[[0.33,0.08],[0.33,0.26]],s);path(p,rect,&[[0.67,0.08],[0.67,0.26]],s);path(p,rect,&[[0.30,0.47],[0.40,0.57],[0.57,0.39]],s);path(p,rect,&[[0.62,0.47],[0.72,0.47]],s);path(p,rect,&[[0.30,0.70],[0.70,0.70]],s); }
         Icon::Device => { icon_rect(p,rect,0.26,0.08,0.48,0.84,s); path(p,rect,&[[0.40,0.18],[0.60,0.18]],s); path(p,rect,&[[0.42,0.81],[0.58,0.81]],s); }
         Icon::Settings => { for (y,x) in [(0.23,0.36),(0.50,0.68),(0.77,0.42)] { path(p,rect,&[[0.13,y],[0.87,y]],s);p.circle_filled(at(x,y),radius(0.10),color); } }
@@ -87,11 +95,65 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-pub fn logo(ui:&mut Ui) {
-    let (rect,_) = ui.allocate_exact_size(egui::vec2(42.0,42.0),Sense::hover());
-    ui.painter().rect_filled(rect,11,ACCENT);
-    paint_icon(ui.painter(),rect.shrink(8.0),Icon::Device,BG);
+/// Local mark: a split horizon. The tray uses the same three-colour silhouette.
+pub fn logo(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::hover());
+    ui.painter().rect_filled(r, 9, BG);
+    ui.painter().circle_filled(r.center() - egui::vec2(0.0, 2.0), 9.0, ACCENT);
+    ui.painter().rect_filled(Rect::from_min_max(r.center() + egui::vec2(-10.0, 1.0), r.center() + egui::vec2(10.0, 9.0)), 0, BG);
+    for (dx, dy) in [(11.0, 3.0), (7.0, 7.0)] {
+        let c = r.center() + egui::vec2(0.0, dy);
+        ui.painter().line_segment([c - egui::vec2(dx, 0.0), c + egui::vec2(dx, 0.0)], Stroke::new(1.6, VIOLET));
+    }
 }
+
+/// Decorative scene has its own clipped canvas and never competes with form fields.
+/// Everything here is vector geometry, independent of OS fonts and screen scale.
+pub fn horizon(ui: &mut Ui) {
+    let (r, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 108.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Рабочий стол"));
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+    let at = |x: f32, y: f32| egui::pos2(r.left() + x*r.width(), r.top() + y*r.height());
+    let mut sky = egui::Mesh::default();
+    for (pos, color) in [(r.left_top(), Color32::from_rgb(57,36,52)), (r.right_top(), Color32::from_rgb(65,47,83)),
+                         (r.right_bottom(), Color32::from_rgb(132,78,101)), (r.left_bottom(), Color32::from_rgb(96,58,72))] {
+        sky.colored_vertex(pos, color);
+    }
+    sky.add_triangle(0, 1, 2); sky.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(sky));
+    // Original scan-lined sunset, oblique ridge, shoreline and guide marks.
+    let sun = at(0.79,0.46);
+    p.circle_filled(sun,23.0,ACCENT);
+    for (y,width) in [(3.5,1.3),(9.0,2.0),(14.0,2.8),(19.0,3.8)] {
+        let dx=(23.0_f32.powi(2)-y*y).sqrt();
+        p.line_segment([sun+egui::vec2(-dx,y),sun+egui::vec2(dx,y)], Stroke::new(width,Color32::from_rgb(83,51,75)));
+    }
+    let distance = Color32::from_rgb(66,46,66);
+    // Each ridge is a monotone strip of triangles, not a concave filled polygon.
+    let ridge = [(0.0,0.77),(0.14,0.66),(0.27,0.73),(0.38,0.61),(0.51,0.72),(0.62,0.69),(0.81,0.82),(0.92,0.63),(1.0,0.70)];
+    let mut ground = egui::Mesh::default();
+    for (x,y) in ridge { ground.colored_vertex(at(x,y),distance); ground.colored_vertex(at(x,1.0),Color32::from_rgb(42,34,48)); }
+    for i in 0..ridge.len() as u32-1 {let j=2*i;ground.add_triangle(j,j+1,j+2);ground.add_triangle(j+1,j+3,j+2);}
+    p.add(egui::Shape::mesh(ground));
+    for (start,end,y) in [(0.01,0.39,0.84),(0.27,0.52,0.9),(0.65,0.82,0.87),(0.09,0.25,0.96)] {
+        p.line_segment([at(start,y),at(end,y)],Stroke::new(1.0,Color32::from_rgb(131,99,128)));
+    }
+    p.text(r.left_top()+egui::vec2(15.0,12.0),Align2::LEFT_TOP,"О Б З О Р   /   0 1",FontId::monospace(10.0),VIOLET);
+    p.text(r.left_top()+egui::vec2(14.0,30.0),Align2::LEFT_TOP,"Рабочий стол",FontId::proportional(27.5),TEXT);
+}
+
+pub fn state_line(ui:&mut Ui, label:&str, value:&str, color:Color32) {
+    ui.scope(|ui| {
+      ui.spacing_mut().interact_size.y = 17.0;
+      ui.horizontal(|ui|{
+        ui.label(egui::RichText::new(label).size(13.0).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+            ui.label(egui::RichText::new(value).size(13.0).strong().color(color));
+        });
+      });
+    });
+}
+
 pub fn muted(ui:&mut Ui, text:impl Into<String>) {
     ui.label(egui::RichText::new(text).size(12.0).color(MUTED));
 }
@@ -116,6 +178,7 @@ pub fn title(ui:&mut Ui, icon:Icon, title:&str) {
 pub fn badge(ui:&mut Ui, text:&str, color:Color32) {
     egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(9)
         .inner_margin(egui::Margin::symmetric(8,5)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 12.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x=5.0;
                 let (r,_) = ui.allocate_exact_size(egui::vec2(7.0,7.0),Sense::hover());
@@ -128,15 +191,20 @@ pub fn badge(ui:&mut Ui, text:&str, color:Color32) {
 /// Full-width action with explicit enabled/disabled styling and vector glyph.
 pub fn action(ui:&mut Ui,label:&str,icon:Icon,primary:bool,enabled:bool)->Response {
     let enabled=enabled&&ui.is_enabled();
-    let (rect,response) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(80.0),42.0), if enabled {Sense::click()} else {Sense::hover()});
-    let (fill,ink)=if !enabled {(PANEL,Color32::from_rgb(104,123,141))}
-        else if primary {(if response.hovered(){Color32::from_rgb(145,246,201)}else{ACCENT},BG)}
-        else {(if response.hovered(){Color32::from_rgb(35,51,65)}else{PANEL},TEXT)};
+    let width=ui.available_width().max(1.0);
+    let galley=ui.painter().layout(label.to_owned(),FontId::proportional(13.5),Color32::WHITE,(width-48.0).max(1.0));
+    let height=(galley.size().y+14.0).max(42.0);
+    let (rect,response) = ui.allocate_exact_size(egui::vec2(width,height), if enabled {Sense::click()} else {Sense::hover()});
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,label));
+    let (fill,ink)=if !enabled {(PANEL,Color32::from_rgb(154,142,154))}
+        else if primary {(if response.hovered(){Color32::from_rgb(255,190,170)}else{ACCENT},BG)}
+        else {(if response.hovered(){Color32::from_rgb(58,50,62)}else{PANEL},TEXT)};
     ui.painter().rect_filled(rect,9,fill);
+    if response.has_focus() {ui.painter().rect_stroke(rect.expand(1.0),10,Stroke::new(2.0,VIOLET),egui::StrokeKind::Outside);}
     if !primary || !enabled { ui.painter().rect_stroke(rect,9,Stroke::new(1.0_f32,BORDER),egui::StrokeKind::Inside); }
     let ir=Rect::from_center_size(egui::pos2(rect.left()+23.0,rect.center().y),egui::vec2(19.0,19.0));
     paint_icon(ui.painter(),ir,icon,if primary {ink}else{if enabled{ACCENT}else{ink}});
-    ui.painter().with_clip_rect(rect.shrink(2.0)).text(egui::pos2(rect.left()+40.0,rect.center().y),Align2::LEFT_CENTER,label,FontId::proportional(13.5),ink);
+    ui.painter().with_clip_rect(rect.shrink(2.0)).galley_with_override_text_color(egui::pos2(rect.left()+40.0,rect.center().y-galley.size().y*0.5),galley,ink);
     response
 }
 pub fn icon_button(ui:&mut Ui,icon:Icon,tip:&str,enabled:bool)->Response {
@@ -145,6 +213,8 @@ pub fn icon_button(ui:&mut Ui,icon:Icon,tip:&str,enabled:bool)->Response {
     ui.painter().rect_filled(rect,9,if enabled&&response.hovered(){CARD}else{PANEL});
     ui.painter().rect_stroke(rect,9,Stroke::new(1.0_f32,BORDER),egui::StrokeKind::Inside);
     paint_icon(ui.painter(),Rect::from_center_size(rect.center(),egui::vec2(20.0,20.0)),icon,if enabled{ACCENT}else{MUTED});
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,tip));
+    if response.has_focus(){ui.painter().rect_stroke(rect,9,Stroke::new(2.0,VIOLET),egui::StrokeKind::Inside);}
     response.on_hover_text(tip)
 }
 pub fn tab_item(ui:&mut Ui,tab:Tab,selected:Tab,width:f32)->Response {
@@ -152,6 +222,8 @@ pub fn tab_item(ui:&mut Ui,tab:Tab,selected:Tab,width:f32)->Response {
     let (rect,response)=ui.allocate_exact_size(Vec2::new(width.max(60.0),53.0),Sense::click());
     let active=tab==selected;
     if active || response.hovered() {ui.painter().rect_filled(rect,10,if active{ACCENT_DARK}else{CARD});}
+    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,true,active,label));
+    if response.has_focus(){ui.painter().rect_stroke(rect,10,Stroke::new(2.0,VIOLET),egui::StrokeKind::Inside);}
     let color=if active{ACCENT}else{MUTED};
     let ir=Rect::from_center_size(egui::pos2(rect.center().x,rect.top()+16.0),egui::vec2(21.0,21.0));
     paint_icon(ui.painter(),ir,icon,color);
@@ -172,17 +244,17 @@ pub fn placeholder(ui:&mut Ui, icon:Icon, heading:&str, detail:&str) {
 }
 
 /// Matching local raster window icon; generated from a geometric mark, never
-/// an externally sourced asset. Transparent rounded corners, dark phone line.
+/// an externally sourced asset. Transparent rounded corners and a split horizon.
 pub fn app_icon()->egui::IconData {
     let mut rgba=Vec::with_capacity(64*64*4);
     for y in 0i32..64 { for x in 0i32..64 {
         let dx=if x<12{12-x}else if x>51{x-51}else{0};
         let dy=if y<12{12-y}else if y>51{y-51}else{0};
         let alpha=if dx*dx+dy*dy<=144 {255} else {0};
-        let phone=(20..44).contains(&x)&&(11..53).contains(&y)
-            && (x<23||x>=41||y<14||y>=50);
-        let details=(28..36).contains(&x)&&((17..19).contains(&y)||(45..47).contains(&y));
-        let color=if phone||details{BG}else{ACCENT};
+        let disc=(x-32)*(x-32)+(y-28)*(y-28)<=17*17 && y<=33;
+        let wake=((11..53).contains(&x)&&(36..39).contains(&y))
+            || ((19..45).contains(&x)&&(44..47).contains(&y));
+        let color=if disc{ACCENT}else if wake{VIOLET}else{BG};
         rgba.extend_from_slice(&[color.r(),color.g(),color.b(),alpha]);
     }}
     egui::IconData{rgba,width:64,height:64}

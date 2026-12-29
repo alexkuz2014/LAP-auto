@@ -57,16 +57,17 @@ fn tracker(action:TrackerAction)->LocalCommand{LocalCommand::Execute(LocalAction
 
 impl LocalUi {
     pub fn draw(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
-        design::section(ui,"Локальные инструменты","Не нужен токен Telegram. Android тоже можно не запускать.");
+        design::section(ui,"Мой план","Задачи, запасы и расчёты на этом компьютере.");
         let mut next=None;
         design::card(ui,|ui|{
-            design::title(ui,Icon::Planner,"Ваш локальный профиль");
-            ui.horizontal(|ui|{design::badge(ui,"Без Telegram",design::ACCENT);design::badge(ui,if self.persistent{"На диске"}else{"В памяти"},design::MUTED);});
+            design::state_line(ui,"Хранение плана",if self.persistent{"На диске"}else{"В памяти"},design::VIOLET);
+            ui.collapsing("Сменить профиль",|ui|{
             design::muted(ui,"Локальный владелец и профили отделены от Telegram. Только один выбранный профиль можно связать по отдельному разрешению в Настройках.");
             ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
                 field(ui,"Псевдоним профиля",&mut self.profile,"default",24);
                 if design::action(ui,"Выбрать профиль",Icon::Check,true,!self.profile.trim().is_empty()).clicked(){next=Some(plan(PlannerAction::SelectProfile{alias:self.profile.trim().into()}));}
                 match buttons(ui,&["Профили","Текущий"]){Some(0)=>next=Some(plan(PlannerAction::Profiles)),Some(1)=>next=Some(plan(PlannerAction::CurrentProfile)),_=>{}}
+            });
             });
         });
         egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});

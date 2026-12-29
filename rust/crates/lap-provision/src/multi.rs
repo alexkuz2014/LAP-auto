@@ -125,7 +125,7 @@ fn roots_structurally_managed(config:&ProvisionConfig)->Result<(),ProvisionError
     Ok(())
 }
 
-fn package_metadata_matches(path:&Path,expected:&str)->bool {
+pub(super) fn package_metadata_matches(path:&Path,expected:&str)->bool {
     let Some(text)=read_small(path) else{return false};
     let mut reader=Reader::from_str(&text);
     let mut found=false;
@@ -187,6 +187,7 @@ pub(super) fn verified_managed_sdk(config:&ProvisionConfig)->bool {
         || !real_file(&tools.join("bin/avdmanager.bat")) || !real_file(&tools.join("bin/sdkmanager.bat"))
         || !real_file(&tools.join("source.properties")) {return false}
     if !real_chain(&config.sdk_root,"emulator") || emulator_at(&config.sdk_root).is_none()
+        || !real_file(&config.sdk_root.join("emulator").join(exe_name("emulator-check")))
         || !package_metadata_matches(&config.sdk_root.join("emulator/package.xml"),"emulator") {return false}
     if !real_chain(&config.sdk_root,IMAGE_RELATIVE){return false}
     let image=managed_image_dir(config);
@@ -195,6 +196,19 @@ pub(super) fn verified_managed_sdk(config:&ProvisionConfig)->bool {
         && setting(&properties,"SystemImage.TagId")==Some("google_apis_playstore")
         && setting(&properties,"SystemImage.Abi")==Some("x86_64")
         && setting(&properties,"AndroidVersion.ApiLevel")==Some("35")
+}
+
+// The SDK may already be complete after the acceleration or AVD step failed.
+// Never run sdkmanager (including license review) for an already verified SDK.
+#[cfg(any(windows, test))]
+pub(super) fn prepare_managed_packages(
+    config: &ProvisionConfig, install: impl FnOnce() -> Result<(), ProvisionError>,
+) -> Result<bool, ProvisionError> {
+    if verified_managed_sdk(config) { return Ok(false); }
+    if !config.review_licenses { return Err(err("Managed SDK setup requires explicit review of SDK terms and package licenses.")); }
+    install()?;
+    if !verified_managed_sdk(config) { return Err(err("SDK Manager finished, but the emulator package or Google Play image did not verify. Check the managed SDK and retry; no AVD was created.")); }
+    Ok(true)
 }
 
 fn exact_managed_registration(config:&ProvisionConfig,name:&str)->Option<ManagedAvdRegistration>{

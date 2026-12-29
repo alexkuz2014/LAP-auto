@@ -353,6 +353,20 @@ pub use multi::{estimate_managed_avds, list_managed_avds, plan_managed_avds, pro
     ManagedAvdRegistration, ManagedAvdResourceEstimate, ManagedAvdSpec,
     MAX_MANAGED_AVDS, MIN_MANAGED_RAM_MB, MAX_MANAGED_RAM_MB, MAX_MANAGED_CPU_CORES};
 
+#[cfg(any(windows, test))]
+mod acceleration;
+
+/// Explicit worker-side diagnostic for a selected Windows SDK. No PATH lookup,
+/// SDK installation, AVD boot, or account/device access. Filesystem discovery
+/// (`detect`) deliberately never calls this or executes any external program.
+pub fn check_runtime_acceleration(runtime: &ProvisionedRuntime, cancel: &AtomicBool) -> Result<(), ProvisionError> {
+    check_cancel(cancel)?;
+    #[cfg(windows)]
+    { windows::check_accel(runtime, cancel) }
+    #[cfg(not(windows))]
+    { let _ = runtime; Err(err("Проверка аппаратного ускорения доступна только в Windows.")) }
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

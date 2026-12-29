@@ -4,6 +4,9 @@
 //! private local authentication and discovered gRPC endpoint.
 #![forbid(unsafe_code)]
 
+mod telegram_route;
+pub use telegram_route::TelegramRoutes;
+
 use lap_core::{Control, ControlError, ControlKey, Frame};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -238,6 +241,8 @@ pub struct SessionRegistry {
     // gate serializes operations within one instance. Never acquire the write
     // lock while holding an entry gate, or call a backend under state mutex.
     admission: RwLock<()>,
+    // One scoped Telegram grant set per registry; no overlapping replacement.
+    telegram_active: std::sync::atomic::AtomicBool,
 }
 impl SessionRegistry {
     pub fn new(limits: RegistryLimits, configs: Vec<InstanceConfig>, factory: &impl BackendFactory) -> Result<Self, RegistryError> {
@@ -271,7 +276,7 @@ impl SessionRegistry {
             if backend.is_owned_process_running().map_err(|_| RegistryError::BackendFailed)? { return Err(RegistryError::AmbiguousBackend); }
             entries.insert(spec.id.clone(), Arc::new(Entry { spec, backend, gate: Mutex::new(Lifecycle::Stopped) }));
         }
-        Ok(Self { limits, entries, state: Mutex::new(State::default()), admission: RwLock::new(()) })
+        Ok(Self { limits, entries, state: Mutex::new(State::default()), admission: RwLock::new(()), telegram_active: false.into() })
     }
     fn state(&self) -> Result<MutexGuard<'_, State>, RegistryError> { self.state.lock().map_err(|_| RegistryError::StateUnavailable) }
     fn owned_entry(&self, owner: OwnerId, id: &InstanceId) -> Result<Arc<Entry>, RegistryError> {
@@ -508,6 +513,7 @@ impl SessionRegistry {
 
 #[cfg(test)]
 mod tests {
+    mod telegram;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Barrier;

@@ -10,6 +10,9 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod scoped;
+pub use scoped::{run_scoped_bot, DeviceAction, DeviceResponse, ScopedDeviceControl};
+
 const API: &str = "https://api.telegram.org";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const MAX_PHOTO: usize = 10 * 1024 * 1024;
@@ -187,7 +190,7 @@ struct Message {
 trait Transport {
     fn updates(&self, offset: Option<i64>, timeout: u32) -> TransportResult<Vec<Update>>;
     fn message(&self, chat: i64, text: &str) -> TransportResult<()>;
-    fn photo(&self, chat: i64, frame: Frame) -> TransportResult<()>;
+    fn photo(&self, chat: i64, frame: Frame, target: Option<&str>) -> TransportResult<()>;
     fn menu(&self, chat: i64, text: &str, _rows: &[Vec<&str>]) -> TransportResult<()> { self.message(chat, text) }
 }
 
@@ -262,11 +265,12 @@ impl Transport for TelegramApi {
         Ok(())
     }
 
-    fn photo(&self, chat: i64, frame: Frame) -> TransportResult<()> {
+    fn photo(&self, chat: i64, frame: Frame, target: Option<&str>) -> TransportResult<()> {
         if frame.width == 0 || frame.height == 0 || frame.png.len() > MAX_PHOTO || !frame.png.starts_with(PNG_SIGNATURE) {
             return Err(TelegramFailure::transient());
         }
-        let caption = format!("{} × {} px", frame.width, frame.height);
+        let size = format!("{} × {} px", frame.width, frame.height);
+        let caption = target.map_or_else(|| size.clone(), |id| format!("{id}: {size}"));
         let photo = multipart::Part::bytes(frame.png).file_name("screen.png")
             .mime_str("image/png").map_err(|_| TelegramFailure::transient())?;
         let form = multipart::Form::new().text("chat_id", chat.to_string()).text("caption", caption).part("photo", photo);
@@ -278,6 +282,8 @@ impl Transport for TelegramApi {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Devices,
+    Select(Option<String>),
     Status,
     Screen,
     Tap(u32, u32),
@@ -303,6 +309,8 @@ fn command(text: &str) -> Option<Command> {
     if text.len() > 128 { return None; }
     let args: Vec<_> = text.split_ascii_whitespace().collect();
     match args.as_slice() {
+        ["/devices"] => Some(Command::Devices),
+        ["/select", id] if id.len() <= 32 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')) => Some(Command::Select(Some((*id).into()))),
         ["/status"] => Some(Command::Status),
         ["/screen"] => Some(Command::Screen),
         ["/tap", x, y] => Some(Command::Tap(coordinate(x)?, coordinate(y)?)),
@@ -351,7 +359,8 @@ fn accepted(update: Update, allowed: &BTreeSet<i64>, started: i64, now: i64) -> 
     let intent = command(&text).unwrap_or_else(|| {
         // Invalid arguments to built-in commands are never forwarded to extensions.
         let head = text.split_ascii_whitespace().next().unwrap_or_default();
-        if text.len() <= 512 && !matches!(head, "/status" | "/screen" | "/tap" | "/swipe" | "/home" | "/back" | "/start" | "/stop" | "/help" | "/menu" | "/calc") {
+        if head == "/select" { return Command::Select(None); } // Invalid selection clears the old target.
+        if text.len() <= 512 && !matches!(head, "/devices" | "/status" | "/screen" | "/tap" | "/swipe" | "/home" | "/back" | "/start" | "/stop" | "/help" | "/menu" | "/calc") {
             Command::Extension(text.clone())
         } else {
             Command::Help
@@ -416,7 +425,7 @@ fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: 
     // Never return raw adapter errors through Telegram.
     const FAILED: &str = "Не удалось выполнить команду. Проверьте локальное состояние перед повтором.";
     match action {
-        Command::Help => transport.message(chat, &help_text(extension)),
+        Command::Help | Command::Devices | Command::Select(_) => transport.message(chat, &help_text(extension)),
         Command::Menu => transport.menu(chat, &help_text(extension), &menu_rows(extension)),
         Command::CalculatorHelp => transport.message(chat, &calculator_help(extension)),
         Command::Extension(text) => {
@@ -431,7 +440,7 @@ fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: 
             Err(_) => transport.message(chat, FAILED),
         },
         Command::Screen => match control.screenshot() {
-            Ok(frame) if frame.width > 0 && frame.height > 0 && frame.png.len() <= MAX_PHOTO && frame.png.starts_with(PNG_SIGNATURE) => transport.photo(chat, frame),
+            Ok(frame) if frame.width > 0 && frame.height > 0 && frame.png.len() <= MAX_PHOTO && frame.png.starts_with(PNG_SIGNATURE) => transport.photo(chat, frame, None),
             _ => transport.message(chat, FAILED),
         },
         action => {
@@ -458,6 +467,10 @@ fn wait_or_stop(stop: &AtomicBool, mut wait: Duration) {
 }
 
 fn run_loop(transport: &dyn Transport, allowed: &BTreeSet<i64>, control: &dyn Control, stop: &AtomicBool, extension: Option<&dyn BotExtension>) -> Result<(), ControlError> {
+    poll(transport, allowed, stop, |chat, action| perform(transport, control, chat, action, extension))
+}
+
+fn poll(transport: &dyn Transport, allowed: &BTreeSet<i64>, stop: &AtomicBool, dispatch: impl Fn(i64, Command) -> TransportResult<()>) -> Result<(), ControlError> {
     if stop.load(Ordering::Acquire) { return Ok(()); }
     let started = unix_now();
     let mut backoff = Duration::from_secs(1);
@@ -496,7 +509,7 @@ fn run_loop(transport: &dyn Transport, allowed: &BTreeSet<i64>, control: &dyn Co
             let Some((chat, action)) = accepted(update, allowed, started, unix_now()) else { continue; };
             // Deliberately one polling thread and serial device operations. Never
             // replay a control action or a send with an unknown delivery outcome.
-            if let Err(error) = perform(transport, control, chat, action, extension) {
+            if let Err(error) = dispatch(chat, action) {
                 if error.kind == FailureKind::RateLimit { wait_or_stop(stop, error.delay(Duration::from_secs(5))); }
             }
         }
