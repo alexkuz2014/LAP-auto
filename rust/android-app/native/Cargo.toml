@@ -1,0 +1,14 @@
+[package]
+name = "lap-android-jni"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "lap_android_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+lap-android = { path = "../../crates/lap-android" }
+
+# Remain independent of the Windows/Linux workspace and lockfile.
+[workspace]

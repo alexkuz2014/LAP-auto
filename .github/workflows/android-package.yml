@@ -1,0 +1,145 @@
+name: Android local consent demo (experimental)
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/android-app/**'
+      - 'rust/crates/lap-android/**'
+      - 'rust/rust-toolchain.toml'
+      - '.github/workflows/android-package.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.101.0'
+  ANDROID_NDK_VERSION: '27.0.12077973'
+  ANDROID_PLATFORM: '35'
+  ANDROID_BUILD_TOOLS: '35.0.0'
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+    working-directory: rust/android-app
+
+jobs:
+  package:
+    name: Debug APK (local-only, arm64-v8a + x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Gradle 8.13 (AGP 8.13.2 is pinned in the build)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+          cache-provider: basic
+          cache-disabled: true
+          dependency-graph: disabled
+          build-scan-publish: false
+      - name: Install pinned Rust Android targets
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-linux-android --target x86_64-linux-android
+          rustup target list --installed --toolchain "$RUST_VERSION"
+      - name: Verify the official Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$sdk" || ! -d "$sdk" ]]; then
+            echo '::error::The GitHub runner does not have an official Android SDK environment.'
+            exit 1
+          fi
+          ndk="$sdk/ndk/$ANDROID_NDK_VERSION"
+          tools="$sdk/build-tools/$ANDROID_BUILD_TOOLS"
+          missing=()
+          [[ -f "$sdk/platforms/android-$ANDROID_PLATFORM/android.jar" ]] || missing+=("platforms;android-$ANDROID_PLATFORM")
+          [[ -x "$tools/aapt" && -x "$tools/apksigner" ]] || missing+=("build-tools;$ANDROID_BUILD_TOOLS")
+          [[ -f "$ndk/source.properties" ]] || missing+=("ndk;$ANDROID_NDK_VERSION")
+          if (( ${#missing[@]} > 0 )); then
+            sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$sdkmanager" ]]; then
+              sdkmanager="$(command -v sdkmanager || true)"
+            fi
+            if [[ -z "$sdkmanager" || ! -x "$sdkmanager" ]]; then
+              echo '::error::Required Android packages are missing and official sdkmanager is unavailable.'
+              exit 1
+            fi
+            # Reuse preaccepted GitHub runner licenses, never pipe yes or
+            # accept a new vendor agreement. EOF makes license prompts fail.
+            "$sdkmanager" --sdk_root="$sdk" --install "${missing[@]}" </dev/null || {
+              echo '::error::SDK/NDK installation failed; required packages or a runner-accepted license are unavailable.'
+              exit 1
+            }
+          fi
+          [[ -f "$sdk/platforms/android-$ANDROID_PLATFORM/android.jar" ]] || { echo '::error::SDK platform 35 missing.'; exit 1; }
+          [[ -x "$tools/aapt" && -x "$tools/apksigner" ]] || { echo '::error::Build Tools 35.0.0 missing.'; exit 1; }
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*27\.0\.12077973[[:space:]]*$' "$ndk/source.properties" || { echo '::error::Pinned NDK 27.0.12077973 missing.'; exit 1; }
+          for name in llvm-readelf aarch64-linux-android30-clang x86_64-linux-android30-clang; do
+            [[ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$name" ]] || { echo "::error::NDK tool missing: $name"; exit 1; }
+          done
+          {
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+          } >> "$GITHUB_ENV"
+      - name: Assemble experimental debug-signed APK
+        run: gradle --no-daemon :app:assembleDebug -Pandroid.builder.sdkDownload=false
+      - name: Verify APK manifest, local consent boundary, signing and ABIs
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          [[ -s "$apk" ]] || { echo '::error::Expected debug APK was not produced.'; exit 1; }
+          tools="$ANDROID_SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$tools/aapt" dump badging "$apk" | tee /tmp/lap-android-badging.txt
+          grep -Fq "package: name='org.lapauto.android'" /tmp/lap-android-badging.txt
+          grep -Fq "sdkVersion:'30'" /tmp/lap-android-badging.txt
+          grep -Fq "targetSdkVersion:'35'" /tmp/lap-android-badging.txt
+          "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > /tmp/lap-android-manifest.txt
+          grep -Fq 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION' /tmp/lap-android-manifest.txt
+          if grep -Eq 'android.permission.INTERNET|BIND_ACCESSIBILITY_SERVICE|INJECT_EVENTS' /tmp/lap-android-manifest.txt; then
+            echo '::error::Local-only consent demo unexpectedly requests networking or input-control permissions.'
+            exit 1
+          fi
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/lap-android-signature.txt
+          grep -Fq 'CN=Android Debug' /tmp/lap-android-signature.txt || { echo '::error::Expected a debug signing certificate.'; exit 1; }
+          work="$(mktemp -d)"
+          for abi in arm64-v8a x86_64; do
+            unzip -p "$apk" "lib/$abi/liblap_android_jni.so" > "$work/$abi.so"
+            [[ -s "$work/$abi.so" ]]
+            "$readelf" -h "$work/$abi.so" | tee "$work/$abi.elf"
+          done
+          grep -Eq 'Machine:.*AArch64' "$work/arm64-v8a.elf"
+          grep -Eiq 'Machine:.*(X86-64|x86_64)' "$work/x86_64.elf"
+          echo 'PASS debug APK package, consent permissions, signature and two native JNI ABIs.'
+      - name: Stage APK and SHA256
+        run: |
+          set -euo pipefail
+          out=app/build/outputs/local-consent-artifact
+          mkdir -p "$out"
+          cp app/build/outputs/apk/debug/app-debug.apk "$out/lap-auto-android-debug.apk"
+          cat > "$out/NOTICE.txt" <<'NOTICE'
+          Experimental local Android consent demo, debug-signed.
+          This APK is not a Play release. It has no Telegram connectivity or
+          automated input; screen projection requires explicit Android consent.
+          The CI build verifies package structure and signatures only.
+          No real device, emulator, game account, or sign-in was tested.
+          NOTICE
+          (cd "$out" && sha256sum lap-auto-android-debug.apk NOTICE.txt > SHA256SUMS)
+      - name: Upload experimental debug APK ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: lap-auto-android-local-consent-debug
+          path: rust/android-app/app/build/outputs/local-consent-artifact/
+          if-no-files-found: error
+          retention-days: 30
