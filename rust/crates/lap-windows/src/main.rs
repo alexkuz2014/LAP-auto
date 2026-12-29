@@ -3,12 +3,18 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod design;
+mod background;
+mod local_ui;
 
 use design::{Icon, Tab};
+use background::{BackgroundPolicy,NativeTray,TrayAction,WindowAction};
+use local_ui::{LocalCommand,LocalUi};
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
 use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
 use lap_planner::LocalPlanner;
+use lap_reminders::LocalReminders;
+use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
 use lap_provision::{detect, provision, ProvisionConfig, ProvisionEvent, ProvisionPlan, ProvisionedRuntime};
 use lap_tracker::TrackerExtension;
 use std::{
@@ -165,6 +171,7 @@ enum Event {
     BotStopped(bool),
     PairingReady(String),
     PairingFinished(PairingOutcome),
+    LocalResult { text:String, tracker_enabled:bool, persistent:bool },
 }
 
 fn safe_status(status: String) -> String {
@@ -292,6 +299,24 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>)
     }
 }
 
+enum LocalWork { Command(LocalCommand), Shutdown }
+fn local_worker(rx:Receiver<LocalWork>, tx:Sender<Event>, session:Arc<LocalSaas>) {
+    while let Ok(work)=rx.recv() {
+        let result=match work {
+            LocalWork::Shutdown=>break,
+            LocalWork::Command(LocalCommand::Execute(action))=>session.execute(action),
+            LocalWork::Command(LocalCommand::SetTracker(key))=>session.set_tracker_key(key.as_deref()).map(|_|{
+                if session.tracker_enabled(){"Tracker включён локально. Запросы выполняются только по вашим кнопкам.".into()}else{"Локальный Tracker выключен.".into()}
+            }),
+        };
+        let text=match result {
+            Ok(text)=>text.chars().filter(|c|!c.is_control()||*c=='\n').take(4300).collect(),
+            Err(error)=>format!("Ошибка: {}",safe_status(error.message().to_owned())),
+        };
+        let _=tx.send(Event::LocalResult{text,tracker_enabled:session.tracker_enabled(),persistent:session.is_persistent()});
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SetupState { Unknown, Checking, NeedInstall, Installing, Ready, Failed }
 
@@ -302,6 +327,12 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 
 struct LapApp {
     tab: Tab,
+    local_ui: LocalUi,
+    local_worker: Option<Sender<LocalWork>>,
+    local_join: Option<JoinHandle<()>>,
+    background: BackgroundPolicy,
+    tray: Option<NativeTray>,
+    stop_requested: bool,
     setup: SetupState,
     setup_message: String,
     setup_stage: String,
@@ -329,6 +360,7 @@ struct LapApp {
     pairing_command: Option<String>,
     pairing_id: Option<i64>,
     planner: Arc<LocalPlanner>,
+    remote_reminders: Arc<LocalReminders>,
     pending: Option<Pending>,
     busy: bool,
     preview_busy: bool,
@@ -353,8 +385,18 @@ impl LapApp {
         let worker_tx = tx.clone();
         let worker_privacy = Arc::clone(&privacy);
         let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy));
+        let mut local_ui=LocalUi::default();
+        let (local_worker,local_join)=match LocalSaas::new(1) {
+            Ok(session)=>{
+                local_ui.ready=true;local_ui.persistent=session.is_persistent();
+                let (local_tx,local_rx)=mpsc::channel();let event_tx=tx.clone();
+                let join=thread::spawn(move||local_worker(local_rx,event_tx,Arc::new(session)));
+                (Some(local_tx),Some(join))
+            }
+            Err(_)=>{local_ui.result="Ошибка: локальные инструменты не инициализированы.".into();(None,None)}
+        };
         Self {
-            tab: Tab::Overview, setup: SetupState::Unknown,
+            tab: Tab::Overview, local_ui, local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
             provision_stop: None, avd_root: None,
@@ -362,7 +404,7 @@ impl LapApp {
             token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
             pairing_stop: None, pairing_command: None, pairing_id: None,
-            planner: Arc::new(LocalPlanner::default()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
+            planner: Arc::new(LocalPlanner::default()), remote_reminders: Arc::new(LocalReminders::new()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
             status: "Настройте существующий AVD Android Studio. Запуск ничего не устанавливает.".into(),
         }
     }
@@ -491,7 +533,7 @@ impl LapApp {
         self.privacy.set(REMOTE);
         self.status = "Запущен поток Telegram; фактическое соединение проверяется фоновым опросом.".into();
         let tx = self.tx.clone();
-        let modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), Arc::new(tracker)];
+        let modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
         let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
             let ok = run_bot_with_extension(config, control, stop, extensions).is_ok();
@@ -536,6 +578,74 @@ impl LapApp {
             self.pairing_command = None;
             self.pairing_id = None;
             self.status = "Отмена проверки ID… Дождитесь остановки опроса Telegram.".into();
+        }
+    }
+    fn dispatch_local(&mut self,command:LocalCommand){
+        if self.local_ui.busy||!self.local_ui.ready||self.background.exiting{return;}
+        if let Some(worker)=&self.local_worker {
+            if worker.send(LocalWork::Command(command)).is_ok(){self.local_ui.busy=true;}
+            else{self.local_ui.ready=false;self.local_ui.result="Ошибка: локальный рабочий поток недоступен.".into();}
+        }
+    }
+    fn set_keep_running(&mut self,enabled:bool,ctx:&egui::Context){
+        self.background.keep_running=enabled;
+        if enabled {
+            if self.tray.is_none(){self.tray=NativeTray::new(ctx);}
+            self.status=if self.tray.is_some(){"Фоновый режим включён; закрытие окна сворачивает в трей."}else{"Фоновый режим включён; при недоступном трее закрытие сворачивает на панель задач."}.into();
+        }else{
+            self.tray=None;self.status="Фоновый режим выключен; закрытие окна завершит приложение.".into();
+        }
+    }
+    fn apply_window_action(&mut self,action:WindowAction,ctx:&egui::Context){
+        if matches!(action,WindowAction::HideToTray|WindowAction::Minimize|WindowAction::Exit){
+            if self.privacy.mode()==PREVIEW{self.close_preview();}
+            self.cancel_pairing();
+        }
+        match action{
+            WindowAction::HideToTray=>{ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}
+            WindowAction::Minimize=>{ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
+            WindowAction::Restore=>{
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            WindowAction::Exit=>{
+                self.privacy.set(IDLE);self.stop_bot_flag();self.clear_preview();self.cancel_provision();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+    fn request_stop_all(&mut self){
+        self.cancel_pairing();self.cancel_provision();
+        if self.privacy.mode()==PREVIEW{self.close_preview();}
+        self.stop_requested=true;
+        self.stop_bot_flag();
+        if self.pending.is_some(){self.pending=Some(Pending::Stop);self.stop_requested=false;}
+        self.finish_deferred_stop();
+    }
+    fn finish_deferred_stop(&mut self){
+        if !self.stop_requested||self.busy{return;}
+        if self.runtime.is_some(){self.stop_requested=false;self.transition(Pending::Stop);}
+        else if self.bot_state!=BotState::Stopped{self.privacy.set(IDLE);self.stop_bot_flag();}
+        else{self.stop_requested=false;self.status="Android и Telegram остановлены.".into();}
+    }
+    fn process_window_events(&mut self,ctx:&egui::Context){
+        while let Some(action)=self.tray.as_ref().and_then(|tray|tray.poll()){
+            match action{
+                TrayAction::Open=>{let action=self.background.restore();self.apply_window_action(action,ctx);}
+                TrayAction::Stop=>self.request_stop_all(),
+                TrayAction::Exit=>{let action=self.background.exit();self.apply_window_action(action,ctx);}
+            }
+        }
+        if ctx.input(|i|i.viewport().close_requested())&&!self.background.exiting{
+            let action=self.background.close_requested(self.tray.is_some());
+            if action!=WindowAction::Exit{ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
+            self.apply_window_action(action,ctx);
+        }
+        if let Some(tray)=self.tray.as_mut(){
+            let android=if self.runtime.is_some(){"AVD-сеанс"}else{"Android остановлен"};
+            let telegram=match self.bot_state{BotState::Stopped=>"TG выкл",BotState::Running=>"TG поток",BotState::Stopping=>"TG остановка"};
+            tray.update_status(&format!("LAP-auto · {android} · {telegram}"));
         }
     }
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -671,9 +781,13 @@ impl LapApp {
                         }
                     }
                 }
+                Event::LocalResult{text,tracker_enabled,persistent}=>{
+                    self.local_ui.busy=false;self.local_ui.result=text;self.local_ui.tracker_enabled=tracker_enabled;self.local_ui.persistent=persistent;
+                }
                 _ => {} // Stale privacy epoch; discard frame/action result.
             }
         }
+        self.finish_deferred_stop();
     }
     fn request_frame(&mut self) {
         if self.privacy.mode() != PREVIEW || self.preview_busy { return; }
@@ -696,8 +810,11 @@ impl Drop for LapApp {
         self.privacy.set(IDLE); self.stop_bot_flag();
         self.cancel_pairing(); self.cancel_provision();
         self.clear_preview(); self.token.clear(); self.tracker_key.clear();
+        self.tray=None;
+        if let Some(worker)=self.local_worker.take(){let _=worker.send(LocalWork::Shutdown);}
         let _ = self.worker.send(Work::Shutdown);
         if let Some(join) = self.worker_join.take() { let _ = join.join(); }
+        if let Some(join)=self.local_join.take(){let _=join.join();}
     }
 }
 
@@ -859,8 +976,13 @@ impl LapApp {
                 });
             });
         }
+        design::card(ui,|ui|{
+            design::title(ui,Icon::Planner,"Локальные инструменты");
+            design::muted(ui,"Задачи, профили, ресурсы, калькуляторы, ручные напоминания и Tracker — без Telegram и без Android.");
+            if design::action(ui,"Открыть инструменты",Icon::Arrow,true,true).clicked(){self.switch_tab(Tab::Tools);}
+        });
         design::card(ui, |ui| {
-            design::title(ui,Icon::Bot,"03 · Telegram");
+            design::title(ui,Icon::Bot,"Telegram · необязательно");
             design::muted(ui,"Отдельный бот, разрешённые user ID, ручные команды. Ключи остаются только в памяти.");
             if design::action(ui,"Настроить Telegram",Icon::Arrow,true,true).clicked(){self.switch_tab(Tab::Settings);}
         });
@@ -934,7 +1056,10 @@ impl LapApp {
         });
         self.status_card(ui);
     }
-    fn settings_view(&mut self,ui:&mut egui::Ui) {
+    fn tools_view(&mut self,ui:&mut egui::Ui){
+        if let Some(command)=self.local_ui.draw(ui){self.dispatch_local(command);}
+    }
+    fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         design::section(ui,"Настройки","Управляйте доступом локально. Всё чувствительное остаётся в памяти.");
         design::card(ui,|ui| {
             design::title(ui,Icon::Bot,"Telegram-бот");
@@ -986,6 +1111,16 @@ impl LapApp {
             ui.collapsing("Дополнительные параметры",|ui|self.manual_sdk(ui));
             design::muted(ui,"Путь и токены не сохраняются на диск приложением. Управляемый SDK и AVD остаются в локальной директории пользователя.");
         });
+        design::card(ui,|ui| {
+            design::title(ui,Icon::Settings,"Работа в фоне");
+            let mut keep=self.background.keep_running;
+            if ui.checkbox(&mut keep,"Оставлять приложение работающим после закрытия окна").changed(){self.set_keep_running(keep,ctx);}
+            design::muted(ui,if self.tray.is_some(){"В трее доступны открытие окна, остановка и явный выход."}else{"По умолчанию закрытие завершает процесс. При фоновом режиме без трея окно остаётся на панели задач."});
+            design::muted(ui,"Автозапуск Windows не включается. Скрытие закрывает локальный просмотр и не возобновляет Telegram автоматически.");
+            if design::action(ui,"Свернуть окно",Icon::Arrow,false,!self.background.exiting).clicked(){let action=self.background.minimize(self.tray.is_some());self.apply_window_action(action,ctx);}
+            if design::action(ui,"Остановить Android и Telegram",Icon::Stop,false,true).clicked(){self.request_stop_all();}
+            if design::action(ui,"Явный выход",Icon::Close,true,true).clicked(){let action=self.background.exit();self.apply_window_action(action,ctx);}
+        });
         self.status_card(ui);
         ui.vertical_centered(|ui| {design::muted(ui,format!("LAP-auto · v{} · Local first",env!("CARGO_PKG_VERSION")));});
     }
@@ -994,13 +1129,15 @@ impl LapApp {
 impl LapApp {
     fn render(&mut self,ctx:&egui::Context)->(f32,f32){
         self.drain_events(ctx);
+        self.process_window_events(ctx);
+        if self.background.exiting{return(0.0,0.0);}
         ctx.request_repaint_after(Duration::from_millis(150));
         egui::TopBottomPanel::top("portrait-header").frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(14,11))).show(ctx,|ui|self.header(ui));
         egui::TopBottomPanel::bottom("portrait-nav").exact_height(68.0)
             .frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(10,6)))
             .show(ctx,|ui|{
-                let width=((ui.available_width()-2.0*ui.spacing().item_spacing.x)/3.0).max(60.0);
-                ui.horizontal(|ui|{for tab in[Tab::Overview,Tab::Device,Tab::Settings]{
+                let width=((ui.available_width()-3.0*ui.spacing().item_spacing.x)/4.0).max(60.0);
+                ui.horizontal(|ui|{for tab in[Tab::Overview,Tab::Device,Tab::Tools,Tab::Settings]{
                     if design::tab_item(ui,tab,self.tab,width).clicked(){self.switch_tab(tab);}
                 }});
             });
@@ -1008,7 +1145,7 @@ impl LapApp {
             .show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
                 let available=ui.available_width();
                 ui.set_min_width(available);
-                match self.tab {Tab::Overview=>self.overview_view(ui),Tab::Device=>self.device_view(ui,ctx),Tab::Settings=>self.settings_view(ui)};
+                match self.tab {Tab::Overview=>self.overview_view(ui),Tab::Device=>self.device_view(ui,ctx),Tab::Tools=>self.tools_view(ui),Tab::Settings=>self.settings_view(ui,ctx)};
                 (available,ui.min_rect().width())
             }).inner}).inner
     }
@@ -1017,17 +1154,30 @@ impl eframe::App for LapApp {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){let _=self.render(ctx);}
 }
 
+fn check_local()->bool {
+    let Ok(session)=LocalSaas::new(1)else{return false;};
+    if session.tracker_enabled(){return false;}
+    let added=session.execute_at(LocalAction::Planner(PlannerAction::AddTask{category:Category::Construction,minutes:1,label:"offline smoke".into()}),10);
+    let tasks=session.execute_at(LocalAction::Planner(PlannerAction::Tasks),10);
+    let estimate=session.execute_at(LocalAction::Planner(PlannerAction::CalcTime{minutes:60,bonus_percent:100}),10);
+    let disabled_tracker=session.execute_at(LocalAction::Tracker(TrackerAction::Status),10);
+    added.is_ok()&&tasks.is_ok_and(|text|text.contains("offline smoke"))&&estimate.is_ok_and(|text|text.contains("0 ч 30 мин"))&&disabled_tracker.is_ok()
+}
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {}
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("LAP-auto native GUI — launch without arguments. --check-config: offline startup check. --version: package version.");
+            println!("LAP-auto native GUI — launch without arguments. --check-config: offline startup check. --check-local: no-token local module smoke. --version: package version.");
             return std::process::ExitCode::SUCCESS;
         }
         [arg] if arg == "--version" => {
             println!("lap-auto {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
+        }
+        [arg] if arg == "--check-local" => {
+            if check_local(){println!("Local planner and calculators available without Telegram token, emulator, or network.");return std::process::ExitCode::SUCCESS;}
+            eprintln!("Offline local smoke failed.");return std::process::ExitCode::FAILURE;
         }
         [arg] if arg == "--check-config" => {
             println!("GUI executable available; configuration is supplied interactively. No network or emulator checks performed.");
@@ -1066,7 +1216,7 @@ mod tests {
         let ctx=egui::Context::default();design::configure(&ctx);
         app.setup=SetupState::NeedInstall;
         app.setup_message="Synthetic setup status".into();
-        for width in [360.0,414.0] { for tab in [Tab::Overview,Tab::Device,Tab::Settings] {
+        for width in [360.0,414.0] { for tab in [Tab::Overview,Tab::Device,Tab::Tools,Tab::Settings] {
             app.tab=tab;
             let mut used=(0.0,0.0);
             let output=ctx.run(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::pos2(0.0,0.0),egui::vec2(width,800.0))), ..Default::default()},|ctx| {used=app.render(ctx);});
@@ -1074,6 +1224,18 @@ mod tests {
             assert!(used.0.is_finite()&&used.1.is_finite());
             assert!(used.1 <= used.0+4.0,"portrait content overflows: available {}, used {}",used.0,used.1);
         } }
+    }
+    #[test]
+    fn direct_local_smoke_needs_no_token_or_device(){assert!(check_local());}
+    #[test]
+    fn local_gui_worker_operates_without_telegram_or_android(){
+        let mut app=LapApp::new();assert!(app.token.is_empty()&&app.runtime.is_none()&&app.bot_state==BotState::Stopped);
+        app.dispatch_local(LocalCommand::Execute(LocalAction::Planner(PlannerAction::CalcTime{minutes:60,bonus_percent:100})));
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        let ctx=egui::Context::default();
+        while app.local_ui.busy && std::time::Instant::now()<deadline {app.drain_events(&ctx);thread::sleep(Duration::from_millis(5));}
+        assert!(!app.local_ui.busy&&app.local_ui.result.contains("0 ч 30 мин"));
+        assert!(app.token.is_empty()&&app.runtime.is_none()&&app.bot_state==BotState::Stopped);
     }
     #[test]
     fn avd_discovery_does_not_apply_results_for_another_path() {

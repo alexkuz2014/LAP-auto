@@ -70,6 +70,10 @@ function Test-HeadlessFlag([string]$Flag) {
 try {
     Test-HeadlessFlag '--help'
     Test-HeadlessFlag '--check-config'
+    if ($IsWindows) {
+        # Conditional on the new Windows local planner/lifecycle implementation.
+        Test-HeadlessFlag '--check-local'
+    }
 } finally {
     # Delete only the uniquely created empty-config sandbox, not user data.
     Remove-Item -LiteralPath $smokeDir -Recurse -Force

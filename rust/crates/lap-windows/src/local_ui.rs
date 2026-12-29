@@ -1,0 +1,191 @@
+//! Local, token-free control surface for the typed SaaS facade. Inputs enter
+//! explicit typed actions, never a generic command text or shell.
+use crate::design::{self, Icon};
+use eframe::egui;
+use lap_local::{Category, LocalAction, PlannerAction, ReminderAction, TrackerAction};
+
+pub enum LocalCommand { Execute(LocalAction), SetTracker(Option<String>) }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal }
+impl Section {
+    const ALL:[Self;6]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal];
+    fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка"}}
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Calculator{Time,Resources,Training}
+impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время улучшения",Self::Resources=>"Накопление ресурсов",Self::Training=>"Обучение войск"}}}
+
+pub struct LocalUi {
+    section:Section, category:Category, profile:String, task_label:String, task_minutes:String, task_id:String,
+    resource:String, amount:String, delta:String, calculator:Calculator, a:String,b:String,c:String,
+    reminder_category:Category, reminder_label:String, reminder_minutes:String, reminder_id:String,
+    tracker_key:String, uid:String, server:String, tag:String,
+    pub(crate) ready:bool, pub(crate) busy:bool, pub(crate) persistent:bool, pub(crate) tracker_enabled:bool,
+    pub(crate) result:String,
+}
+impl Default for LocalUi {
+    fn default()->Self{Self{section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
+        resource:"grain".into(),amount:"100".into(),delta:"+10".into(),calculator:Calculator::Time,a:"60".into(),b:"100".into(),c:"20".into(),
+        reminder_category:Category::Shield,reminder_label:String::new(),reminder_minutes:"30".into(),reminder_id:String::new(),
+        tracker_key:String::new(),uid:String::new(),server:String::new(),tag:String::new(),ready:false,busy:false,persistent:false,tracker_enabled:false,
+        result:"Выберите любое локальное действие. Telegram и Android для планирования не нужны.".into()}}
+}
+fn numeric<T:std::str::FromStr>(raw:&str)->Option<T>{raw.trim().parse().ok()}
+fn field(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str,limit:usize){
+    design::muted(ui,label);
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint).char_limit(limit).desired_width(ui.available_width()));
+}
+fn category_name(c:Category)->&'static str{match c{
+    Category::Construction=>"Строительство",Category::Research=>"Исследования",Category::Resources=>"Ресурсы",Category::Troops=>"Войска",
+    Category::Heroes=>"Герои",Category::Equipment=>"Снаряжение",Category::Alliance=>"Альянс",Category::Events=>"События",
+    Category::Caravans=>"Караваны",Category::Rewards=>"Награды",Category::Shield=>"Щит",Category::Reports=>"Отчёты",
+}}
+fn category(ui:&mut egui::Ui,id:&str,current:&mut Category){
+    design::muted(ui,"Категория");
+    egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(category_name(*current)).show_ui(ui,|ui| {
+        for c in Category::ALL {ui.selectable_value(current,c,category_name(c));}
+    });
+}
+fn buttons(ui:&mut egui::Ui,labels:&[&str])->Option<usize>{
+    let mut clicked=None;
+    let width=((ui.available_width()-ui.spacing().item_spacing.x*(labels.len().saturating_sub(1)) as f32)/labels.len().max(1) as f32).max(64.0);
+    ui.horizontal(|ui|{for(index,label)in labels.iter().enumerate(){if ui.add_sized([width,36.0],egui::Button::new(*label)).clicked(){clicked=Some(index);}}});clicked
+}
+fn plan(action:PlannerAction)->LocalCommand{LocalCommand::Execute(LocalAction::Planner(action))}
+fn remind(action:ReminderAction)->LocalCommand{LocalCommand::Execute(LocalAction::Reminders(action))}
+fn tracker(action:TrackerAction)->LocalCommand{LocalCommand::Execute(LocalAction::Tracker(action))}
+
+impl LocalUi {
+    pub fn draw(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::section(ui,"Локальные инструменты","Не нужен токен Telegram. Android тоже можно не запускать.");
+        let mut next=None;
+        design::card(ui,|ui|{
+            design::title(ui,Icon::Planner,"Ваш локальный профиль");
+            ui.horizontal(|ui|{design::badge(ui,"Без Telegram",design::ACCENT);design::badge(ui,if self.persistent{"На диске"}else{"В памяти"},design::MUTED);});
+            design::muted(ui,"Локальный владелец и профили отделены от Telegram-аккаунтов. Данные не объединяются автоматически.");
+            ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
+                field(ui,"Псевдоним профиля",&mut self.profile,"default",24);
+                if design::action(ui,"Выбрать профиль",Icon::Check,true,!self.profile.trim().is_empty()).clicked(){next=Some(plan(PlannerAction::SelectProfile{alias:self.profile.trim().into()}));}
+                match buttons(ui,&["Профили","Текущий"]){Some(0)=>next=Some(plan(PlannerAction::Profiles)),Some(1)=>next=Some(plan(PlannerAction::CurrentProfile)),_=>{}}
+            });
+        });
+        egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});
+        design::card(ui,|ui|{
+            ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
+                let selected=match self.section{
+                    Section::Tasks=>self.tasks(ui),Section::Resources=>self.resources(ui),Section::Calculators=>self.calculators(ui),
+                    Section::Reminders=>self.reminders(ui),Section::Tracker=>self.tracker(ui),Section::Journal=>self.journal(ui),
+                };
+                if selected.is_some(){next=selected;}
+            });
+        });
+        design::card(ui,|ui|{
+            design::title(ui,if self.result.starts_with("Ошибка"){Icon::Alert}else{Icon::Check},"Локальный результат");
+            if self.busy{ui.horizontal(|ui|{ui.spinner();design::muted(ui,"Выполняется один запрос…");});}
+            ui.label(egui::RichText::new(&self.result).size(12.5).color(if self.result.starts_with("Ошибка"){design::ERROR}else{design::TEXT}));
+            design::muted(ui,"Планирование и расчёты не выполняют действия в игре. Не вводите секреты в описания.");
+        });
+        next
+    }
+    fn tasks(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Planner,"Задачи");
+        let mut out=match buttons(ui,&["Все задачи","Сегодня"]){Some(0)=>Some(plan(PlannerAction::Tasks)),Some(1)=>Some(plan(PlannerAction::Today)),_=>None};
+        category(ui,"task-category",&mut self.category);
+        if design::action(ui,"Показать категорию",Icon::Search,false,true).clicked(){out=Some(plan(PlannerAction::Category{category:self.category}));}
+        field(ui,"Описание",&mut self.task_label,"Например: улучшить лабораторию",180);
+        field(ui,"Через сколько минут",&mut self.task_minutes,"30",6);
+        let minutes=numeric::<u64>(&self.task_minutes);
+        if design::action(ui,"Добавить задачу",Icon::Check,true,minutes.is_some()&&!self.task_label.trim().is_empty()).clicked(){if let Some(minutes)=minutes{out=Some(plan(PlannerAction::AddTask{category:self.category,minutes,label:self.task_label.clone()}));}}
+        ui.separator();field(ui,"ID задачи",&mut self.task_id,"1",16);
+        let id=numeric::<u64>(&self.task_id);
+        ui.add_enabled_ui(id.is_some(),|ui|match buttons(ui,&["Выполнено","Отменить"]){Some(0)=>if let Some(id)=id{out=Some(plan(PlannerAction::TaskDone{id}));},Some(1)=>if let Some(id)=id{out=Some(plan(PlannerAction::TaskCancel{id}));},_=>{}});
+        if design::action(ui,"Убрать закрытые задачи",Icon::Close,false,true).clicked(){out=Some(plan(PlannerAction::ArchiveTasks));}
+        design::muted(ui,"Открытые задачи сохраняются. ID смотрите в списке задач.");out
+    }
+    fn resources(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Planner,"Ручной инвентарь");let mut out=None;
+        if design::action(ui,"Показать остатки",Icon::Search,false,true).clicked(){out=Some(plan(PlannerAction::Resources));}
+        field(ui,"Название ресурса",&mut self.resource,"grain",24);
+        field(ui,"Текущий остаток",&mut self.amount,"100",16);
+        let amount=numeric::<u64>(&self.amount);
+        if design::action(ui,"Указать остаток",Icon::Check,true,amount.is_some()&&!self.resource.trim().is_empty()).clicked(){if let Some(amount)=amount{out=Some(plan(PlannerAction::ResourceSet{name:self.resource.trim().into(),amount}));}}
+        field(ui,"Изменение (+ / −)",&mut self.delta,"+10",16);let delta=numeric::<i64>(&self.delta);
+        if design::action(ui,"Применить изменение",Icon::Arrow,false,delta.is_some()&&!self.resource.trim().is_empty()).clicked(){if let Some(delta)=delta{out=Some(plan(PlannerAction::ResourceAdjust{name:self.resource.trim().into(),delta}));}}
+        design::muted(ui,"Это введённые вами числа, не живые показатели игры.");out
+    }
+    fn calculators(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Planner,"Калькуляторы");
+        egui::ComboBox::from_id_salt("local-calculator").width(ui.available_width()).selected_text(self.calculator.name()).show_ui(ui,|ui|for calc in [Calculator::Time,Calculator::Resources,Calculator::Training]{ui.selectable_value(&mut self.calculator,calc,calc.name());});
+        match self.calculator {
+            Calculator::Time=>{field(ui,"Базовое время, мин",&mut self.a,"60",16);field(ui,"Бонус скорости, %",&mut self.b,"100",16);}
+            Calculator::Resources=>{field(ui,"Цель",&mut self.a,"200",16);field(ui,"Текущий остаток",&mut self.b,"50",16);field(ui,"Ресурсов в час",&mut self.c,"20",16);}
+            Calculator::Training=>{field(ui,"Количество",&mut self.a,"100",16);field(ui,"Секунд на единицу",&mut self.b,"30",16);field(ui,"Число очередей",&mut self.c,"2",16);}
+        }
+        let action=match(self.calculator,numeric::<u64>(&self.a),numeric::<u64>(&self.b),numeric::<u64>(&self.c)){
+            (Calculator::Time,Some(minutes),Some(bonus_percent),_)=>Some(PlannerAction::CalcTime{minutes,bonus_percent}),
+            (Calculator::Resources,Some(target),Some(stock),Some(rate))=>Some(PlannerAction::CalcResources{target,stock,rate}),
+            (Calculator::Training,Some(count),Some(seconds),Some(queues))=>Some(PlannerAction::CalcTrain{count,seconds,queues}),_=>None,
+        };
+        if design::action(ui,"Рассчитать",Icon::Arrow,true,action.is_some()).clicked(){action.map(plan)}else{None}
+    }
+    fn reminders(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Alert,"Локальные напоминания");
+        design::muted(ui,"По умолчанию выключены. Напоминания проверяются вручную и не отправляют сообщения или команды в игру.");
+        let mut out=match buttons(ui,&["Включить","Выключить"]){Some(0)=>Some(remind(ReminderAction::Enable)),Some(1)=>Some(remind(ReminderAction::Disable)),_=>None};
+        match buttons(ui,&["Список","Наступившие"]){Some(0)=>out=Some(remind(ReminderAction::List)),Some(1)=>out=Some(remind(ReminderAction::Due)),_=>{}}
+        category(ui,"reminder-category",&mut self.reminder_category);
+        field(ui,"Описание",&mut self.reminder_label,"Продлить щит",180);field(ui,"Через минут",&mut self.reminder_minutes,"30",6);
+        let minutes=numeric::<u64>(&self.reminder_minutes);
+        if design::action(ui,"Добавить напоминание",Icon::Check,true,minutes.is_some()&&!self.reminder_label.trim().is_empty()).clicked(){if let Some(minutes)=minutes{out=Some(remind(ReminderAction::Add{category:self.reminder_category,minutes,label:self.reminder_label.clone()}));}}
+        field(ui,"ID напоминания (отдельно от задач)",&mut self.reminder_id,"1",16);let id=numeric::<u64>(&self.reminder_id);
+        ui.add_enabled_ui(id.is_some(),|ui|match buttons(ui,&["Подтвердить","Отменить"]){Some(0)=>if let Some(id)=id{out=Some(remind(ReminderAction::Acknowledge{id}));},Some(1)=>if let Some(id)=id{out=Some(remind(ReminderAction::Cancel{id}));},_=>{}});
+        if design::action(ui,"Убрать закрытые",Icon::Close,false,true).clicked(){out=Some(remind(ReminderAction::Archive));}out
+    }
+    fn tracker(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Link,"Tracker · read-only");
+        design::badge(ui,if self.tracker_enabled{"Включён локально"}else{"Выключен"},if self.tracker_enabled{design::ACCENT}else{design::MUTED});
+        design::muted(ui,"Отдельная локальная настройка стороннего сервиса. Только ваши явные запросы игрока или альянса отправляются поставщику; без Telegram.");
+        let mut out=None;
+        if !self.tracker_enabled{
+            design::muted(ui,"API-ключ вводится только здесь и не сохраняется.");
+            ui.add(egui::TextEdit::singleline(&mut self.tracker_key).password(true).hint_text("API-ключ Tracker").desired_width(ui.available_width()));
+            if design::action(ui,"Включить Tracker",Icon::Key,true,!self.tracker_key.trim().is_empty()).clicked(){out=Some(LocalCommand::SetTracker(Some(self.tracker_key.trim().into())));self.tracker_key.clear();}
+        }else if design::action(ui,"Отключить Tracker",Icon::Close,false,true).clicked(){out=Some(LocalCommand::SetTracker(None));}
+        if design::action(ui,"Проверить локальный статус",Icon::Check,false,true).clicked(){out=Some(tracker(TrackerAction::Status));}
+        field(ui,"UID игрока",&mut self.uid,"12345",20);let uid=numeric::<u64>(&self.uid);
+        if design::action(ui,"Запрос игрока",Icon::Search,true,self.tracker_enabled&&uid.is_some()).clicked(){if let Some(uid)=uid{out=Some(tracker(TrackerAction::Player{uid}));}}
+        field(ui,"Номер сервера",&mut self.server,"1",10);field(ui,"Тег альянса",&mut self.tag,"TAG",32);let server=numeric::<u32>(&self.server);
+        if design::action(ui,"Запрос альянса",Icon::Search,true,self.tracker_enabled&&server.is_some()&&!self.tag.trim().is_empty()).clicked(){if let Some(server)=server{out=Some(tracker(TrackerAction::Alliance{server,tag:self.tag.trim().into()}));}}
+        design::muted(ui,"Данные могут запаздывать; лимиты клиента и поставщика различаются.");out
+    }
+    fn journal(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        design::title(ui,Icon::Planner,"Журнал и сводка");let mut out=None;
+        if design::action(ui,"Сводка профиля",Icon::Overview,true,true).clicked(){out=Some(plan(PlannerAction::Report));}
+        if design::action(ui,"Журнал действий",Icon::Check,false,true).clicked(){out=Some(plan(PlannerAction::Audit));}
+        if design::action(ui,"Все возможности",Icon::Overview,false,true).clicked(){out=Some(plan(PlannerAction::Help));}
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn all_local_forms_fit_phone_width_without_worker_or_token(){
+        let ctx=egui::Context::default();design::configure(&ctx);
+        let mut local=LocalUi::default();local.ready=true;
+        for section in Section::ALL{
+            local.section=section;
+            let mut used=(0.0_f32,0.0_f32);
+            let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(360.,800.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(14))).show(ctx,|ui|{
+                    egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
+                        let available=ui.available_width();ui.set_min_width(available);
+                        assert!(local.draw(ui).is_none());used=(available,ui.min_rect().width());
+                    });
+                });
+            });
+            assert!(!output.shapes.is_empty());assert!(used.0.is_finite()&&used.1<=used.0+4.0,"{} overflows: {:?}",section.name(),used);
+        }
+    }
+}

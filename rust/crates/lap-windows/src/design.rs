@@ -14,10 +14,10 @@ pub const WARN: Color32 = Color32::from_rgb(247, 194, 112);
 pub const ERROR: Color32 = Color32::from_rgb(247, 136, 142);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tab { Overview, Device, Settings }
+pub enum Tab { Overview, Device, Tools, Settings }
 #[derive(Clone, Copy)]
 pub enum Icon {
-    Overview, Device, Settings, Bot, Shield, Refresh, Play, Stop, Download,
+    Overview, Device, Planner, Settings, Bot, Shield, Refresh, Play, Stop, Download,
     Check, Eye, Close, Back, Home, Key, Link, Search, Copy, Arrow, Alert,
 }
 
@@ -30,15 +30,15 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.faint_bg_color = CARD;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.selection.bg_fill = ACCENT_DARK;
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     style.visuals.widgets.inactive.bg_fill = CARD;
     style.visuals.widgets.inactive.weak_bg_fill = CARD;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 45, 59);
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(30, 45, 59);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     style.visuals.widgets.active.bg_fill = ACCENT_DARK;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     style.spacing.item_spacing = egui::vec2(8.0, 9.0);
     style.spacing.button_padding = egui::vec2(10.0, 7.0);
     style.spacing.interact_size = egui::vec2(38.0, 34.0);
@@ -64,6 +64,7 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let radius = |v:f32| rect.width()*v;
     match icon {
         Icon::Overview => { for x in [0.17,0.56] { for y in [0.17,0.56] {icon_rect(p,rect,x,y,0.27,0.27,s);} } }
+        Icon::Planner => { icon_rect(p,rect,0.18,0.16,0.64,0.72,s);path(p,rect,&[[0.33,0.08],[0.33,0.26]],s);path(p,rect,&[[0.67,0.08],[0.67,0.26]],s);path(p,rect,&[[0.30,0.47],[0.40,0.57],[0.57,0.39]],s);path(p,rect,&[[0.62,0.47],[0.72,0.47]],s);path(p,rect,&[[0.30,0.70],[0.70,0.70]],s); }
         Icon::Device => { icon_rect(p,rect,0.26,0.08,0.48,0.84,s); path(p,rect,&[[0.40,0.18],[0.60,0.18]],s); path(p,rect,&[[0.42,0.81],[0.58,0.81]],s); }
         Icon::Settings => { for (y,x) in [(0.23,0.36),(0.50,0.68),(0.77,0.42)] { path(p,rect,&[[0.13,y],[0.87,y]],s);p.circle_filled(at(x,y),radius(0.10),color); } }
         Icon::Bot => { path(p,rect,&[[0.11,0.44],[0.89,0.12],[0.73,0.86],[0.50,0.65],[0.36,0.78],[0.38,0.54],[0.11,0.44]],s);path(p,rect,&[[0.38,0.54],[0.73,0.27],[0.50,0.65]],s); }
@@ -99,7 +100,7 @@ pub fn section(ui:&mut Ui, title:&str, subtitle:&str) {
     if !subtitle.is_empty() { muted(ui,subtitle); }
 }
 pub fn card<R>(ui:&mut Ui, add:impl FnOnce(&mut Ui)->R)->R {
-    egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0,BORDER)).corner_radius(13)
+    egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(13)
         .inner_margin(egui::Margin::same(13)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add(ui)
@@ -113,7 +114,7 @@ pub fn title(ui:&mut Ui, icon:Icon, title:&str) {
     });
 }
 pub fn badge(ui:&mut Ui, text:&str, color:Color32) {
-    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0,BORDER)).corner_radius(9)
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(9)
         .inner_margin(egui::Margin::symmetric(8,5)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x=5.0;
@@ -132,7 +133,7 @@ pub fn action(ui:&mut Ui,label:&str,icon:Icon,primary:bool,enabled:bool)->Respon
         else if primary {(if response.hovered(){Color32::from_rgb(145,246,201)}else{ACCENT},BG)}
         else {(if response.hovered(){Color32::from_rgb(35,51,65)}else{PANEL},TEXT)};
     ui.painter().rect_filled(rect,9,fill);
-    if !primary || !enabled { ui.painter().rect_stroke(rect,9,Stroke::new(1.0,BORDER),egui::StrokeKind::Inside); }
+    if !primary || !enabled { ui.painter().rect_stroke(rect,9,Stroke::new(1.0_f32,BORDER),egui::StrokeKind::Inside); }
     let ir=Rect::from_center_size(egui::pos2(rect.left()+23.0,rect.center().y),egui::vec2(19.0,19.0));
     paint_icon(ui.painter(),ir,icon,if primary {ink}else{if enabled{ACCENT}else{ink}});
     ui.painter().with_clip_rect(rect.shrink(2.0)).text(egui::pos2(rect.left()+40.0,rect.center().y),Align2::LEFT_CENTER,label,FontId::proportional(13.5),ink);
@@ -142,12 +143,12 @@ pub fn icon_button(ui:&mut Ui,icon:Icon,tip:&str,enabled:bool)->Response {
     let enabled=enabled&&ui.is_enabled();
     let (rect,response)=ui.allocate_exact_size(egui::vec2(42.0,38.0),if enabled{Sense::click()}else{Sense::hover()});
     ui.painter().rect_filled(rect,9,if enabled&&response.hovered(){CARD}else{PANEL});
-    ui.painter().rect_stroke(rect,9,Stroke::new(1.0,BORDER),egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect,9,Stroke::new(1.0_f32,BORDER),egui::StrokeKind::Inside);
     paint_icon(ui.painter(),Rect::from_center_size(rect.center(),egui::vec2(20.0,20.0)),icon,if enabled{ACCENT}else{MUTED});
     response.on_hover_text(tip)
 }
 pub fn tab_item(ui:&mut Ui,tab:Tab,selected:Tab,width:f32)->Response {
-    let (label,icon)=match tab {Tab::Overview=>("Обзор",Icon::Overview),Tab::Device=>("Экран",Icon::Device),Tab::Settings=>("Настройки",Icon::Settings)};
+    let (label,icon)=match tab {Tab::Overview=>("Обзор",Icon::Overview),Tab::Device=>("Экран",Icon::Device),Tab::Tools=>("План",Icon::Planner),Tab::Settings=>("Настройки",Icon::Settings)};
     let (rect,response)=ui.allocate_exact_size(Vec2::new(width.max(60.0),53.0),Sense::click());
     let active=tab==selected;
     if active || response.hovered() {ui.painter().rect_filled(rect,10,if active{ACCENT_DARK}else{CARD});}

@@ -61,11 +61,50 @@ jobs:
             cargo +${{ env.RUST_VERSION }} generate-lockfile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      # Public crate downloads only. Never cache Cargo config/credentials or HOME.
+      - name: Cache public Cargo registry
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+          key: lap-cargo-registry-v1-${{ matrix.runner }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+      # Cache Windows dependency objects, not the packaged ZIP or executable.
+      - name: Restore Windows dependency objects
+        id: win-deps-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: |
+            rust/target/debug
+            rust/target/release
+            rust/target/${{ matrix.rust_target }}/debug
+            rust/target/${{ matrix.rust_target }}/release
+          key: lap-windows-dependency-objects-v1-package-${{ matrix.runner }}-${{ matrix.rust_target }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml') }}
+      - name: Rebuild workspace sources from this commit
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo +${{ env.RUST_VERSION }} clean --workspace --locked
+          if ($LASTEXITCODE -eq 0) {
+            cargo +${{ env.RUST_VERSION }} clean --workspace --locked --target ${{ matrix.rust_target }}
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Workspace cache cleanup failed; falling back to a clean target directory."
+            cargo +${{ env.RUST_VERSION }} clean --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Test core, emulator, planner, Android, tracker, provisioning and local tools
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-linux --all-targets
+      - name: Test Windows local UI and lifecycle (offline fixtures)
+        if: runner.os == 'Windows'
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-windows --all-targets
       - name: Build release executable
         run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p ${{ matrix.crate }} --bin ${{ matrix.bin }}
       - name: Headless native smoke test and stage download
@@ -78,3 +117,26 @@ jobs:
           path: rust/target/packages/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 30
+      # Only save after the full test/build/smoke workflow succeeded. Trim the
+      # workspace's own outputs first; keep reusable third-party dependencies.
+      - name: Remove workspace artifacts before dependency cache save
+        id: win-cache-trim
+        if: runner.os == 'Windows' && steps.win-deps-cache.outputs.cache-hit != 'true' && steps.win-deps-cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo +${{ env.RUST_VERSION }} clean --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +${{ env.RUST_VERSION }} clean --workspace --locked --target ${{ matrix.rust_target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save Windows dependency objects
+        if: runner.os == 'Windows' && steps.win-cache-trim.outcome == 'success' && steps.win-deps-cache.outputs.cache-hit != 'true' && steps.win-deps-cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            rust/target/debug
+            rust/target/release
+            rust/target/${{ matrix.rust_target }}/debug
+            rust/target/${{ matrix.rust_target }}/release
+          key: ${{ steps.win-deps-cache.outputs.cache-primary-key }}
