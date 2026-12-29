@@ -336,6 +336,135 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         .or_else(|| training(f))
 }
 
+/// A second bounded look at text in an already identified Residence layout.
+/// The regions locate *text*, not touches. Return observations only; never inject
+/// catalogue words, remove unrelated OCR (especially price warnings), or act.
+pub(crate) fn supplement(
+    f: &Frame<'_>,
+    provider: &lap_screen_text::TesseractProvider,
+) -> Vec<Word> {
+    let dispatch_context = f.height > f.width
+        && assignment_rows(f)
+        && has(f, "святилище", 60., (0, 100, 540, 900))
+        && (has(f, "обзор", 55., (5, 32, 370, 155))
+            || has(f, "отправить", 55., (600, 32, 985, 155)));
+    let list_context = f.height > f.width
+        && !assignment_rows(f)
+        && has(f, "выживших", 70., (230, 0, 850, 75))
+        && (has(f, "другое", 60., (680, 100, 995, 215))
+            || has(f, "фильтр", 70., (0, 870, 410, 999)));
+    if (!dispatch_context && !list_context) || occluded(f) {
+        return vec![];
+    }
+    // Crop and scale using the current frame dimensions; RGB is deliberate:
+    // grayscale can erase the dark outlines around white-on-blue button text.
+    let scan = |zone: (u32, u32, u32, u32), wanted: &[&str]| -> Option<Vec<Word>> {
+        let (x, y) = (f.width * zone.0 / 1000, f.height * zone.1 / 1000);
+        let (cw, ch) = (f.width * zone.2 / 1000 - x, f.height * zone.3 / 1000 - y);
+        if cw == 0 || ch == 0 || u64::from(cw) * u64::from(ch) > 600_000 {
+            return None;
+        }
+        let ow = (cw.saturating_mul(3)).clamp(1, 1400);
+        let oh = (u64::from(ch) * u64::from(ow) / u64::from(cw)).max(1) as u32;
+        if u64::from(ow) * u64::from(oh) > lap_screen_text::MAX_CROP_PIXELS {
+            return None;
+        }
+        let mut roi = image::RgbaImage::new(cw, ch);
+        for (u, v, p) in roi.enumerate_pixels_mut() {
+            let [r, g, b] = f.pixel(x + u, y + v)?;
+            *p = image::Rgba([r, g, b, 255]);
+        }
+        let enlarged =
+            image::imageops::resize(&roi, ow, oh, image::imageops::FilterType::CatmullRom);
+        let src = lap_screen_text::Frame::new(
+            1,
+            ow,
+            oh,
+            lap_screen_text::PixelFormat::Rgba8,
+            enlarged.as_raw(),
+        )
+        .ok()?;
+        let r = lap_screen_text::recognize(
+            &src,
+            lap_screen_text::Rect {
+                x: 0,
+                y: 0,
+                width: ow,
+                height: oh,
+            },
+            Some(provider),
+            lap_screen_text::Approval::ReadOneCrop,
+        )
+        .ok()?;
+        Some(
+            r.lines
+                .into_iter()
+                .flat_map(|l| l.words)
+                .filter_map(|s| {
+                    if !wanted.contains(&tokens(&s.text).as_str()) || s.confidence < 66. {
+                        return None;
+                    }
+                    let a = s.bounds;
+                    let (left, top) = (a.x * cw / ow, a.y * ch / oh);
+                    let right = ((a.x + a.width) * cw).div_ceil(ow);
+                    let bottom = ((a.y + a.height) * ch).div_ceil(oh);
+                    Some(Word {
+                        text: s.text,
+                        x: x + left,
+                        y: y + top,
+                        w: right - left,
+                        h: bottom - top,
+                        confidence: s.confidence,
+                    })
+                })
+                .collect(),
+        )
+    };
+    let mut result = vec![];
+    if dispatch_context {
+        if let Some(v) = scan(
+            (0, 319, 995, 407),
+            &["доктор", "выжившие", "оперативно", "отправлены"],
+        ) {
+            result.extend(v);
+        }
+        if let Some(v) = scan((250, 912, 747, 995), &["быстрая", "отправка"]) {
+            result.extend(v);
+        }
+    } else {
+        if let Some(v) = scan(
+            (0, 1, 995, 197),
+            &["список", "выживших", "обзор", "все", "отправить", "другое"],
+        ) {
+            result.extend(v);
+        }
+        if let Some(v) = scan((0, 911, 350, 995), &["фильтр"]) {
+            result.extend(v);
+        }
+    }
+    result
+}
+/// Only a higher-confidence reading *of the same word at the same place* replaces
+/// it; different positions stay ambiguous and unrelated text remains untouched.
+pub(crate) fn merge_supplement(words: &mut Vec<Word>, extras: Vec<Word>) {
+    for w in extras {
+        let canon = tokens(&w.text);
+        let close = |v: &Word| {
+            let (x, y) = (v.x + v.w / 2, v.y + v.h / 2);
+            tokens(&v.text) == canon
+                && x.abs_diff(w.x + w.w / 2) <= v.w.max(w.w) / 3
+                && y.abs_diff(w.y + w.h / 2) <= v.h.max(w.h) / 2 + 1
+        };
+        if let Some(v) = words.iter_mut().find(|v| close(v)) {
+            if w.confidence > v.confidence {
+                *v = w;
+            }
+        } else if words.len() < 1024 {
+            words.push(w);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +594,27 @@ mod tests {
         assert!(inspect(&frame(&p, &w)).unwrap().target.is_none());
     }
 
+    #[test]
+    fn supplemental_ocr_never_clears_an_overlay_or_a_second_target() {
+        let mut ws = vec![
+            w("Купить", 60, 300, 49, 12),
+            w("отправка", 102, 544, 55, 14),
+        ];
+        ws[1].confidence = 70.;
+        merge_supplement(
+            &mut ws,
+            vec![
+                w("отправка.", 103, 544, 54, 14),
+                w("отправка", 162, 544, 54, 14),
+            ],
+        );
+        assert_eq!(ws.len(), 3);
+        assert!(ws.iter().any(|a| a.text == "Купить"));
+        assert!(ws
+            .iter()
+            .filter(|a| tokens(&a.text) == "отправка")
+            .all(|a| a.confidence > 90.));
+    }
     #[test]
     fn training_is_read_only() {
         let ws = [

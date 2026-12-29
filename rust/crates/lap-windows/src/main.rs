@@ -367,7 +367,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                 let result = local_call(&runtime,&privacy,epoch,|c|c.screenshot()).and_then(PreviewPixels::decode)
                     .map(|px| {
                         let found=if privacy.preview(epoch) {lap_field_guide::reader::default_provider(lang)
-                            .and_then(|p|lap_field_guide::reader::read(px.width,px.height,&px.rgba,&p))}
+                            .and_then(|p|lap_field_guide::reader::read_while(px.width,px.height,&px.rgba,&p,||privacy.preview(epoch)))}
                             else{Err("Локальная сессия закрыта.")};
                         (px,found)
                     });

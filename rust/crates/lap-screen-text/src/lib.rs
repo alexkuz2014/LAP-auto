@@ -142,6 +142,10 @@ impl TesseractProvider {
         cmd
     }
 }
+/// Validate an explicitly selected local input before opening it. In particular
+/// UNC, device aliases, mapped drives and reparse components are not followed.
+#[cfg(windows)]
+pub fn fixed_local_file(path:&Path)->bool{ordinary_chain(path,false)}
 fn ordinary_chain(path:&Path,last_dir:bool)->bool{
     if !path.is_absolute()||path.components().any(|c|matches!(c,Component::CurDir|Component::ParentDir))||
         path.components().collect::<PathBuf>().as_os_str()!=path.as_os_str(){return false;}

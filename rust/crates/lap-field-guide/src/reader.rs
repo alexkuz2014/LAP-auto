@@ -8,6 +8,13 @@ pub fn provider(exe:PathBuf,data:PathBuf,language:Language)->Result<TesseractPro
     TesseractProvider::new(exe,data,language).map_err(|_|"Локальный OCR или выбранный язык не найден. Проверьте комплект OCR и язык игры.")
 }
 pub fn read(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider)->Result<Option<Finding>,&'static str>{
+    read_while(width,height,pixels,provider,||true)
+}
+pub fn read_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,allowed:impl Fn()->bool)->Result<Option<Finding>,&'static str>{
+    let started=std::time::Instant::now();
+    let active=||allowed()&&started.elapsed()<std::time::Duration::from_secs(30);
+    if !active(){return Err("Разбор отменён.");}
+
     let band=u64::from(width)*u64::from(height);
     if width<120||height<120||width>4096||height>4096||band>8*1024*1024||band*4!=pixels.len() as u64{
         return Err("Размер кадра не поддерживается.")
@@ -23,6 +30,7 @@ pub fn read(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider)->Resu
     let mut conflict=false;
     for (scale,sparse,green) in [(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
         ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)] {
+        if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let w=(width as f64*scale).floor().max(1.0) as u32;
         let h=(height as f64*scale).floor().max(1.0) as u32;
         let mut sample=if w==width&&h==height { img.clone() } else {resize(&img,w,h,FilterType::Triangle)};
@@ -39,9 +47,14 @@ pub fn read(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider)->Resu
             Word{text:p.text,x,y,w:right-x,h:bottom-y,confidence:p.confidence}
         }).collect::<Vec<_>>();
         let f=Frame{width,height,rgba:pixels,words:&words};
+        if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         if green {
             if let Some(extra)=crate::city::prerequisite_words(&f,provider){words.extend(extra);}
+        }else{
+            let extra=crate::survivors::supplement(&f,provider);
+            crate::survivors::merge_supplement(&mut words,extra);
         }
+        if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let f=Frame{width,height,rgba:pixels,words:&words};
         if let Some(result)=crate::inspect(&f) {
             // The after-state has precedence over a partially visible underlying
@@ -70,6 +83,16 @@ pub fn compare_pngs(before:&Path,after:&Path,p:&TesseractProvider)->Result<crate
 pub fn read_png_sized(path:&Path,p:&TesseractProvider)->Result<((u32,u32),Option<Finding>),&'static str>{
     use std::io::{Read,Cursor};
     #[cfg(not(unix))] use std::fs::File;
+    #[cfg(windows)]
+    let owned=if path.is_absolute(){path.to_owned()}else{
+        std::env::current_dir().map_err(|_|"Недоступна текущая папка.")?.join(path)
+    };
+    #[cfg(windows)]
+    let path=crate::portable::local_input(owned).ok_or("Нужен обычный PNG на локальном диске Windows (не сетевой путь).")?;
+    #[cfg(windows)]
+    let path=path.as_path();
+    #[cfg(windows)]
+    if !o::fixed_local_file(path){return Err("Нужен обычный PNG на локальном диске Windows, не ссылка или сетевой путь.");}
     if !path.symlink_metadata().is_ok_and(|m|m.is_file()&&m.len()<=10*1024*1024){return Err("Нужен обычный локальный PNG до 10 МиБ.")}
     #[cfg(unix)] let fd={
         use std::{fs::OpenOptions,os::unix::fs::OpenOptionsExt};

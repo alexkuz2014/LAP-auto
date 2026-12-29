@@ -5,16 +5,19 @@ use eframe::egui;
 use lap_field_guide::{Finding,reader::{default_provider,read_png,Language}};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
 pub type Answer=Result<Option<Finding>,&'static str>;
+enum FileAnswer{Single(Answer),Pair(Result<&'static str,&'static str>)}
 pub struct Guide{
     pub lang:Language,
     pub result:Option<Answer>,
     path:String,
+    after:String,
+    pair_message:Option<&'static str>,
     pub demo_message:Option<&'static str>,
-    job:Option<Receiver<Answer>>,
+    job:Option<Receiver<FileAnswer>>,
 }
-impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,result:None,demo_message:None,path:String::new(),job:None}}}
+impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,result:None,demo_message:None,path:String::new(),after:String::new(),pair_message:None,job:None}}}
 impl Guide{
-    pub fn reset(&mut self){self.result=None;self.job=None;self.path.clear();self.demo_message=None;}
+    pub fn reset(&mut self){self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
     fn language(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{
             design::muted(ui,"Язык игры");
@@ -24,7 +27,8 @@ impl Guide{
     }
     fn poll(&mut self){
         if let Some(rx)=&self.job {match rx.try_recv(){
-            Ok(a)=>{self.result=Some(a);self.job=None;},
+            Ok(FileAnswer::Single(a))=>{self.result=Some(a);self.pair_message=None;self.job=None;},
+            Ok(FileAnswer::Pair(a))=>{self.result=None;self.pair_message=Some(a.unwrap_or_else(|e|e));self.job=None;},
             Err(mpsc::TryRecvError::Disconnected)=>{self.result=Some(Err("Не удалось выполнить локальный разбор."));self.job=None;},
             Err(mpsc::TryRecvError::Empty)=>{}
         }}
@@ -34,14 +38,22 @@ impl Guide{
         ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(ui.available_width()).hint_text("Путь к игровому PNG").char_limit(4096));
         let dropped=ui.ctx().input(|i|i.raw.dropped_files.last().and_then(|f|f.path.clone()));
         if let Some(path)=dropped{self.path=path.to_string_lossy().to_string();}
-        if design::action(ui,"Разобрать PNG",Icon::Search,false,!self.path.trim().is_empty()&&self.job.is_none()).clicked(){
+        ui.add(egui::TextEdit::singleline(&mut self.after).desired_width(ui.available_width())
+          .hint_text("Снимок ПОСЛЕ (необязательно)").char_limit(4096));
+        let label=if self.after.trim().is_empty(){"Разобрать PNG"}else{"Сравнить до/после"};
+        if design::action(ui,label,Icon::Search,false,!self.path.trim().is_empty()&&self.job.is_none()).clicked(){
             self.start_file();
         }
     }
     fn start_file(&mut self){
         let path=PathBuf::from(self.path.trim().trim_matches('"'));let lang=self.lang;
-        let (tx,rx)=mpsc::channel();self.job=Some(rx);self.result=None;
-        thread::spawn(move||{let r=default_provider(lang).and_then(|p|read_png(&path,&p));let _=tx.send(r);});
+        let after=self.after.trim().trim_matches('"').to_owned();
+        let (tx,rx)=mpsc::channel();self.job=Some(rx);self.result=None;self.pair_message=None;
+        thread::spawn(move||{let r=if after.is_empty(){
+            FileAnswer::Single(default_provider(lang).and_then(|p|read_png(&path,&p)))
+        }else{
+            FileAnswer::Pair(default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs(&path,std::path::Path::new(&after),&p)).map(|r|r.message))
+        };let _=tx.send(r);});
     }
     pub fn panel(&mut self,ui:&mut egui::Ui,live:bool,busy:bool)->bool{
         self.poll();
@@ -65,6 +77,7 @@ impl Guide{
                 ui.collapsing("Проверить по своему снимку (PNG)",|ui|self.file(ui));
             }
             if self.job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
+            if let Some(text)=self.pair_message{ui.strong("Сравнение кадров, без действий");design::muted(ui,text);}
             if let Some(a)=self.result {match a {
                 Ok(Some(r))=>{ui.strong(r.scene);design::muted(ui,r.detail);if let Some(t)=r.target{ui.label(format!("{} · {}, {}",t.label,t.x,t.y));}},
                 Ok(None)=>design::muted(ui,"Экран не распознан. Ничего не нажато. Проверьте язык и откройте игровой раздел."),

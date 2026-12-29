@@ -4,7 +4,7 @@ use std::path::PathBuf;
 pub fn checked_paths() -> Option<(PathBuf, PathBuf)> {
     #[cfg(windows)]
     {
-        let exe = local_exe(std::env::current_exe().ok()?)?;
+        let exe = local_input(std::env::current_exe().ok()?)?;
         let root = exe.parent()?.join("ocr");
         checked_at(&root, option_env!("LAP_BUNDLED_OCR_SHA256")?)
     }
@@ -18,7 +18,7 @@ pub fn checked_paths() -> Option<(PathBuf, PathBuf)> {
 // drive prefix, preserving the original UTF-16. Never turn UNC or device namespaces
 // into an executable location. Reparse and fixed-drive checks still apply downstream.
 #[cfg(windows)]
-fn local_exe(path: PathBuf) -> Option<PathBuf> {
+pub(crate) fn local_input(path: PathBuf) -> Option<PathBuf> {
     use std::{
         ffi::OsString,
         os::windows::ffi::{OsStrExt, OsStringExt},
@@ -200,9 +200,9 @@ mod tests {
     #[test]
     fn local_prefix_only() {
         let plain = PathBuf::from(r"C:\Игры\LAP\lap-auto.exe");
-        assert_eq!(local_exe(plain.clone()), Some(plain.clone()));
+        assert_eq!(local_input(plain.clone()), Some(plain.clone()));
         assert_eq!(
-            local_exe(PathBuf::from(r"\\?\C:\Игры\LAP\lap-auto.exe")),
+            local_input(PathBuf::from(r"\\?\C:\Игры\LAP\lap-auto.exe")),
             Some(plain)
         );
         for bad in [
@@ -212,7 +212,7 @@ mod tests {
             r"C:relative.exe",
             r"\\?\C:\a\..\x.exe",
         ] {
-            assert!(local_exe(PathBuf::from(bad)).is_none());
+            assert!(local_input(PathBuf::from(bad)).is_none());
         }
     }
     #[test]
