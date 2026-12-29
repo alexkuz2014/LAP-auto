@@ -1,0 +1,60 @@
+name: Standalone packages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2022
+            architecture: x64
+            binary: lap-auto.exe
+          - target: linux-x64
+            runner: ubuntu-22.04
+            architecture: x64
+            binary: lap-auto
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+            binary: lap-auto
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up native Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+      - name: Install build tool
+        run: python -m pip install -r requirements-build.txt
+      - name: Offline unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Prepare build directory
+        run: python -c "from pathlib import Path; Path('build/pyinstaller').mkdir(parents=True, exist_ok=True)"
+      - name: Freeze standalone application
+        run: python -m PyInstaller --noconfirm --clean --onefile --console --noupx --name lap-auto --paths . --workpath build/pyinstaller --specpath build --distpath dist scripts/pack_entry.py
+      - name: Smoke-test native binary and stage deliverables
+        run: python scripts/package-checksums.py --exe dist/${{ matrix.binary }} --output dist/package/${{ matrix.target }}
+      - name: Upload downloadable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: lap-auto-${{ matrix.target }}
+          path: dist/package/${{ matrix.target }}/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30

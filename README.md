@@ -4,7 +4,44 @@ MVP удалённого ручного управления Android-устро�
 
 В этой версии нет автокликера, игрового бота, обхода ограничений или автоматического входа в аккаунт. Используйте официальный клиент и только своё устройство/профиль, с соблюдением правил издателя. Автоматическое управление игровой сессией может быть запрещено правилами и привести к блокировке. Бот не принимает пароли, OTP или произвольные shell-команды.
 
-## Быстрый старт (Windows / Linux)
+## Скачать и запустить без Python (Windows / Linux)
+
+[Сборки GitHub Actions](https://github.com/alexkuz2014/LAP-auto/actions/workflows/package.yml) создают отдельные native-файлы. Откройте **успешный** запуск workflow нужного коммита, в разделе Artifacts скачайте архив вашей платформы:
+
+| Платформа | Артефакт | Файл |
+|---|---|---|
+| Windows x64 | `lap-auto-windows-x64` | `lap-auto.exe` |
+| Linux x64 | `lap-auto-linux-x64` | `lap-auto` |
+| Linux ARM64 | `lap-auto-linux-arm64` | `lap-auto` (если успешна сборка ARM64) |
+
+Установка Python или pip для этих standalone-файлов **не требуется**. Сборка не включает Android, игровой клиент и ADB; нужен уже установленный эмулятор/собственное устройство и доверенный [ADB Platform-Tools](https://developer.android.com/tools/releases/platform-tools) или `adb` из эмулятора. Linux требует совместимой архитектуры и системных библиотек (x64: Ubuntu 22.04/glibc 2.35+, ARM64: Ubuntu 24.04/glibc 2.39+). Бинарники не подписаны, проверяйте источник и SHA256; не отключайте защитные механизмы ОС. Артефакты временные (30 дней) и обычно требуют входа в GitHub; наличие сборок подтверждается только зелёным запуском соответствующей CI-задачи.
+
+1. Распакуйте весь архив, сохраните README и `.env.example` рядом с исполняемым файлом; сравните контрольную сумму из `SHA256SUMS` с результатом `Get-FileHash .\lap-auto.exe -Algorithm SHA256` (Windows) или `sha256sum -c SHA256SUMS` (Linux).
+2. Создайте отдельного бота через [@BotFather](https://t.me/BotFather), впишите локально `BOT_TOKEN` и `ALLOWED_USER_IDS` в `.env`, скопированный из `.env.example`. `ADB_PATH` должен указывать на установленный `adb` или `adb.exe`.
+3. Откройте терминал **в распакованной папке**; сначала проверьте настройки без доступа к сети/Android.
+
+   Windows PowerShell:
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   .\lap-auto.exe --check-config
+   .\lap-auto.exe
+   ```
+
+   Linux:
+   ```bash
+   test -e .env || cp .env.example .env
+   chmod 600 .env
+   chmod +x lap-auto
+   ./lap-auto --check-config
+   ./lap-auto
+   ```
+
+4. Напишите `/start` своему боту в личном чате; `/devices`, `/status`, `/screen`. Если подключаете TCP ADB, задайте `ADB_CONNECT` и попробуйте `/reconnect`. Не передавайте токен или ключи другим людям.
+
+Подробнее: [подключение ADB, Windows, Linux и облако](docs/RUNTIME.md).
+
+## Альтернатива: запуск из исходников (Windows / Linux)
 
 1. Установите [Python 3.11+](https://www.python.org/downloads/) и [официальные Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools). Проверьте `python --version` и `adb version` (`python3` вместо `python` на некоторых Linux). Сторонние Python-пакеты не нужны.
 2. Создайте **отдельного** бота через [@BotFather](https://t.me/BotFather). Получите токен в приватном чате с ним. Не отправляйте токен в переписку и не публикуйте его. Указывать имя пользователя вместо числового Telegram ID нельзя.
