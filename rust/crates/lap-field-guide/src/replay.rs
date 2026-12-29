@@ -6,6 +6,8 @@ use crate::{Finding, Target};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ReplayState {
+    ModeledCollectionVerified,
+    Cancelled,
     IncompatibleFrames,
     NoCandidate,
     Ambiguous,
@@ -18,6 +20,8 @@ pub enum ReplayState {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ReplayEvent {
+    SandboxTapApplied,
+    SandboxBalanceVerified,
     CandidateLocated,
     SimulatedIntentOnly,
     ReceiptPanelObserved,
@@ -293,5 +297,347 @@ mod tests {
             run(&[surv(), f("Выжившие распределены", None)], &[]).state,
             ReplayState::Ambiguous
         );
+    }
+}
+
+// This local viewport is purpose-built for demonstrating the workflow. It
+// contains an original icon, layout-text annotations and seven-segment counters,
+// not a game client. There is deliberately no constructor for a real device.
+use crate::{Frame, Word};
+const VW: u32 = 592;
+const VH: u32 = 1000;
+const WALLET_X: u32 = 22;
+const STOCK_X: u32 = 147;
+const CY: u32 = 24;
+const OFF: [u8; 3] = [32, 35, 38];
+const ON: [u8; 3] = [173, 232, 186];
+const SEGMENTS: [(u32, u32); 7] = [(4, 0), (8, 3), (8, 9), (4, 12), (0, 9), (0, 3), (4, 6)];
+const DIGITS: [u8; 10] = [
+    0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110, 0b1101101, 0b1111101, 0b0000111,
+    0b1111111, 0b1101111,
+];
+struct View {
+    rgba: Vec<u8>,
+    words: Vec<Word>,
+    rev: u32,
+}
+impl View {
+    fn frame(&self) -> Frame<'_> {
+        Frame {
+            width: VW,
+            height: VH,
+            rgba: &self.rgba,
+            words: &self.words,
+        }
+    }
+}
+struct Sandbox {
+    revision: u32,
+    stock: u32,
+    wallet: u32,
+    x: u32,
+    y: u32,
+    touched: bool,
+    modal: bool,
+    known_layout: bool,
+}
+fn put(buf: &mut [u8], x: u32, y: u32, c: [u8; 3]) {
+    let i = ((y * VW + x) * 4) as usize;
+    buf[i..i + 3].copy_from_slice(&c);
+    buf[i + 3] = 255;
+}
+fn draw_counter(a: &mut [u8], x: u32, n: u32) {
+    for d in 0..4 {
+        let dig = (n / 10u32.pow(3 - d) % 10) as usize;
+        for (i, &(dx, dy)) in SEGMENTS.iter().enumerate() {
+            let color = if DIGITS[dig] & (1 << i) != 0 { ON } else { OFF };
+            for yy in 0..2 {
+                for xx in 0..2 {
+                    put(a, x + 16 * d + dx + xx, CY + dy + yy, color);
+                }
+            }
+        }
+    }
+}
+/// Read what the viewport actually rendered, not its private balance fields.
+fn counter(f: &Frame<'_>, x: u32) -> Option<u32> {
+    let mut value = 0;
+    for d in 0..4 {
+        let mut mask = 0u8;
+        for (i, &(dx, dy)) in SEGMENTS.iter().enumerate() {
+            match f.pixel(x + 16 * d + dx, CY + dy)? {
+                ON => mask |= 1 << i,
+                OFF => {}
+                _ => return None,
+            }
+        }
+        let count = DIGITS.iter().position(|v| *v == mask)? as u32;
+        value = value * 10 + count;
+    }
+    Some(value)
+}
+fn annotation(text: &str, x: u32, y: u32, w: u32) -> Word {
+    Word {
+        text: text.to_owned(),
+        x,
+        y,
+        w,
+        h: 12,
+        confidence: 100.0,
+    }
+}
+impl Sandbox {
+    fn new(x: u32, y: u32) -> Self {
+        Self {
+            revision: 1,
+            stock: 375,
+            wallet: 1200,
+            x,
+            y,
+            touched: false,
+            modal: false,
+            known_layout: true,
+        }
+    }
+    fn capture(&self) -> View {
+        let mut rgba = vec![0; (VW * VH * 4) as usize];
+        for p in rgba.chunks_exact_mut(4) {
+            p.copy_from_slice(&[42, 47, 44, 255]);
+        }
+        draw_counter(&mut rgba, WALLET_X, self.wallet);
+        draw_counter(&mut rgba, STOCK_X, self.stock);
+        let mut words = vec![
+            annotation("Мир", 520, 920, 36),
+            annotation("Почта", 510, 760, 50),
+        ];
+        if self.known_layout {
+            words.push(annotation("Лесопилка", self.x - 30, self.y + 46, 60));
+            if self.stock > 0 {
+                // Hand-authored geometric badge. The detector must rediscover
+                // its position; no target coordinate is passed to the agent.
+                for dy in -16_i32..=15 {
+                    for dx in -16_i32..=16 {
+                        if dx * dx + dy * dy >= 250 {
+                            continue;
+                        }
+                        let c = if dy >= 8 {
+                            [210, 208, 210]
+                        } else if dy <= -6 && dx < -3 {
+                            [198, 197, 196]
+                        } else if dx < -2 && (-1..6).contains(&dy) {
+                            [211, 209, 145]
+                        } else if dx >= 4 && dy >= 1 {
+                            [90, 188, 77]
+                        } else {
+                            [147, 103, 71]
+                        };
+                        put(
+                            &mut rgba,
+                            (self.x as i32 + dx) as u32,
+                            (self.y as i32 + dy) as u32,
+                            c,
+                        );
+                    }
+                }
+            }
+        }
+        if self.modal {
+            words.push(annotation("Купить", 231, 560, 56));
+        }
+        View {
+            rgba,
+            words,
+            rev: self.revision,
+        }
+    }
+    /// Single-use command with revision check & shape hit-testing. A retry or
+    /// miss cannot collect, spend, or act on another widget.
+    fn apply(&mut self, command: SandboxTap) -> bool {
+        if self.touched
+            || self.modal
+            || !self.known_layout
+            || self.stock == 0
+            || command.revision != self.revision
+            || command.label != "Метка древесины"
+            || command.x >= VW
+            || command.y >= VH
+        {
+            return false;
+        }
+        let dx = self.x.abs_diff(command.x);
+        let dy = self.y.abs_diff(command.y);
+        if dx * dx + dy * dy > 12 * 12 {
+            return false;
+        }
+        let Some(next) = self.wallet.checked_add(self.stock).filter(|n| *n < 10_000) else {
+            return false;
+        };
+        self.wallet = next;
+        self.stock = 0;
+        self.touched = true;
+        self.revision += 1;
+        true
+    }
+}
+struct SandboxTap {
+    revision: u32,
+    x: u32,
+    y: u32,
+    label: &'static str,
+}
+fn sandbox_run(s: &mut Sandbox, mut cancelled: impl FnMut() -> bool) -> ReplayReport {
+    if cancelled() {
+        return held(
+            ReplayState::Cancelled,
+            "Локальная демонстрация отменена до касания.",
+        );
+    }
+    let before = s.capture();
+    let f = before.frame();
+    let Some(found) = crate::inspect(&f) else {
+        return held(
+            ReplayState::NoCandidate,
+            "Лесопилка не распознана. Касания не было.",
+        );
+    };
+    if flow(&found) != Some(Flow::Timber) {
+        return held(
+            ReplayState::UnsupportedCandidate,
+            "Тип цели не подходит для демонстрационной лесопилки.",
+        );
+    }
+    let Some(t) = found.target else {
+        return held(ReplayState::NoCandidate, "Нет подтверждённой цели.");
+    };
+    let (Some(wallet), Some(stock)) = (counter(&f, WALLET_X), counter(&f, STOCK_X)) else {
+        return held(
+            ReplayState::ExpectedPanelMissing,
+            "Не удалось считать оба исходных счётчика; касания не было.",
+        );
+    };
+    if stock == 0 || wallet.checked_add(stock).is_none_or(|n| n >= 10_000) {
+        return held(
+            ReplayState::ExpectedPanelMissing,
+            "Некорректны исходные счётчики; касания не было.",
+        );
+    }
+    if cancelled() {
+        return held(
+            ReplayState::Cancelled,
+            "Локальная демонстрация отменена до касания.",
+        );
+    }
+    if !s.apply(SandboxTap {
+        revision: before.rev,
+        x: t.x,
+        y: t.y,
+        label: t.label,
+    }) {
+        return held(
+            ReplayState::Ambiguous,
+            "Локальный экран отклонил устаревшую цель или промах; повтора нет.",
+        );
+    }
+    let post = s.capture();
+    let after = post.frame();
+    let verified = post.rev == before.rev + 1
+        && counter(&after, WALLET_X) == Some(wallet + stock)
+        && counter(&after, STOCK_X) == Some(0)
+        && crate::inspect(&after).as_ref().and_then(flow) != Some(Flow::Timber);
+    if !verified {
+        return ReplayReport{state:ReplayState::ExpectedPanelMissing,message:"Одно касание выполнено только на учебном экране, но точное зачисление не подтверждено. Повторять нельзя.",
+            simulated_target:None,events:vec![ReplayEvent::CandidateLocated,ReplayEvent::SandboxTapApplied,ReplayEvent::StopWithoutRetry]};
+    }
+    ReplayReport{state:ReplayState::ModeledCollectionVerified,
+        message:"Только локальная модель: бот сам нашёл лесопилку и забрал 375 древесины одним касанием. На новом кадре запас 375 → 0, баланс 1 200 → 1 575. Игра и аккаунт не затрагивались.",
+        simulated_target:None,events:vec![ReplayEvent::CandidateLocated,ReplayEvent::SandboxTapApplied,ReplayEvent::SandboxBalanceVerified,ReplayEvent::StopWithoutRetry]}
+}
+/// Execute exactly one bounded collection in the built-in virtual town.
+/// This is separate from compare(), which cannot mutate anything.
+pub fn run_demo() -> ReplayReport {
+    run_demo_with_cancel(|| false)
+}
+pub fn run_demo_with_cancel(cancelled: impl FnMut() -> bool) -> ReplayReport {
+    sandbox_run(&mut Sandbox::new(280, 356), cancelled)
+}
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+    #[test]
+    fn real_detector_finds_relocated_badges_and_one_input_changes_rendered_totals() {
+        for (x, y) in [(240, 318), (385, 510), (196, 587)] {
+            let mut s = Sandbox::new(x, y);
+            let r = sandbox_run(&mut s, || false);
+            assert_eq!(r.state, ReplayState::ModeledCollectionVerified);
+            assert_eq!(s.revision, 2);
+            assert_eq!(
+                r.events
+                    .iter()
+                    .filter(|e| **e == ReplayEvent::SandboxTapApplied)
+                    .count(),
+                1
+            );
+            let after = s.capture();
+            assert_eq!(counter(&after.frame(), WALLET_X), Some(1575));
+            assert_ne!(
+                sandbox_run(&mut s, || false).state,
+                ReplayState::ModeledCollectionVerified
+            );
+            assert_eq!(s.revision, 2);
+        }
+    }
+    #[test]
+    fn cancelled_or_paid_or_unknown_city_never_taps() {
+        let mut s = Sandbox::new(310, 320);
+        let mut calls = 0;
+        assert_eq!(
+            sandbox_run(&mut s, || {
+                calls += 1;
+                calls == 2
+            })
+            .state,
+            ReplayState::Cancelled
+        );
+        s.modal = true;
+        assert_eq!(
+            sandbox_run(&mut s, || false).state,
+            ReplayState::NoCandidate
+        );
+        s.modal = false;
+        s.known_layout = false;
+        assert_eq!(
+            sandbox_run(&mut s, || false).state,
+            ReplayState::NoCandidate
+        );
+        assert_eq!((s.touched, s.wallet, s.stock), (false, 1200, 375));
+    }
+    #[test]
+    fn stale_revision_wrong_label_and_hit_miss_cannot_collect() {
+        let mut s = Sandbox::new(260, 300);
+        for (revision, x, y, label) in [
+            (0, 260, 300, "Метка древесины"),
+            (1, 270, 312, "Метка древесины"),
+            (1, 260, 300, "VIP"),
+            (1, u32::MAX, 300, "Метка древесины"),
+        ] {
+            assert!(!s.apply(SandboxTap {
+                revision,
+                x,
+                y,
+                label
+            }));
+        }
+        assert_eq!((s.revision, s.wallet, s.stock), (1, 1200, 375));
+    }
+    #[test]
+    fn corrupted_counter_cannot_be_a_receipt() {
+        let mut v = Sandbox::new(300, 400).capture();
+        put(
+            &mut v.rgba,
+            WALLET_X + SEGMENTS[0].0,
+            CY + SEGMENTS[0].1,
+            [255, 0, 0],
+        );
+        assert_eq!(counter(&v.frame(), WALLET_X), None);
     }
 }
