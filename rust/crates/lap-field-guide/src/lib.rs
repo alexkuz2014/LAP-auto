@@ -10,6 +10,7 @@ pub mod reader;
 pub mod city_stock_sim;
 mod city_grain;
 mod city_other;
+pub mod herb_hud;
 mod season_ore;
 pub mod gathering_plan;
 pub mod world_command;
