@@ -319,6 +319,37 @@ mod tests {
         }
     }
     #[test]
+    fn mixed_city_requires_focus_and_keeps_each_producer_distinct() {
+        use crate::{inspect_focused, Focus};
+        let mut s = Card::new();
+        s.farm(110, 150, false);
+        // Original second producer glyph, scaled for this synthetic 360px frame.
+        let (cx, cy) = (240_i32, 260_i32);
+        for y in -10_i32..=10 {
+            for x in -10_i32..=10 {
+                let (dx, dy) = (x * 16 / 10, y * 16 / 10);
+                if dx * dx + dy * dy >= 250 { continue; }
+                let c = if dy >= 8 { [210,208,210] }
+                    else if dy <= -6 && dx < -3 { [198,197,196] }
+                    else if dx < -2 && (-1..6).contains(&dy) { [211,209,145] }
+                    else if dx >= 4 && dy >= 1 { [90,188,77] }
+                    else { [147,103,71] };
+                s.rect((cx+x) as u32, (cy+y) as u32, 1, 1, c);
+            }
+        }
+        for (text, x, y, w) in [("Lumberyard", 210, 292, 60), ("Mail", 300, 490, 36)] {
+            s.words.push(Word { text:text.into(), x, y, w, h:12, confidence:92.0 });
+        }
+        let f = Frame { width:W, height:H, rgba:&s.v, words:&s.words };
+        let ambiguous = inspect_focused(&f, Focus::Any).unwrap();
+        assert_eq!(ambiguous.scene, "Город: несколько видов продукции");
+        assert!(ambiguous.target.is_none());
+        let grain = inspect_focused(&f, Focus::Grain).unwrap().target.unwrap();
+        let timber = inspect_focused(&f, Focus::Timber).unwrap().target.unwrap();
+        assert!(grain.x.abs_diff(110) < 6 && grain.y.abs_diff(150) < 6);
+        assert!(timber.x.abs_diff(240) < 6 && timber.y.abs_diff(260) < 6);
+    }
+    #[test]
     fn top_balance_or_field_without_badge_is_not_stock() {
         let mut s = Card::new();
         s.farm(110, 90, false);

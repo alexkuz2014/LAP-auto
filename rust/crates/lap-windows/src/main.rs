@@ -519,17 +519,24 @@ impl LapApp {
             status: INITIAL_HINT.into(),
         }
     }
-    fn clear_preview(&mut self) {
-        self.guide.reset();
+    /// Invalidate only the current frame within one private preview session.
+    /// The chosen recognizer, language, and unsaved planner inputs still apply.
+    fn discard_frame(&mut self) {
         self.display = None;
         self.drag_start = None;
+        self.guide.result = None;
+    }
+    /// Close/transition: discard the entire guide, including private inputs.
+    fn clear_preview(&mut self) {
+        self.discard_frame();
+        self.guide.reset();
         self.preview_busy = false;
     }
     fn post(&mut self, work: Work) -> bool {
         if self.worker.send(work).is_err() {
             self.busy = false;
-            self.preview_busy = false;
             self.privacy.set(IDLE);
+            self.clear_preview();
             self.status = "Внутренний рабочий поток недоступен. Перезапустите LAP-auto.".into();
             false
         } else { true }
@@ -956,13 +963,13 @@ impl LapApp {
     }
     fn request_frame(&mut self) {
         if self.privacy.mode() != PREVIEW || self.preview_busy { return; }
-        self.clear_preview(); self.preview_busy = true;
+        self.discard_frame(); self.preview_busy = true;
         self.status = "Получаем один локальный кадр…".into();
         self.post(Work::Refresh(self.privacy.epoch()));
     }
     fn local_action(&mut self, work: Work) {
         if self.privacy.mode() != PREVIEW || self.preview_busy { return; }
-        self.clear_preview(); self.preview_busy = true;
+        self.discard_frame(); self.preview_busy = true;
         self.post(work);
     }
     fn close_preview(&mut self) {
@@ -1248,10 +1255,10 @@ impl LapApp {
             self.status_card(ui);return;
         }
         if self.guide.panel(ui,true,self.preview_busy){
-            let lang=self.guide.lang;
-            self.clear_preview();self.preview_busy=true;
+            let (lang,focus)=(self.guide.lang,self.guide.focus);
+            self.discard_frame();self.preview_busy=true;
             self.status="Распознаём один свежий кадр только на компьютере…".into();
-            self.post(Work::InspectGame(self.privacy.epoch(),lang,self.guide.focus));
+            self.post(Work::InspectGame(self.privacy.epoch(),lang,focus));
         }
         design::card(ui,|ui| {
             ui.horizontal(|ui| {
@@ -1669,6 +1676,71 @@ mod tests {
         assert_eq!(fake.0.load(Ordering::SeqCst),0);
         privacy.set(REMOTE); assert!(remote.status().is_ok());
         assert_eq!(fake.0.load(Ordering::SeqCst),1);
+    }
+    #[test]
+    fn preview_selector_survives_scan_refresh_and_local_input_but_not_close() {
+        use lap_field_guide::Focus;
+        let mut app = LapApp::new();
+        let (fake_tx, fake_rx) = mpsc::channel();
+        app.worker = fake_tx; // Disconnect the real worker before touching any controls.
+        app.worker_join.take().unwrap().join().unwrap();
+        let ctx = egui::Context::default();
+        design::configure(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let epoch = app.privacy.set(PREVIEW);
+
+        // Render the actual device tab tall enough to reach the popup and button.
+        let frame = |app: &mut LapApp, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(414., 1500.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.device_view(ui, ctx));
+        });
+        let click = |app: &mut LapApp, label: &str| {
+            let at = text_at(&frame(app, vec![]), label).unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton {
+                    pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+                }]);
+            }
+        };
+        let pixel = || PreviewPixels { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
+        click(&mut app, "EN");
+        for focus in [Focus::Grain, Focus::Timber] {
+            let current = app.guide.focus.label();
+            click(&mut app, current);
+            click(&mut app, focus.label());
+            assert_eq!(app.guide.focus, focus);
+            click(&mut app, "Распознать игровой экран");
+            assert!(matches!(fake_rx.try_recv(), Ok(Work::InspectGame(e, GameLanguage::English, f)) if e == epoch && f == focus));
+            assert!(app.preview_busy && app.guide.focus == focus);
+            if focus == Focus::Grain {
+                app.tx.send(Event::GameFrame(epoch, Ok((pixel(), Ok(None))))).unwrap();
+                app.drain_events(&ctx);
+                assert!(app.display.is_some() && app.guide.result.is_some());
+                app.request_frame();
+                assert!(matches!(fake_rx.try_recv(), Ok(Work::Refresh(e)) if e == epoch));
+                assert!(app.display.is_none() && app.guide.result.is_none() && app.guide.focus == focus);
+                app.tx.send(Event::Frame(epoch, Ok(pixel()))).unwrap();
+                app.drain_events(&ctx);
+                app.local_action(Work::Key(epoch, ControlKey::Back));
+                assert!(matches!(fake_rx.try_recv(), Ok(Work::Key(e, ControlKey::Back)) if e == epoch));
+                app.tx.send(Event::LocalAction(epoch, true)).unwrap();
+                app.drain_events(&ctx);
+                assert!(app.guide.focus == focus && !app.preview_busy);
+            }
+        }
+        // The outstanding Timber job must not repopulate the UI after closing or
+        // after a new preview has opened. No Android device or account is used.
+        app.close_preview();
+        assert_eq!(app.guide.focus, Focus::Any);
+        app.tx.send(Event::GameFrame(epoch, Ok((pixel(), Ok(None))))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.display.is_none() && app.guide.result.is_none() && !app.preview_busy);
+        app.privacy.set(PREVIEW);
+        app.tx.send(Event::GameFrame(epoch, Ok((pixel(), Ok(None))))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.display.is_none() && app.guide.result.is_none());
     }
     #[test]
     fn preview_epoch_invalidates_queued_frames() {
