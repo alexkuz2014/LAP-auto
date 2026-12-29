@@ -151,7 +151,7 @@ fn java_candidates(config: &ProvisionConfig) -> Vec<PathBuf> {
         if let Some(root) = path_env(key) {
             candidates.push(root.join("Android").join("Android Studio").join("jbr"));
             candidates.push(root.join("Programs").join("Android Studio").join("jbr"));
-            for vendor in ["Eclipse Adoptium", "Microsoft", "Java"] {
+            for vendor in ["Eclipse Adoptium", "Amazon Corretto", "Microsoft", "Java"] {
                 if let Ok(entries) = fs::read_dir(root.join(vendor)) {
                     candidates.extend(entries.take(64).flatten().map(|entry| entry.path()));
                 }
@@ -346,6 +346,12 @@ fn extract_archive_kind(reader: impl Read + Seek, destination: &Path, cancel: &A
     }
     archive_root.map(|root| destination.join(root)).ok_or_else(|| err("Official archive had no root directory."))
 }
+
+mod multi;
+pub use multi::{estimate_managed_avds, list_managed_avds, plan_managed_avds, provision_managed_avds,
+    ManagedAvdAction, ManagedAvdInstance, ManagedAvdPlan, ManagedAvdPlanEntry,
+    ManagedAvdRegistration, ManagedAvdResourceEstimate, ManagedAvdSpec,
+    MAX_MANAGED_AVDS, MIN_MANAGED_RAM_MB, MAX_MANAGED_RAM_MB, MAX_MANAGED_CPU_CORES};
 
 #[cfg(windows)]
 mod windows;

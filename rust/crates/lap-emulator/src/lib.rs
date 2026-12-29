@@ -58,9 +58,29 @@ pub struct EmulatorConfig {
     pub headless: bool,
 }
 
+/// Bounded guest resource request for an explicitly selected owned AVD.
+/// These are official launch overrides, not a host reservation or guarantee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulatorResources {
+    pub memory_mb: u32,
+    pub cpu_cores: u8,
+}
+impl EmulatorResources {
+    pub fn validate(self) -> Result<(), ControlError> {
+        // AOSP current main-common.c enforces up to 3 GiB minimum on modern
+        // API/large profiles. LAP-auto accepts 3–8 GiB and 1–4 vCPU only.
+        if !(3072..=8192).contains(&self.memory_mb) || self.memory_mb % 256 != 0 {
+            return Err(err("Guest RAM must be 3072–8192 MiB in 256 MiB increments."));
+        }
+        if !(1..=4).contains(&self.cpu_cores) { return Err(err("Guest CPU cores must be from 1 to 4.")); }
+        Ok(())
+    }
+}
+
 /// One owned emulator invocation. No global process matching or adoption.
 pub struct ManagedEmulator {
     config: EmulatorConfig,
+    resources: Option<EmulatorResources>,
     owned: Mutex<Option<Owned>>,
 }
 
@@ -272,6 +292,14 @@ pub fn list_avds_in(emulator_path: &Path, avd_root: Option<&Path>) -> Result<Vec
         })
     }).map_err(|_| err("Could not start the SDK listing worker."))?
         .join().map_err(|_| err("The SDK listing worker failed."))?
+}
+
+fn append_resource_args(command:&mut Command,resources:EmulatorResources) -> Result<(),ControlError> {
+    resources.validate()?;
+    // Official AOSP Android Emulator cmdline-options.h and main-common.c:
+    // -memory sets guest RAM in MB, -cores sets guest vCPU count.
+    command.arg("-memory").arg(resources.memory_mb.to_string()).arg("-cores").arg(resources.cpu_cores.to_string());
+    Ok(())
 }
 
 fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path, avd_root: Option<&Path>) -> Command {
@@ -546,7 +574,14 @@ impl ManagedEmulator {
             return Err(err("An existing SDK emulator path and valid AVD name are required."));
         }
         // Construction does not inspect the host or execute the emulator.
-        Ok(Self { config, owned: Mutex::new(None) })
+        Ok(Self { config, resources: None, owned: Mutex::new(None) })
+    }
+    /// Configure fixed, validated per-AVD resource overrides without any I/O.
+    pub fn new_with_resources(config:EmulatorConfig,resources:EmulatorResources)->Result<Self,ControlError>{
+        resources.validate()?;
+        let mut emulator=Self::new(config)?;
+        emulator.resources=Some(resources);
+        Ok(emulator)
     }
     /// Check only our retained process handle. Does not connect to gRPC,
     /// observe the guest, read a screenshot, or send an input event.
@@ -587,6 +622,7 @@ impl Control for ManagedEmulator {
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
         let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
+        if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         // command-group 5.0.1 exposes this builder flag for Windows job
         // objects. Unix uses a fresh process group; Owned::drop handles it.
         #[cfg(windows)]
@@ -731,6 +767,20 @@ mod tests {
         fs::write(root.join("Pixel_8.ini"), format!("path={}\n",root.display())).unwrap();
         assert!(!avd_in_root(&root, &c.avd_name));
         assert!(resolve_avd_root(Some(Path::new("relative"))).is_err());
+    }
+
+    #[test]
+    fn per_avd_resources_are_validated_official_flags_only() {
+        let resources=EmulatorResources{memory_mb:4096,cpu_cores:2};
+        assert!(ManagedEmulator::new_with_resources(config(),resources).is_ok());
+        let c=config();let mut command=emulator_command(&c,Path::new("emulator"),Path::new("private"),None);
+        append_resource_args(&mut command,resources).unwrap();
+        let args:Vec<_>=command.get_args().map(|v|v.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[args.len()-4..],["-memory","4096","-cores","2"]);
+        assert!(!args.iter().any(|a|matches!(a.as_str(),"-wipe-data"|"-read-only"|"-grpc"|"-qemu")));
+        for invalid in [EmulatorResources{memory_mb:2048,cpu_cores:2},EmulatorResources{memory_mb:3073,cpu_cores:2},EmulatorResources{memory_mb:8192,cpu_cores:5}] {
+            assert!(ManagedEmulator::new_with_resources(config(),invalid).is_err());
+        }
     }
 
     #[test]

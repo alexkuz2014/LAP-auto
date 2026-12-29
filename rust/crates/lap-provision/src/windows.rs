@@ -281,6 +281,92 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
     Ok(verified)
 }
 
+/// Separate explicitly selected managed profiles. The same per-user SDK and
+/// exact official Play image are reused; no SDK updates if verified ready.
+pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],cancel:&AtomicBool,progress:&impl Fn(ProvisionEvent))->Result<Vec<ManagedAvdInstance>,ProvisionError>{
+    use super::multi::{managed_instance,validate_plan_for_provisioning,verified_managed_sdk};
+    if !cfg!(target_arch="x86_64") { return Err(err("Managed multi-AVD setup supports Windows x64 only.")); }
+    let base=managed_base()?;
+    if config.sdk_root!=base.join("sdk") || config.avd_root!=base.join("avd") { return Err(err("Multi-AVD setup is confined to the application-owned LocalAppData SDK and AVD directories.")); }
+    check_cancel(cancel)?;
+    // Validate all selected names and profile conflicts before any setup work.
+    let plan=plan_managed_avds(config,specs)?;
+    validate_plan_for_provisioning(config,&plan)?;
+    create_private_dir(&base)?;create_private_dir(&config.sdk_root)?;create_private_dir(&config.avd_root)?;
+    let lock_path=base.join("provision.lock");
+    if fs::symlink_metadata(&lock_path).is_ok() && !real_file(&lock_path) {return Err(err("Managed setup lock is not a regular file."));}
+    let _lock=OpenOptions::new().write(true).create(true).share_mode(0).open(&lock_path)
+        .map_err(|_|err("Managed provisioning is already running. Close other setup windows before retrying."))?;
+    let plan=plan_managed_avds(config,specs)?; // revalidate under the same lock as single-AVD setup
+    validate_plan_for_provisioning(config,&plan)?;
+    let fresh=plan.entries.iter().any(|entry|matches!(entry.action,ManagedAvdAction::CreateFresh));
+    if !plan.sdk_ready {
+        // Do not repair/update an incomplete SDK under existing managed AVDs
+        // that may contain accounts or currently be in use. The user can stop
+        // devices and use first-run SDK setup explicitly before retrying.
+        let mut existing=fs::read_dir(&config.avd_root).map_err(|_|err("Could not check the app-owned AVD directory."))?;
+        if existing.next().is_some() {return Err(err("The managed SDK is incomplete or unverified while existing AVD data is present. Stop devices and complete managed SDK setup separately; no AVD data was changed."));}
+    }
+    for name in ["user","licenses","emulator","system-images","system-images/android-35","system-images/android-35/google_apis_playstore","system-images/android-35/google_apis_playstore/x86_64","cmdline-tools","cmdline-tools/latest","cmdline-tools/latest/bin","cmdline-tools/latest/lib"] {
+        let path=config.sdk_root.join(name);
+        if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) {return Err(err("Managed SDK contains an unsafe directory; refusing setup."));}
+    }
+    let java=if fresh || !plan.sdk_ready {
+        create_private_dir(&config.sdk_root.join("user"))?;
+        Some(match java_candidates(config).iter().find_map(|candidate|java_at(candidate)){
+            Some(java)=>java,None=>ensure_java(config,cancel,progress)?,
+        })
+    }else{None};
+    if !plan.sdk_ready {
+        // Initial empty managed installation follows the same official review
+        // gates, without creating an unsolicited default LAP_Auto profile.
+        let java=java.as_deref().ok_or_else(||err("Could not prepare Java SDK tools."))?;
+        ensure_tools(config,cancel,progress)?;
+        emit(progress,"licenses","An official SDK Manager console will open. Review each package license yourself; no answers are automated.");
+        let mut licenses=java_command(config,java,false);licenses.arg("--licenses");
+        wait_child(licenses,true,cancel,LICENSE_TIMEOUT,false)?;
+        emit(progress,"packages","Installing official Android Emulator and Google Play Android 15 (x86_64), once for all selected profiles.");
+        let mut install=java_command(config,java,false);install.args(["--install","--channel=0","emulator",PLAY_IMAGE]);
+        wait_child(install,false,cancel,PACKAGE_TIMEOUT,false)?;
+        if !verified_managed_sdk(config){return Err(err("Official SDK package metadata or Google Play system image did not verify; no AVD profiles were created."));}
+    }else{emit(progress,"sdk","Reusing verified app-owned SDK and Google Play image without download or update.");}
+    let emulator=emulator_at(&config.sdk_root).ok_or_else(||err("Managed Android Emulator executable not found."))?;
+    let acceleration_runtime=ProvisionedRuntime{emulator_path:emulator,avd_name:specs[0].name.clone(),avd_root:Some(config.avd_root.clone())};
+    emit(progress,"acceleration","Checking official emulator hardware acceleration before preparing selected profiles.");
+    check_accel(&acceleration_runtime,cancel)?;
+    // One explicit profile at a time; no credential transfer, clones, wipes,
+    // force-overwrite flags, live guest boot, or auto-login. On interruption
+    // completed profiles remain valid and can be reused by the next batch.
+    let mut result=Vec::with_capacity(specs.len());
+    for spec in specs {
+        check_cancel(cancel)?;
+        let one=plan_managed_avds(config,std::slice::from_ref(spec))?;
+        match &one.entries[0].action {
+            ManagedAvdAction::ReuseExisting(_)=>emit(progress,"avd",format!("Reusing selected AVD {} without changing its data.",spec.name)),
+            ManagedAvdAction::BlockedConflict=>return Err(err("A selected managed AVD became conflicting during setup; existing data preserved.")),
+            ManagedAvdAction::CreateFresh=>{
+                let java=java.as_deref().ok_or_else(||err("Java is required to create a fresh AVD."))?;
+                emit(progress,"avd",format!("Creating a fresh independent Google Play AVD: {}.",spec.name));
+                let mut avd=java_command(config,java,true);
+                // Official avdmanager options -n/-k/-d/-p; Pixel 6 is an
+                // official normal Play-capable SDK profile (AOSP CLI tests).
+                // Explicit -p confines data to the app-owned AVD root.
+                let path=config.avd_root.join(format!("{}.avd",spec.name));
+                avd.args(["create","avd","-n",spec.name.as_str(),"-k",PLAY_IMAGE,"-d","pixel_6","-p"]).arg(path);
+                // AOSP AvdManagerCli.createAvd: an explicit device profile
+                // skips the custom hardware prompt. Close stdin; no canned
+                // responses whatsoever for this multi-profile flow.
+                wait_child(avd,false,cancel,TOOL_TIMEOUT,false)?;
+            }
+        }
+        let instance=managed_instance(config,spec)?;
+        if result.iter().any(|prior:&ManagedAvdInstance|prior.writable_avd_dir==instance.writable_avd_dir) {return Err(err("Two selected AVDs resolved to the same writable data directory; refusing the batch."));}
+        result.push(instance);
+    }
+    emit(progress,"ready",format!("Prepared {} independent selected AVDs. Sign in separately using each official Android UI; no account data was copied.",result.len()));
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

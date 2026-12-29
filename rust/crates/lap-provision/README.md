@@ -33,3 +33,19 @@ read-only discovery, Windows-safe path validation, archive extraction (including
 The earlier Windows core provisioning tests passed in CI; this native console hardening is tested by a new Windows CI run. The actual
 vendor download, official installer, acceleration check and Android boot have not
 been tested on Windows. The source does not include Google or Corretto binaries.
+
+## Несколько отдельных AVD (ядро, ещё не UI)
+
+`plan_managed_avds` и `provision_managed_avds` принимают 1–5 явно выбранных
+уникальных имён. Проверяют всю группу заранее; существующие точные совместимые
+регистрации используются без изменения, конфликт блокирует группу. Каждый новый
+AVD создаёт официальный AVdManager в отдельном каталоге `name.avd` из общего
+образа Google Play API 35. Никакого клонирования userdata, логинов, force/wipe,
+автоматического принятия лицензий. Частично завершённые профили не удаляются.
+
+Индивидуальные launch-параметры: 3072–8192 MiB RAM с шагом 256 MiB, 1–4 vCPU.
+Оценка планирования для пяти профилей по 3072 MiB: минимум 15 GiB гостевой RAM
+плюс запас для процессов и хоста; рекомендуемые диск/память/ядра являются
+эвристикой, а не измеренной производительностью или гарантией работы игры.
+Добавлены 4 fixture tests проверки ресурсов, метаданных, конфликтов и лицензий;
+реальное создание нескольких AVD и запуск не тестировались.
