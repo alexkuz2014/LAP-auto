@@ -1623,6 +1623,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-city-preset"
+version = "0.2.0"
+
+[[package]]
 name = "lap-core"
 version = "0.1.0"
 dependencies = [
@@ -1729,6 +1733,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-routines"
+version = "0.2.0"
+
+[[package]]
 name = "lap-session-registry"
 version = "0.2.0"
 dependencies = [
@@ -1759,6 +1767,7 @@ dependencies = [
  "lap-planner",
  "lap-provision",
  "lap-reminders",
+ "lap-routines",
  "lap-session-registry",
  "lap-tracker",
  "tray-icon",

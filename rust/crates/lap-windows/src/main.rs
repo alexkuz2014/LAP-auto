@@ -702,6 +702,7 @@ impl LapApp {
     }
     fn apply_window_action(&mut self,action:WindowAction,ctx:&egui::Context){
         if matches!(action,WindowAction::HideToTray|WindowAction::Minimize|WindowAction::Exit){
+            self.local_ui.suspend_lab();
             if self.privacy.mode()==PREVIEW{self.close_preview();}
             self.multi.close_preview();
             self.cancel_pairing();
@@ -955,6 +956,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
+        if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.suspend_lab(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();}
         self.tab = tab;
     }

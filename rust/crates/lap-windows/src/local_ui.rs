@@ -3,19 +3,23 @@
 use crate::design::{self, Icon};
 use eframe::egui;
 use lap_local::{Category, LocalAction, PlannerAction, ReminderAction, TrackerAction};
+#[path = "routine_ui.rs"]
+mod routine_ui;
+use routine_ui::RoutineUi;
 
 pub enum LocalCommand { Execute(LocalAction), SetTracker(Option<String>) }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal }
+enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal, Lab }
 impl Section {
-    const ALL:[Self;6]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal];
-    fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка"}}
+    const ALL:[Self;7]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal,Self::Lab];
+    fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка",Self::Lab=>"Лаборатория"}}
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Calculator{Time,Resources,Training}
 impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время улучшения",Self::Resources=>"Накопление ресурсов",Self::Training=>"Обучение войск"}}}
 
 pub struct LocalUi {
+    routine:RoutineUi,
     section:Section, category:Category, profile:String, task_label:String, task_minutes:String, task_id:String,
     resource:String, amount:String, delta:String, calculator:Calculator, a:String,b:String,c:String,
     reminder_category:Category, reminder_label:String, reminder_minutes:String, reminder_id:String,
@@ -24,7 +28,7 @@ pub struct LocalUi {
     pub(crate) result:String,
 }
 impl Default for LocalUi {
-    fn default()->Self{Self{section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
+    fn default()->Self{Self{routine:RoutineUi::default(),section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
         resource:"grain".into(),amount:"100".into(),delta:"+10".into(),calculator:Calculator::Time,a:"60".into(),b:"100".into(),c:"20".into(),
         reminder_category:Category::Shield,reminder_label:String::new(),reminder_minutes:"30".into(),reminder_id:String::new(),
         tracker_key:String::new(),uid:String::new(),server:String::new(),tag:String::new(),ready:false,busy:false,persistent:false,tracker_enabled:false,
@@ -56,10 +60,18 @@ fn remind(action:ReminderAction)->LocalCommand{LocalCommand::Execute(LocalAction
 fn tracker(action:TrackerAction)->LocalCommand{LocalCommand::Execute(LocalAction::Tracker(action))}
 
 impl LocalUi {
+    pub(crate) fn suspend_lab(&mut self){self.routine.suspend();}
     pub fn draw(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
         design::section(ui,"Мой план","Задачи, запасы и расчёты на этом компьютере.");
+        egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).height(340.0).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});
+        if self.section==Section::Lab{
+            self.routine.draw(ui);
+            return None;
+        }
+        self.suspend_lab();
         let mut next=None;
         design::card(ui,|ui|{
+
             design::state_line(ui,"Хранение плана",if self.persistent{"На диске"}else{"В памяти"},design::VIOLET);
             ui.collapsing("Сменить профиль",|ui|{
             design::muted(ui,"Локальный владелец и профили отделены от Telegram. Только один выбранный профиль можно связать по отдельному разрешению в Настройках.");
@@ -70,12 +82,11 @@ impl LocalUi {
             });
             });
         });
-        egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});
         design::card(ui,|ui|{
             ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
                 let selected=match self.section{
                     Section::Tasks=>self.tasks(ui),Section::Resources=>self.resources(ui),Section::Calculators=>self.calculators(ui),
-                    Section::Reminders=>self.reminders(ui),Section::Tracker=>self.tracker(ui),Section::Journal=>self.journal(ui),
+                    Section::Reminders=>self.reminders(ui),Section::Tracker=>self.tracker(ui),Section::Journal=>self.journal(ui),Section::Lab=>unreachable!(),
                 };
                 if selected.is_some(){next=selected;}
             });
@@ -171,6 +182,124 @@ impl LocalUi {
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    // Exercise the same native app entry point and real controls the user uses.
+    fn app_frame(app:&mut crate::LapApp,ctx:&egui::Context,t:f64,events:Vec<egui::Event>)->egui::FullOutput{
+        ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(360.,800.))),time:Some(t),events,..Default::default()},|ctx|{
+            let (available,used)=app.render(ctx);
+            assert!(used<=available+4.0,"lab UI overflow {used}>{available}");
+        })
+    }
+    fn position(out:&egui::FullOutput,label:&str)->Option<egui::Pos2>{
+        fn points(shape:&egui::Shape,label:&str,clip:egui::Rect,out:&mut Vec<egui::Pos2>){
+            match shape{
+                egui::Shape::Text(t) if t.galley.text()==label=>{
+                    let p=t.visual_bounding_rect().center();
+                    if clip.contains(p){out.push(p);}
+                }
+                egui::Shape::Vec(shapes)=>for shape in shapes{points(shape,label,clip,out);},
+                _=>{}
+            }
+        }
+        let mut candidates=Vec::new();
+        for clipped in &out.shapes{points(&clipped.shape,label,clipped.clip_rect,&mut candidates);}
+        if matches!(label,"Обзор"|"План"){candidates.into_iter().max_by(|a,b|a.y.total_cmp(&b.y))}
+        else{candidates.into_iter().min_by(|a,b|a.y.total_cmp(&b.y))}
+    }
+    fn click(app:&mut crate::LapApp,ctx:&egui::Context,t:&mut f64,label:&str){
+        *t+=0.02;
+        let page=app_frame(app,ctx,*t,vec![]);
+        let pos=position(&page,label).unwrap_or_else(||{
+            let labels=page.shapes.iter().filter_map(|s|if let egui::Shape::Text(t)=&s.shape{Some((t.galley.text(),t.visual_bounding_rect().center(),s.clip_rect))}else{None}).collect::<Vec<_>>();
+            panic!("missing visible control {label:?}; labels {labels:?}");
+        });
+        for pressed in [true,false]{
+            *t+=0.02;
+            app_frame(app,ctx,*t,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);
+        }
+    }
+    fn advance(app:&mut crate::LapApp,ctx:&egui::Context,t:&mut f64){
+        *t+=0.60;
+        app_frame(app,ctx,*t,vec![]);
+    }
+
+    #[test]
+    fn native_lab_path_auto_runs_pauses_stops_and_requires_new_consent(){
+        use lap_routines::{Stage,Status,Screen};
+        let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        let mut t=0.0;
+        click(&mut app,&ctx,&mut t,"Открыть план");
+        click(&mut app,&ctx,&mut t,"Задачи");
+        click(&mut app,&ctx,&mut t,"Лаборатория");
+        assert!(app.local_ui.section==Section::Lab);
+        // Initial go button must not produce a runner or an action without the grant.
+        click(&mut app,&ctx,&mut t,"Запустить сценарий");
+        assert_eq!(app.local_ui.routine.status(),None);
+        click(&mut app,&ctx,&mut t,"Разрешаю действия в учебной панели");
+        click(&mut app,&ctx,&mut t,"Запустить сценарий");
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Running(Stage::Open)));
+        advance(&mut app,&ctx,&mut t);
+        assert_eq!(app.local_ui.routine.actions(),1);
+        click(&mut app,&ctx,&mut t,"Пауза");
+        for _ in 0..3{advance(&mut app,&ctx,&mut t);}
+        assert_eq!(app.local_ui.routine.actions(),1);
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Paused(Stage::VerifyOpen)));
+        click(&mut app,&ctx,&mut t,"Продолжить сценарий");
+        // Leaving Plan never causes a catch-up action on return.
+        click(&mut app,&ctx,&mut t,"Обзор");
+        assert!(app.tab==crate::Tab::Overview);
+        for _ in 0..3{advance(&mut app,&ctx,&mut t);}
+        click(&mut app,&ctx,&mut t,"План");
+        assert!(app.tab==crate::Tab::Tools);
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Paused(Stage::VerifyOpen)));
+        assert_eq!(app.local_ui.routine.actions(),1);
+        click(&mut app,&ctx,&mut t,"Продолжить сценарий");
+        t+=0.60;
+        let mut hidden=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(360.,800.))),time:Some(t),..Default::default()};
+        hidden.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized=Some(true);
+        let _=ctx.run(hidden,|ctx|{app.render(ctx);});
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Paused(Stage::VerifyOpen)));
+        assert_eq!(app.local_ui.routine.actions(),1);
+        click(&mut app,&ctx,&mut t,"Продолжить сценарий");
+        for _ in 0..3{advance(&mut app,&ctx,&mut t);}
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Completed));
+        assert_eq!(app.local_ui.routine.actions(),2);
+        // A second job requires a fresh opt-in. The old result is not reset.
+        click(&mut app,&ctx,&mut t,"Запустить сценарий");
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Completed));
+        click(&mut app,&ctx,&mut t,"Только наблюдение");
+        advance(&mut app,&ctx,&mut t);
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Observed(Screen::Open)));
+        assert_eq!(app.local_ui.routine.actions(),0);
+        click(&mut app,&ctx,&mut t,"Разрешаю действия в учебной панели");
+        click(&mut app,&ctx,&mut t,"Запустить сценарий");
+        advance(&mut app,&ctx,&mut t);
+        click(&mut app,&ctx,&mut t,"Отменить сценарий");
+        for _ in 0..4{advance(&mut app,&ctx,&mut t);}
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Cancelled));
+        assert_eq!(app.local_ui.routine.actions(),1);
+        assert!(app.runtime.is_none()&&app.token.is_empty());
+    }
+    #[test]
+    fn native_lab_stops_after_unverified_action_without_duplicate(){
+        use lap_routines::{Failure,Status};
+        let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        let mut t=0.0;
+        click(&mut app,&ctx,&mut t,"Открыть план");
+        click(&mut app,&ctx,&mut t,"Задачи");
+        click(&mut app,&ctx,&mut t,"Лаборатория");
+        click(&mut app,&ctx,&mut t,"Тестовые сценарии");
+        // Disclosure animation settles before choosing an option.
+        advance(&mut app,&ctx,&mut t);
+        click(&mut app,&ctx,&mut t,"Обычный запуск");
+        click(&mut app,&ctx,&mut t,"Изменение не произошло");
+        click(&mut app,&ctx,&mut t,"Разрешаю действия в учебной панели");
+        click(&mut app,&ctx,&mut t,"Запустить сценарий");
+        for _ in 0..5{advance(&mut app,&ctx,&mut t);}
+        assert_eq!(app.local_ui.routine.status(),Some(Status::Failed(Failure::VerificationTimeout)));
+        assert_eq!(app.local_ui.routine.actions(),1);
+        assert!(app.token.is_empty()&&app.runtime.is_none());
+    }
     #[test]
     fn all_local_forms_fit_phone_width_without_worker_or_token(){
         let ctx=egui::Context::default();design::configure(&ctx);
