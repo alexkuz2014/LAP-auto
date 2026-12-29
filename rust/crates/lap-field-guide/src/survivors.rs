@@ -184,7 +184,7 @@ fn dispatch(f: &Frame<'_>) -> Option<Finding> {
     let unstable = has(f, "оперативно", 35., toast)
         || has(f, "доктор", 35., toast)
         || has(f, "отправлены", 35., toast);
-    let target = if unstable || blocked(f) {
+    let target = if unstable || blocked(f) || occluded(f) {
         None
     } else {
         button(f)
@@ -200,6 +200,111 @@ fn dispatch(f: &Frame<'_>) -> Option<Finding> {
         target,
     })
 }
+
+// The photographed Residence body is a light list and textured portraits. A
+// large low-texture dark rectangle over that body is inconsistent with either
+// the list or collection, even when OCR picked the wrong language for a dialog.
+fn occluded(f: &Frame<'_>) -> bool {
+    if f.width < 160 || f.height < 270 {
+        return true;
+    }
+    for iy in 0..15u64 {
+        for ix in 0..10u64 {
+            let at = |u: u64, v: u64| {
+                f.pixel(
+                    ((u64::from(f.width) * (35 + ix * 54 + u * 30)) / 1000) as u32,
+                    ((u64::from(f.height) * (147 + iy * 43 + v * 18)) / 1000) as u32,
+                )
+            };
+            let mut buckets = [[0u8; 4]; 45];
+            let mut n = 0;
+            for dy in 0..5 {
+                for dx in 0..9 {
+                    let Some([r, g, b]) = at(dx, dy) else {
+                        return true;
+                    };
+                    if r.max(g).max(b) <= 102 {
+                        buckets[n] = [r, g, b, 1];
+                        n += 1;
+                    }
+                }
+            }
+            if n < 38 {
+                continue;
+            }
+            for seed in &buckets[..n] {
+                if buckets[..n]
+                    .iter()
+                    .filter(|v| {
+                        v[0].abs_diff(seed[0]) <= 9
+                            && v[1].abs_diff(seed[1]) <= 9
+                            && v[2].abs_diff(seed[2]) <= 9
+                    })
+                    .count()
+                    >= 38
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collection(f: &Frame<'_>) -> Option<Finding> {
+    if f.height <= f.width
+        || u64::from(f.width) * 100 < u64::from(f.height) * 40
+        || u64::from(f.width) * 100 > u64::from(f.height) * 68
+    {
+        return None;
+    }
+    if !has(f, "список", 72., (40, 0, 480, 63))
+        || !has(f, "выживших", 78., (240, 0, 825, 65))
+        || !has(f, "обзор", 68., (10, 52, 350, 137))
+        || !has(f, "другое", 75., (695, 110, 990, 210))
+        || !has(f, "фильтр", 78., (5, 875, 390, 998))
+    {
+        return None;
+    }
+    let mut tab = f
+        .words
+        .iter()
+        .filter(|w| at(f, w, 80., (685, 55, 985, 137)) && tokens(&w.text) == "отправить");
+    let t = tab.next()?;
+    if tab.next().is_some() {
+        return None;
+    }
+    let x = t.x + t.w / 2;
+    let y = t.y + t.h / 2;
+    let (a, b) = (
+        t.x.checked_sub(f.width / 80)?,
+        t.x.checked_add(t.w)?.checked_add(f.width / 80)?,
+    );
+    let dark = |v: Option<[u8; 3]>| {
+        v.is_some_and(|[r, g, b]| {
+            (35..110).contains(&r)
+                && (42..125).contains(&g)
+                && (55..145).contains(&b)
+                && g >= r
+                && b >= g
+                && b - r >= 9
+        })
+    };
+    // Detached background bands on the *inactive* tab. A selected white tab
+    // must not be re-opened. The collection filter and other independent labels
+    // disambiguate workers from a shop, mail or march dispatch target.
+    let target = if !blocked(f) && !occluded(f) && dark(f.pixel(a, y)) && dark(f.pixel(b, y)) {
+        Some(Target {
+            x,
+            y,
+            label: "Открыть назначения выживших",
+        })
+    } else {
+        None
+    };
+    Some(Finding{scene:"Резиденция: коллекция выживших",detail:"Открыта коллекция. Вкладка «Отправить» ведёт к действующим назначениям; переключение вкладки само не меняет работников.",target})
+}
+
 fn training(f: &Frame<'_>) -> Option<Finding> {
     // This official guide shows only the modal; never project its crop into a full-screen tap.
     let upper = (0, 0, 999, 650);
@@ -226,7 +331,9 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
     if f.width == 0 || f.height == 0 || f.words.len() > 4096 {
         return None;
     }
-    dispatch(f).or_else(|| training(f))
+    dispatch(f)
+        .or_else(|| collection(f))
+        .or_else(|| training(f))
 }
 
 #[cfg(test)]
@@ -258,7 +365,7 @@ mod tests {
         ]
     }
     fn pixels() -> Vec<u8> {
-        let mut p = vec![0; 320 * 576 * 4];
+        let mut p = [205, 205, 205, 255].repeat(320 * 576);
         for y in 530..562 {
             for x in 106..216 {
                 let i = (y * 320 + x) * 4;
@@ -318,6 +425,46 @@ mod tests {
         assert_eq!(r.scene, DISPATCH_RECEIPT);
         assert!(r.target.is_none());
     }
+    #[test]
+    fn only_a_known_unselected_dispatch_tab_is_navigable() {
+        let mut ws = vec![
+            w("Список", 36, 8, 66, 14),
+            w("выживших", 116, 8, 100, 14),
+            w("Обзор", 30, 43, 40, 13),
+            w("Отправить", 222, 43, 73, 13),
+            w("Другое", 258, 85, 54, 13),
+            w("Фильтр", 22, 548, 50, 14),
+        ];
+        let mut p = pixels();
+        for y in 40..66 {
+            for x in 214..305 {
+                let i = (y * 320 + x) * 4;
+                p[i..i + 4].copy_from_slice(&[62, 77, 91, 255]);
+            }
+        }
+        let r = inspect(&frame(&p, &ws)).unwrap();
+        assert_eq!(r.target.unwrap().label, "Открыть назначения выживших");
+        ws.push(w("Купить", 60, 300, 49, 12));
+        assert!(inspect(&frame(&p, &ws)).unwrap().target.is_none());
+        ws.pop();
+        assert!(inspect(&frame(&pixels(), &ws)).unwrap().target.is_none());
+        ws.pop();
+        assert!(inspect(&frame(&p, &ws)).is_none());
+    }
+
+    #[test]
+    fn foreign_dark_dialog_blocks_even_if_ocr_misses_its_label() {
+        let w = words();
+        let mut p = pixels();
+        for y in 142..247 {
+            for x in 72..254 {
+                let i = (y * 320 + x) * 4;
+                p[i..i + 4].copy_from_slice(&[33, 37, 54, 255]);
+            }
+        }
+        assert!(inspect(&frame(&p, &w)).unwrap().target.is_none());
+    }
+
     #[test]
     fn training_is_read_only() {
         let ws = [
