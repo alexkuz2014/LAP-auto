@@ -1,0 +1,77 @@
+// Copyright (C) 2018 The Android Open Source Project
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Modified: deliberately limited wire-compatible client subset of the AOSP
+// emulator_controller.proto, emu-35-4-release blob b4d78402d9a23e328676181580076aec71452b61.
+// https://android.googlesource.com/platform/external/qemu/+/refs/heads/emu-35-4-release/android/android-grpc/services/emulator-controller/proto/emulator_controller.proto
+syntax = "proto3";
+package android.emulation.control;
+
+// Empty is wire-compatible with google.protobuf.Empty. No reflection is used.
+message Empty {}
+service EmulatorController {
+  rpc getStatus(Empty) returns (EmulatorStatus) {}
+  rpc getScreenshot(ImageFormat) returns (Image) {}
+  rpc sendTouch(TouchEvent) returns (Empty) {}
+  rpc sendKey(KeyboardEvent) returns (Empty) {}
+  rpc setVmState(VmRunState) returns (Empty) {}
+}
+message EmulatorStatus {
+  string version = 1;
+  uint64 uptime = 2;
+  bool booted = 3;
+}
+message Rotation {
+  enum SkinRotation { PORTRAIT = 0; LANDSCAPE = 1; REVERSE_PORTRAIT = 2; REVERSE_LANDSCAPE = 3; }
+  SkinRotation rotation = 1;
+}
+message FoldedDisplay {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 xOffset = 3;
+  uint32 yOffset = 4;
+}
+message ImageFormat {
+  enum ImgFormat { PNG = 0; RGBA8888 = 1; RGB888 = 2; }
+  ImgFormat format = 1;
+  Rotation rotation = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 display = 5;
+  FoldedDisplay foldedDisplay = 7;
+}
+message Image {
+  ImageFormat format = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  bytes image = 4;
+}
+message Touch {
+  int32 x = 1;
+  int32 y = 2;
+  int32 identifier = 3;
+  int32 pressure = 4;
+}
+message TouchEvent {
+  repeated Touch touches = 1;
+  int32 display = 2;
+}
+message KeyboardEvent {
+  enum KeyCodeType { Usb = 0; Evdev = 1; XKB = 2; Win = 3; Mac = 4; }
+  enum KeyEventType { keydown = 0; keyup = 1; keypress = 2; }
+  KeyCodeType codeType = 1;
+  KeyEventType eventType = 2;
+  int32 keyCode = 3;
+  string key = 4;
+}
+message VmRunState {
+  enum RunState { UNKNOWN = 0; RUNNING = 1; SHUTDOWN = 5; }
+  RunState state = 1;
+}

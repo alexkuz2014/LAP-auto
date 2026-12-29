@@ -1,0 +1,17 @@
+[package]
+name = "lap-emulator"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+lap-core = { path = "../lap-core" }
+command-group = "5.0.1"
+prost = "0.13"
+# Only for the official local EmulatorController gRPC service.
+tonic = { version = "0.12", features = ["transport"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+tempfile = "3"
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"

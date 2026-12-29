@@ -1,0 +1,564 @@
+//! Official Android Emulator gRPC control: no external ADB, guest shell,
+//! account credentials, or arbitrary automation API.
+//!
+//! The SDK emulator's automatic gRPC endpoint binds to IPv6 loopback and
+//! uses both console-token and JWT authentication. Passing explicit `-grpc`
+//! would instead bind all interfaces; we never pass it. The emulator writes
+//! a fresh registration beneath the private per-launch discovery directory.
+//! We accept only that registration (never a system-wide discovery scan), and
+//! check both unauthenticated rejection and authorized status before control.
+//! See AOSP qemu-setup.cpp, emu-master-dev, and android/android-grpc/docs.
+
+use command_group::{CommandGroup, GroupChild};
+use lap_core::{Control, ControlError, ControlKey, Frame};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::future::Future;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
+
+mod proto {
+    tonic::include_proto!("android.emulation.control");
+}
+use proto::emulator_controller_client::EmulatorControllerClient;
+use proto::{Empty, EmulatorStatus, Image, ImageFormat, KeyboardEvent, Touch, TouchEvent, VmRunState};
+
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+const MAX_DIMENSION: u32 = 8192;
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REGISTRATION: u64 = 65536;
+
+/// Existing, separately installed SDK emulator and persistent AVD.
+#[derive(Clone, Debug)]
+pub struct EmulatorConfig {
+    pub emulator_path: PathBuf,
+    pub avd_name: String,
+    /// Expected discovered gRPC port, or zero to accept the private auto port.
+    /// This does NOT control the host listener or enable an unauthenticated port.
+    pub grpc_port: u16,
+    /// Native-window mode permits local official Google UI login. The caller
+    /// must suspend remote capture/control while a user is signing in.
+    pub headless: bool,
+}
+
+/// One owned emulator invocation. No global process matching or adoption.
+pub struct ManagedEmulator {
+    config: EmulatorConfig,
+    owned: Mutex<Option<Owned>>,
+}
+
+#[derive(Clone)]
+struct Session {
+    port: u16,
+    authorization: MetadataValue<Ascii>,
+}
+
+struct Owned {
+    child: GroupChild,
+    _discovery: TempDir,
+    session: Option<Session>,
+    exited: bool,
+}
+
+fn err(message: &'static str) -> ControlError {
+    ControlError::new(message)
+}
+
+fn rpc_error(status: Status) -> ControlError {
+    // Never echo server messages, metadata, token, or screen bytes.
+    ControlError::new(format!("Emulator gRPC request failed ({:?}).", status.code()))
+}
+
+fn valid_avd(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn private_discovery() -> Result<TempDir, ControlError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("lap-emulator-");
+    // Windows's per-user LocalAppData inherits the account's private ACL.
+    // Never create registration directories in a shared Windows temp root.
+    #[cfg(windows)]
+    let directory = {
+        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| err("A private Windows LocalAppData directory is required."))?;
+        let local = PathBuf::from(local);
+        if !local.is_absolute() || !local.is_dir() {
+            return Err(err("A private Windows LocalAppData directory is required."));
+        }
+        builder.tempdir_in(local)
+    };
+    #[cfg(not(windows))]
+    let directory = builder.tempdir();
+    let directory = directory.map_err(|_| err("Could not create a private emulator discovery directory."))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .map_err(|_| err("Could not protect the emulator discovery directory."))?;
+    }
+    Ok(directory)
+}
+
+fn sensitive_env_name(key: &OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM")
+        || key == "TG_TOKEN" || key == "TG_BOT_ID"
+}
+
+fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.args(["-avd", config.avd_name.as_str(), "-grpc-use-token", "-grpc-use-jwt"]);
+    // Do NOT pass -grpc: AOSP qemu-setup.cpp switches to [::] if specified.
+    // No -wipe-data or snapshot overrides: retain the user's existing AVD data.
+    if config.headless {
+        command.arg("-no-window");
+    }
+    command.env("ANDROID_EMULATOR_DISCOVERY_DIR", discovery)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (key, _) in std::env::vars_os() {
+        if sensitive_env_name(&key) { command.env_remove(key); }
+    }
+    command
+}
+
+/// The discovery file contains private credentials; no Debug/Display of them.
+fn parse_registration(text: &str, config: &EmulatorConfig, root: &Path) -> Result<Session, ControlError> {
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        // Reject duplicate relevant keys rather than silently choose one.
+        if matches!(key, "avd.id" | "grpc.port" | "grpc.token" | "grpc.jwks")
+            && fields.insert(key, value.trim()).is_some()
+        {
+            return Err(err("Ambiguous emulator registration."));
+        }
+    }
+    if fields.get("avd.id").copied() != Some(config.avd_name.as_str()) {
+        return Err(err("Emulator registration does not match the requested AVD."));
+    }
+    let port = fields.get("grpc.port").and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p != 0).ok_or_else(|| err("The emulator did not register a valid gRPC port."))?;
+    if config.grpc_port != 0 && config.grpc_port != port {
+        return Err(err("The discovered gRPC port does not match the configured expected port."));
+    }
+    // Require JWT configuration in addition to the documented bearer-token
+    // compatibility mechanism. Never downgrade to a tokenless endpoint.
+    let jwks = fields.get("grpc.jwks").map(Path::new).filter(|p| p.is_absolute() && p.starts_with(root))
+        .ok_or_else(|| err("The emulator did not register private JWT discovery."))?;
+    if jwks.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(err("Invalid emulator JWT discovery path."));
+    }
+    let token = fields.get("grpc.token").filter(|v| (16..=512).contains(&v.len()) &&
+        v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'_' | b'-')))
+        .ok_or_else(|| err("The emulator did not register a valid authentication token."))?;
+    let mut authorization = MetadataValue::<Ascii>::try_from(format!("Bearer {token}"))
+        .map_err(|_| err("Invalid emulator authentication metadata."))?;
+    authorization.set_sensitive(true);
+    Ok(Session { port, authorization })
+}
+
+fn registration_filename(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("pid_") else { return false };
+    let Some(pid) = name.strip_suffix(".ini") else { return false };
+    let pid = pid.strip_suffix("_info").unwrap_or(pid);
+    pid.parse::<u32>().is_ok_and(|pid| pid != 0)
+        && !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn find_registration(root: &Path, config: &EmulatorConfig) -> Result<Option<Session>, ControlError> {
+    // Both SDK advertisement spellings exist. The override root is private,
+    // created for this invocation; no ~/.android or global host search.
+    let locations = [root.to_path_buf(), root.join("avd").join("running")];
+    let mut record = None;
+    for location in locations {
+        let md = match fs::symlink_metadata(&location) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(err("Could not read the private emulator discovery directory.")),
+        };
+        if !md.file_type().is_dir() || !fs::canonicalize(&location).is_ok_and(|p| p.starts_with(root)) {
+            return Err(err("Unsafe emulator discovery directory."));
+        }
+        let entries = fs::read_dir(&location).map_err(|_| err("Could not read the private emulator discovery directory."))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| err("Could not read emulator registration."))?;
+            if !entry.file_name().to_str().is_some_and(registration_filename) { continue; }
+            if record.is_some() { return Err(err("More than one emulator produced a private registration.")); }
+            let md = fs::symlink_metadata(entry.path()).map_err(|_| err("Could not validate emulator registration."))?;
+            if !md.file_type().is_file() || md.len() > MAX_REGISTRATION {
+                return Err(err("Unsafe emulator registration file."));
+            }
+            let file = fs::File::open(entry.path()).map_err(|_| err("Could not open emulator registration."))?;
+            let mut text = String::new();
+            file.take(MAX_REGISTRATION + 1).read_to_string(&mut text).map_err(|_| err("Could not read emulator registration."))?;
+            if text.len() as u64 > MAX_REGISTRATION { return Err(err("Oversized emulator registration.")); }
+            record = Some(parse_registration(&text, config, root)?);
+        }
+    }
+    Ok(record)
+}
+
+struct Rpc {
+    client: EmulatorControllerClient<Channel>,
+    auth: MetadataValue<Ascii>,
+}
+
+impl Rpc {
+    fn request<T>(&self, body: T) -> Request<T> {
+        let mut req = Request::new(body);
+        req.set_timeout(RPC_TIMEOUT);
+        req.metadata_mut().insert("authorization", self.auth.clone());
+        req
+    }
+    async fn status(&mut self) -> Result<EmulatorStatus, ControlError> {
+        let req = self.request(Empty {});
+        self.client.get_status(req).await.map(|r| r.into_inner()).map_err(rpc_error)
+    }
+    async fn prove_auth(&mut self) -> Result<(), ControlError> {
+        let mut req = Request::new(Empty {});
+        req.set_timeout(RPC_TIMEOUT);
+        match self.client.get_status(req).await {
+            Err(status) if matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied) => (),
+            _ => return Err(err("Emulator gRPC authentication was not verified; refusing control.")),
+        }
+        self.status().await?;
+        Ok(())
+    }
+    async fn image(&mut self) -> Result<(Frame, bool), ControlError> {
+        let req = self.request(ImageFormat { format: 0, display: 0, width: 0, height: 0, ..Default::default() });
+        let image = self.client.get_screenshot(req).await.map_err(rpc_error)?.into_inner();
+        frame_from_image(image)
+    }
+    async fn touch(&mut self, x: u32, y: u32, pressure: i32) -> Result<(), ControlError> {
+        let req = self.request(TouchEvent { touches: vec![Touch { x: x as i32, y: y as i32, identifier: 0, pressure }], display: 0 });
+        self.client.send_touch(req).await.map(|_| ()).map_err(rpc_error)
+    }
+    async fn key(&mut self, key: ControlKey) -> Result<(), ControlError> {
+        // Verified AOSP GoBack/GoHome named key mappings, keypress=2.
+        let key = match key { ControlKey::Back => "GoBack", ControlKey::Home => "GoHome" };
+        let req = self.request(KeyboardEvent { event_type: 2, key: key.to_string(), ..Default::default() });
+        self.client.send_key(req).await.map(|_| ()).map_err(rpc_error)
+    }
+    async fn shutdown(&mut self) -> Result<(), ControlError> {
+        let req = self.request(VmRunState { state: 5 }); // AOSP SHUTDOWN, not TERMINATE.
+        self.client.set_vm_state(req).await.map(|_| ()).map_err(rpc_error)
+    }
+}
+
+fn run_rpc<T, F, Fut>(session: Session, action: F) -> Result<T, ControlError>
+where
+    T: Send + 'static,
+    F: FnOnce(Rpc) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ControlError>> + 'static,
+{
+    // Calls may originate from a GUI, Telegram or another Tokio runtime. Run
+    // the local gRPC client on a bounded, separate current-thread runtime.
+    thread::Builder::new().name("lap-emulator-rpc".into()).spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|_| err("Could not create the local gRPC runtime."))?;
+        rt.block_on(async move {
+            let endpoint = Endpoint::from_shared(format!("http://[::1]:{}", session.port))
+                .map_err(|_| err("Invalid local gRPC endpoint."))?
+                .connect_timeout(RPC_TIMEOUT).timeout(RPC_TIMEOUT);
+            let channel = endpoint.connect().await.map_err(|_| err("Could not connect to the authenticated loopback emulator gRPC endpoint."))?;
+            let client = EmulatorControllerClient::new(channel).max_decoding_message_size(MAX_FRAME);
+            action(Rpc { client, auth: session.authorization }).await
+        })
+    }).map_err(|_| err("Could not start the local gRPC worker."))?
+        .join().map_err(|_| err("The local gRPC worker failed."))?
+}
+
+fn png_dimensions(data: &[u8]) -> Result<(u32, u32), ControlError> {
+    const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const PNG_END: &[u8] = b"\0\0\0\0IEND\xaeB`\x82";
+    if data.len() < 45 || data.len() > MAX_FRAME || !data.starts_with(PNG_HEADER) || !data.ends_with(PNG_END) {
+        return Err(err("Emulator did not return a bounded complete PNG screenshot."));
+    }
+    let w = u32::from_be_bytes(data[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return Err(err("Emulator screenshot dimensions are invalid."));
+    }
+    Ok((w, h))
+}
+
+fn frame_from_image(image: Image) -> Result<(Frame, bool), ControlError> {
+    let (width, height) = png_dimensions(&image.image)?;
+    let format = image.format.ok_or_else(|| err("Missing emulator image format."))?;
+    if format.format != 0 || format.display != 0 || (format.width != 0 && format.width != width) || (format.height != 0 && format.height != height) {
+        return Err(err("Unexpected emulator screenshot format or dimensions."));
+    }
+    // Screenshot is rotated, but touch events use natural panel coordinates.
+    // Until real-device orientation mapping is verified, allow only a known
+    // unrotated, unfolded display. Rotated screenshots remain read-only.
+    let can_touch = format.rotation.is_some_and(|rotation| rotation.rotation == 0)
+        && format.folded_display.is_none();
+    Ok((Frame { png: image.image, width, height }, can_touch))
+}
+
+fn verify_touch(frame: &Frame, can_touch: bool, points: &[(u32,u32)]) -> Result<(), ControlError> {
+    if !can_touch { return Err(err("Touch requires a verified unrotated, unfolded display.")); }
+    if points.iter().any(|(x,y)| *x >= frame.width || *y >= frame.height) {
+        return Err(err("Touch coordinate is outside the current display."));
+    }
+    Ok(())
+}
+
+fn interpolate(from: u32, to: u32, step: u32, steps: u32) -> u32 {
+    (i64::from(from) + (i64::from(to) - i64::from(from)) * i64::from(step) / i64::from(steps)) as u32
+}
+
+impl Owned {
+    fn has_exited(&mut self) -> Result<bool, ControlError> {
+        if !self.exited {
+            self.exited = self.child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_some();
+        }
+        Ok(self.exited)
+    }
+    fn kill_owned(&mut self) -> Result<(), ControlError> {
+        if !self.has_exited()? {
+            if self.child.kill().is_err() && !self.has_exited()? {
+                return Err(err("Could not terminate the owned emulator process group."));
+            }
+            self.child.wait().map_err(|_| err("Could not reap the owned emulator process group."))?;
+            self.exited = true;
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), ControlError> {
+        if self.has_exited()? { return Ok(()); }
+        if let Some(session) = self.session.clone() {
+            // A shutdown RPC can be interrupted when the server exits. Use the
+            // process handle to verify exit rather than the RPC receipt alone.
+            let _ = run_rpc(session, |mut rpc| async move { rpc.shutdown().await });
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while Instant::now() < deadline {
+                if self.has_exited()? { return Ok(()); }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.kill_owned()?;
+        Err(err("The owned emulator stopped forcefully; graceful save was not confirmed."))
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.exited { let _ = self.close(); }
+    }
+}
+
+impl ManagedEmulator {
+    pub fn new(config: EmulatorConfig) -> Result<Self, ControlError> {
+        if config.emulator_path.as_os_str().is_empty() || !valid_avd(&config.avd_name) {
+            return Err(err("An existing SDK emulator path and valid AVD name are required."));
+        }
+        // Construction does not inspect the host or execute the emulator.
+        Ok(Self { config, owned: Mutex::new(None) })
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Owned>>, ControlError> {
+        self.owned.lock().map_err(|_| err("Emulator control state is unavailable."))
+    }
+    fn session(owned: &mut Option<Owned>) -> Result<Session, ControlError> {
+        let owned = owned.as_mut().ok_or_else(|| err("Start the owned emulator first."))?;
+        if owned.has_exited()? { return Err(err("The owned emulator has exited.")); }
+        owned.session.clone().ok_or_else(|| err("The owned emulator does not have a verified authenticated session."))
+    }
+}
+
+impl Control for ManagedEmulator {
+    fn start(&self) -> Result<(), ControlError> {
+        let mut state = self.lock()?;
+        if let Some(owned) = state.as_mut() {
+            if !owned.has_exited()? && owned.session.is_some() { return Ok(()); }
+            if !owned.has_exited()? { owned.close()?; }
+            *state = None;
+        }
+        let executable = fs::canonicalize(&self.config.emulator_path).map_err(|_| err("Existing SDK emulator executable was not found."))?;
+        if !executable.is_file() { return Err(err("Existing SDK emulator executable was not found.")); }
+        let discovery = private_discovery()?;
+        let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
+        let mut command = emulator_command(&self.config, &executable, &root);
+        // command-group 5.0.1 exposes this builder flag for Windows job
+        // objects. Unix uses a fresh process group; Owned::drop handles it.
+        #[cfg(windows)]
+        let spawn = command.group().kill_on_drop(true).spawn();
+        #[cfg(not(windows))]
+        let spawn = command.group_spawn();
+        let child = spawn.map_err(|_| err("Could not launch the configured SDK emulator."))?;
+        // Group handle covers the Windows SDK launcher and its QEMU worker;
+        // no PID scans or termination of externally started emulators.
+        let mut owned = Owned { child, _discovery: discovery, session: None, exited: false };
+        let deadline = Instant::now() + START_TIMEOUT;
+        while Instant::now() < deadline {
+            if owned.has_exited()? { return Err(err("The owned emulator exited before authenticated startup.")); }
+            if let Some(session) = find_registration(&root, &self.config)? {
+                run_rpc(session.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
+                if owned.has_exited()? { return Err(err("The owned emulator exited during authenticated startup.")); }
+                owned.session = Some(session);
+                *state = Some(owned);
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))
+    }
+
+    fn status(&self) -> Result<String, ControlError> {
+        let mut state = self.lock()?;
+        if state.is_none() { return Ok("stopped".to_string()); }
+        if state.as_mut().unwrap().has_exited()? { *state = None; return Ok("stopped".to_string()); }
+        let session = Self::session(&mut state)?;
+        let status = run_rpc(session, |mut rpc| async move { rpc.status().await })?;
+        Ok(if status.booted { "ready" } else { "booting" }.to_string())
+    }
+
+    fn screenshot(&self) -> Result<Frame, ControlError> {
+        let mut state = self.lock()?;
+        run_rpc(Self::session(&mut state)?, |mut rpc| async move { rpc.image().await.map(|(frame, _)| frame) })
+    }
+
+    fn tap(&self, x: u32, y: u32) -> Result<(), ControlError> {
+        let mut state = self.lock()?;
+        run_rpc(Self::session(&mut state)?, move |mut rpc| async move {
+            let (frame, can_touch) = rpc.image().await?;
+            verify_touch(&frame, can_touch, &[(x,y)])?;
+            let down = rpc.touch(x,y,1).await;
+            if down.is_ok() { tokio::time::sleep(Duration::from_millis(40)).await; }
+            let up = rpc.touch(x,y,0).await; // release even if ACK was uncertain
+            down.and(up)
+        })
+    }
+
+    fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), ControlError> {
+        if !(1..=10000).contains(&duration_ms) { return Err(err("Swipe duration must be from 1 to 10000 milliseconds.")); }
+        let mut state = self.lock()?;
+        run_rpc(Self::session(&mut state)?, move |mut rpc| async move {
+            let (frame, can_touch) = rpc.image().await?;
+            verify_touch(&frame, can_touch, &[(x1,y1),(x2,y2)])?;
+            let steps = (duration_ms / 50).clamp(1,60);
+            let mut last = (x1,y1);
+            let mut result = rpc.touch(x1,y1,1).await;
+            for i in 1..=steps {
+                if result.is_err() { break; }
+                tokio::time::sleep(Duration::from_millis(u64::from(duration_ms / steps))).await;
+                last = (interpolate(x1,x2,i,steps), interpolate(y1,y2,i,steps));
+                result = rpc.touch(last.0,last.1,1).await;
+            }
+            let up = rpc.touch(last.0,last.1,0).await;
+            result.and(up)
+        })
+    }
+
+    fn key(&self, key: ControlKey) -> Result<(), ControlError> {
+        let mut state = self.lock()?;
+        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.key(key).await })
+    }
+
+    fn stop(&self) -> Result<(), ControlError> {
+        let mut state = self.lock()?;
+        let Some(owned) = state.as_mut() else { return Ok(()) };
+        let result = owned.close();
+        if owned.exited { *state = None; }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> EmulatorConfig { EmulatorConfig { emulator_path: PathBuf::from("unused"), avd_name: "Pixel_8".into(), grpc_port: 0, headless: true } }
+    fn registration(root: &Path) -> String {
+        format!("avd.id=Pixel_8\ngrpc.port=8554\ngrpc.jwks={}\ngrpc.token=FAKE_ONLY_0123456789012345\n", root.join("jwks").display())
+    }
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        v.extend_from_slice(&w.to_be_bytes()); v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[0; 9]); v.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82"); v
+    }
+    fn image(rotation: Option<i32>) -> Image {
+        Image { image: png(480,854), format: Some(ImageFormat { format:0, width:480, height:854, rotation:rotation.map(|rotation| proto::Rotation { rotation }), ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    fn configuration_does_not_run_external_program() {
+        let service = ManagedEmulator::new(config()).unwrap();
+        assert_eq!(service.status().unwrap(), "stopped");
+        assert!(service.screenshot().is_err());
+        assert!(service.stop().is_ok());
+        let mut c = config(); c.avd_name = "-grpc".into();
+        assert!(ManagedEmulator::new(c).is_err());
+    }
+
+    #[test]
+    fn command_never_binds_explicit_grpc_or_wipes_avd() {
+        let c = config();
+        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"));
+        let args: Vec<_> = cmd.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-avd","Pixel_8","-grpc-use-token","-grpc-use-jwt","-no-window"]);
+        assert!(!args.iter().any(|v| v == "-grpc" || v == "-wipe-data"));
+        assert!(sensitive_env_name(OsStr::new("LAP_AUTO_BOT_TOKEN")));
+        assert!(sensitive_env_name(OsStr::new("telegram_secret")));
+        assert!(sensitive_env_name(OsStr::new("ALLOWED_USER_IDS")));
+        assert!(!sensitive_env_name(OsStr::new("ANDROID_HOME")));
+        let mut c = c; c.headless = false;
+        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"));
+        assert!(!cmd.get_args().any(|v| v == "-no-window"));
+    }
+
+    #[test]
+    fn discovery_requires_matching_avd_expected_port_and_both_auth_modes() {
+        let root = private_discovery().unwrap();
+        let r = registration(root.path());
+        assert_eq!(parse_registration(&r, &config(), root.path()).unwrap().port, 8554);
+        let mut c = config(); c.grpc_port = 8555;
+        assert!(parse_registration(&r, &c, root.path()).is_err());
+        assert!(parse_registration(&r.replace("Pixel_8", "other"), &config(),root.path()).is_err());
+        assert!(parse_registration(&r.replace("grpc.jwks", "no_jwt"), &config(),root.path()).is_err());
+        let e = parse_registration(&format!("{r}grpc.token=LEAKME\n"), &config(),root.path()).err().unwrap();
+        assert!(!e.to_string().contains("LEAKME"));
+        assert!(parse_registration(&r.replace("FAKE_ONLY_0123456789012345", "bad\r\nkey"), &config(),root.path()).is_err());
+    }
+
+    #[test]
+    fn private_discovery_requires_a_single_record() {
+        let root = private_discovery().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let running = root.join("avd").join("running"); fs::create_dir_all(&running).unwrap();
+        assert!(find_registration(&root, &config()).unwrap().is_none());
+        fs::write(running.join("pid_100.ini"), registration(&root)).unwrap();
+        assert!(find_registration(&root, &config()).unwrap().is_some());
+        fs::write(running.join("pid_101.ini"), registration(&root)).unwrap();
+        assert!(find_registration(&root, &config()).is_err());
+    }
+
+    #[test]
+    fn screenshot_bounds_and_orientation_fail_closed() {
+        let (frame, can_touch) = frame_from_image(image(Some(0))).unwrap();
+        assert!(verify_touch(&frame, can_touch, &[(479,853)]).is_ok());
+        assert!(verify_touch(&frame, can_touch, &[(480,0)]).is_err());
+        let (frame, can_touch) = frame_from_image(image(Some(1))).unwrap();
+        assert!(verify_touch(&frame, can_touch, &[(1,1)]).is_err());
+        let (frame, can_touch) = frame_from_image(image(None)).unwrap();
+        assert!(verify_touch(&frame, can_touch, &[(1,1)]).is_err());
+        let mut bad = image(Some(0)); bad.image = b"private screenshot error text".to_vec();
+        assert!(!frame_from_image(bad).err().unwrap().to_string().contains("private"));
+        assert!(png_dimensions(&png(u32::MAX,1)).is_err());
+        assert_eq!(interpolate(100,0,1,2), 50);
+    }
+}

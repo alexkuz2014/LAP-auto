@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lap-core", "crates/lap-planner"]
+members = ["crates/lap-core", "crates/lap-planner", "crates/lap-emulator"]
 
 [workspace.package]
 edition = "2021"
