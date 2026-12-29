@@ -1,0 +1,53 @@
+name: Rust CI
+on:
+  push:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-ci.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.101.0'
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  verify:
+    name: Rust checks on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned stable Rust
+        run: rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+      - name: Resolve lockfile if not yet committed
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Cargo.lock)) {
+            cargo +${{ env.RUST_VERSION }} generate-lockfile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test core, emulator and planner (offline fixtures)
+        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-core -p lap-emulator -p lap-planner --all-targets
+      - name: Test Linux client
+        if: runner.os == 'Linux'
+        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-linux --all-targets
+      - name: Build native Windows GUI
+        if: runner.os == 'Windows'
+        run: cargo +${{ env.RUST_VERSION }} build --locked -p lap-windows --bin lap-auto

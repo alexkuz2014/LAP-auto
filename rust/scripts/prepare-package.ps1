@@ -1,0 +1,94 @@
+<#
+Build-time only: smoke-test a native LAP-auto executable without credentials or
+device/network access, then stage the executable, documentation and hashes.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Executable,
+    [Parameter(Mandatory = $true)][string]$OutputDirectory
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$exe = (Resolve-Path -LiteralPath $Executable).Path
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    throw 'The compiled executable does not exist.'
+}
+if (Test-Path -LiteralPath $out) {
+    throw 'Refusing to overwrite an existing package directory.'
+}
+$smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('lap-auto-rust-smoke-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $smokeDir | Out-Null
+
+function Test-HeadlessFlag([string]$Flag) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exe
+    $psi.WorkingDirectory = $smokeDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    # Carry only native OS essentials. In particular do not inherit real
+    # Telegram tokens, account data, app configuration, or runtime settings.
+    $psi.Environment.Clear()
+    foreach ($key in @('PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($null -ne $value) {
+            $psi.Environment[$key] = $value
+        }
+    }
+    foreach ($key in @('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA')) {
+        $psi.Environment[$key] = $smokeDir
+    }
+    $psi.ArgumentList.Add($Flag)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill($true)
+            $proc.WaitForExit()
+            throw "Headless smoke test timed out: $Flag"
+        }
+        $output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0) {
+            throw "Headless smoke test failed: $Flag (exit $($proc.ExitCode))"
+        }
+        # The Windows GUI subsystem can legitimately have no attached console;
+        # verify termination and status without requiring stdout on that target.
+        if ($output -match 'panicked at|stack backtrace:') {
+            throw "Unexpected panic during headless smoke test: $Flag"
+        }
+        Write-Host "PASS native $Flag"
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+try {
+    Test-HeadlessFlag '--help'
+    Test-HeadlessFlag '--check-config'
+} finally {
+    # Delete only the uniquely created empty-config sandbox, not user data.
+    Remove-Item -LiteralPath $smokeDir -Recurse -Force
+}
+
+[System.IO.Directory]::CreateDirectory($out) | Out-Null
+[System.IO.Directory]::CreateDirectory((Join-Path $out 'docs')) | Out-Null
+$binName = [System.IO.Path]::GetFileName($exe)
+Copy-Item -LiteralPath $exe -Destination (Join-Path $out $binName)
+Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $out 'README.md')
+Copy-Item -LiteralPath (Join-Path $repo 'docs/RUST-RUNTIME.md') -Destination (Join-Path $out 'docs/RUST-RUNTIME.md')
+Copy-Item -LiteralPath (Join-Path $repo 'docs/SAAS-ARCHITECTURE.md') -Destination (Join-Path $out 'docs/SAAS-ARCHITECTURE.md')
+$hashLines = foreach ($name in @($binName, 'README.md', 'docs/RUST-RUNTIME.md', 'docs/SAAS-ARCHITECTURE.md') | Sort-Object) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $name"
+}
+[System.IO.File]::WriteAllText(
+    (Join-Path $out 'SHA256SUMS'),
+    (($hashLines -join "`n") + "`n"),
+    [System.Text.UTF8Encoding]::new($false)
+)
+Write-Host 'Staged native executable, README, runtime and SaaS guides, and SHA256SUMS.'

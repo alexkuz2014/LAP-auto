@@ -1,0 +1,146 @@
+mod config;
+
+use std::io::{self, IsTerminal};
+use std::process::ExitCode;
+use std::{thread, time::Duration};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use lap_core::{BotConfig, Control, run_bot_with_extension};
+use lap_emulator::{EmulatorConfig, ManagedEmulator};
+
+fn run() -> ExitCode {
+    let args = match std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>() {
+        Ok(args) => args,
+        Err(_) => { eprintln!("Неверная кодировка параметров. Используйте --help."); return ExitCode::from(2); }
+    };
+    let opts = match config::parse_args(args) {
+        Ok(opts) => opts,
+        Err(error) => { eprintln!("{error}"); return ExitCode::from(2); }
+    };
+    if opts.help { print!("{}", config::HELP); return ExitCode::SUCCESS; }
+    if opts.version { println!("lap-auto-linux {}", env!("CARGO_PKG_VERSION")); return ExitCode::SUCCESS; }
+    let check = opts.check;
+    let mut settings = match config::load_settings(opts) {
+        Ok(settings) => settings,
+        Err(error) => { eprintln!("{error}"); return ExitCode::from(2); }
+    };
+    if check {
+        println!("OK: синтаксис конфигурации проверен офлайн. Эмулятор, действительность токена, сеть и устройство не проверялись.");
+        return ExitCode::SUCCESS;
+    }
+    // A visible session is exclusively local. This branch cannot prompt for a
+    // Telegram token, instantiate a planner, launch polling, or expose input/capture.
+    if !settings.headless {
+        let cancelled = match install_cancellation() {
+            Ok(cancelled) => cancelled,
+            Err(exit) => return exit,
+        };
+        return run_visible(EmulatorConfig {
+            emulator_path: settings.emulator_path,
+            avd_name: settings.avd_name,
+            grpc_port: settings.grpc_port,
+            headless: false,
+        }, cancelled);
+    }
+    let token = match settings.token.take() {
+        Some(token) => token,
+        None if io::stdin().is_terminal() => match rpassword::prompt_password("Токен Telegram-бота (ввод скрыт): ") {
+            Ok(token) => token,
+            Err(_) => { eprintln!("Не удалось безопасно прочитать токен."); return ExitCode::from(2); }
+        },
+        None => {
+            eprintln!("В безоконной сессии задайте BOT_TOKEN через защищённое окружение или --config FILE с режимом 0600.");
+            return ExitCode::from(2);
+        }
+    };
+    if !config::validate_token(&token) {
+        eprintln!("Неверный формат BOT_TOKEN.");
+        return ExitCode::from(2);
+    }
+    let cancelled = match install_cancellation() {
+        Ok(cancelled) => cancelled,
+        Err(exit) => return exit,
+    };
+    let controller: Arc<dyn Control> = match ManagedEmulator::new(EmulatorConfig {
+        emulator_path: settings.emulator_path,
+        avd_name: settings.avd_name,
+        grpc_port: settings.grpc_port,
+        headless: true,
+    }) {
+        Ok(emulator) => Arc::new(emulator),
+        Err(_) => { eprintln!("Не удалось создать контроллер Android Emulator."); return ExitCode::from(1); }
+    };
+    if settings.start && !cancelled.load(Ordering::SeqCst) && controller.start().is_err() {
+        eprintln!("Не удалось запустить управляемый Android Emulator. Проверьте SDK, имя AVD и виртуализацию.");
+        let _ = controller.stop();
+        return ExitCode::from(1);
+    }
+    println!("LAP-auto: запуск Telegram-бота. Для завершения используйте Ctrl+C.");
+    let result = if cancelled.load(Ordering::SeqCst) { Ok(()) } else {
+        run_bot_with_extension(BotConfig { token, allowed_user_ids: settings.allowed_user_ids }, Arc::clone(&controller), Arc::clone(&cancelled), Arc::new(lap_planner::LocalPlanner::default()))
+    };
+    // Only ManagedEmulator-owned children may be stopped; never target another process.
+    // Its Drop implementation is an additional cleanup guard on normal unwind.
+    if controller.stop().is_err() {
+        eprintln!("Остановка контроллера не подтверждена; проверьте только принадлежащий запуску процесс.");
+        return ExitCode::from(1);
+    }
+    if result.is_err() {
+        eprintln!("Telegram-цикл завершился с ошибкой. Проверьте соединение и конфигурацию.");
+        return ExitCode::from(1);
+    }
+    println!("LAP-auto: завершено.");
+    ExitCode::SUCCESS
+}
+
+fn install_cancellation() -> Result<Arc<AtomicBool>, ExitCode> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    if ctrlc::set_handler(move || { signal.store(true, Ordering::SeqCst); }).is_err() {
+        eprintln!("Не удалось настроить обработку сигнала остановки.");
+        return Err(ExitCode::from(1));
+    }
+    Ok(cancelled)
+}
+
+/// Local official emulator window for manual login. No Telegram bot exists in
+/// this process. Poll only the owned child handle, not the guest screen/status.
+fn run_visible(config: EmulatorConfig, cancelled: Arc<AtomicBool>) -> ExitCode {
+    let controller = match ManagedEmulator::new(config) {
+        Ok(emulator) => emulator,
+        Err(_) => {
+            eprintln!("Не удалось создать контроллер Android Emulator.");
+            return ExitCode::from(1);
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) { return ExitCode::SUCCESS; }
+    println!("LAP-auto: локальный графический сеанс, Telegram отключён. Закройте окно Emulator или нажмите Ctrl+C.");
+    if controller.start().is_err() {
+        eprintln!("Не удалось запустить управляемый Android Emulator. Проверьте SDK, имя AVD, виртуализацию и графический сеанс.");
+        let _ = controller.stop();
+        return ExitCode::from(1);
+    }
+    let mut lifecycle_ok = true;
+    while !cancelled.load(Ordering::SeqCst) {
+        match controller.is_owned_running() {
+            Ok(true) => thread::sleep(Duration::from_millis(250)),
+            Ok(false) => break,
+            Err(_) => {
+                eprintln!("Не удалось проверить состояние принадлежащего этому сеансу процесса.");
+                lifecycle_ok = false;
+                break;
+            }
+        }
+    }
+    if controller.stop().is_err() {
+        eprintln!("Остановка контроллера не подтверждена; проверьте только принадлежащий запуску процесс.");
+        lifecycle_ok = false;
+    }
+    if lifecycle_ok {
+        println!("LAP-auto: локальный сеанс завершён. Для Telegram запустите отдельно без --visible.");
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn main() -> ExitCode { run() }

@@ -1,37 +1,42 @@
-# Local environment and credentials
+# Rust and generated build artifacts (Cargo.lock is tracked).
+target/
+build/
+dist/
+*.rs.bk
+
+# Android Studio / Gradle local build and emulator state.
+.gradle/
+.idea/
+.android/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.iml
+*.avd
+*.apk
+*.apks
+*.xapk
+*.apkm
+
+# Local credentials and client configuration.
 .env
 .env.*
-!.env.example
 .envrc
+lap-linux.conf
 *.pem
 *.key
 *.p12
 *.pfx
+*.jks
+*.keystore
 credentials.json
 secrets.json
+secrets.toml
+secrets/
+adbkey
+adbkey.pub
 
-# Python and editor artifacts
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-env/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-coverage.xml
-htmlcov/
-build/
-dist/
-*.egg-info/
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# Local device and session state; never commit account material
+# Private runtime, screenshots, sessions, and logs.
 screenshots/
 snapshots/
 device-snapshots/
@@ -45,17 +50,8 @@ logs/
 *.log
 *.session
 *.session-journal
-*.adbkey
-adbkey
-adbkey.pub
-*.apk
-*.apks
-*.xapk
-*.apkm
 
-# Rust builds and machine-local emulator / credential configuration
-/rust/target/
-/rust/config.local.*
-/rust/*.local.toml
-/rust/**/.env
-/rust/**/.env.local
+# Editor and OS artifacts.
+.vscode/
+.DS_Store
+Thumbs.db

@@ -370,6 +370,19 @@ impl ManagedEmulator {
         // Construction does not inspect the host or execute the emulator.
         Ok(Self { config, owned: Mutex::new(None) })
     }
+    /// Check only our retained process handle. Does not connect to gRPC,
+    /// observe the guest, read a screenshot, or send an input event.
+    /// If the launcher exits, retire ownership; the Windows job's kill-on-drop
+    /// guard handles any remaining owned worker, rather than adopting it by PID.
+    pub fn is_owned_running(&self) -> Result<bool, ControlError> {
+        let mut state = self.lock()?;
+        let running = match state.as_mut() {
+            Some(owned) => !owned.has_exited()?,
+            None => false,
+        };
+        if !running { *state = None; }
+        Ok(running)
+    }
     fn lock(&self) -> Result<MutexGuard<'_, Option<Owned>>, ControlError> {
         self.owned.lock().map_err(|_| err("Emulator control state is unavailable."))
     }
@@ -499,6 +512,7 @@ mod tests {
     fn configuration_does_not_run_external_program() {
         let service = ManagedEmulator::new(config()).unwrap();
         assert_eq!(service.status().unwrap(), "stopped");
+        assert!(!service.is_owned_running().unwrap());
         assert!(service.screenshot().is_err());
         assert!(service.stop().is_ok());
         let mut c = config(); c.avd_name = "-grpc".into();
