@@ -1,5 +1,8 @@
 import unittest
-from lap_auto.__main__ import poll
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
+from lap_auto.__main__ import main, poll
 
 
 class API:
@@ -31,6 +34,20 @@ class PollTests(unittest.TestCase):
         poll(api, controller, max_polls=2, sleep=lambda _: None)
         self.assertEqual(api.requests, [(-1, 0), (101, 25), (105, 25)])
         self.assertEqual(controller.actions, [102, 104, 105])
+
+    def test_identity_mode_never_creates_adb_or_controller(self):
+        with (patch("lap_auto.__main__.load_bot_token", return_value="123:testtokenabcdefgh"),
+              patch("lap_auto.__main__.TelegramAPI") as api,
+              patch("lap_auto.__main__.identify", return_value=123) as identify,
+              patch("lap_auto.__main__.AdbClient") as adb,
+              patch("lap_auto.__main__.Controller") as controller,
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(main(["--identify"]),0)
+        identify.assert_called_once()
+        adb.assert_not_called()
+        controller.assert_not_called()
+        self.assertIn("123", output.getvalue())
+        self.assertNotIn("testtoken", output.getvalue())
 
 
 if __name__ == "__main__":

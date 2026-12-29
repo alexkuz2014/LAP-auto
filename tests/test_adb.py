@@ -3,24 +3,26 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import struct
 import subprocess
+import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch, call
 import zlib
 
 from lap_auto.adb import AdbClient, AdbError, Device
 
 
-def _png() -> bytes:
+def _png(width: int = 480, height: int = 854) -> bytes:
     def chunk(name: bytes, content: bytes) -> bytes:
         return struct.pack(">I", len(content)) + name + content + struct.pack(">I", zlib.crc32(name + content))
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress((b"\x00" * (1 + width * 3)) * height))
         + chunk(b"IEND", b"")
     )
 
@@ -29,7 +31,6 @@ class FakeAdb:
     def __init__(self) -> None:
         self.devices = {"emulator-5554": "device"}
         self.calls: list[tuple[str, ...]] = []
-        self.size_output = b"Physical size: 1080x1920\nOverride size: 480x854\n"
         self.png = _png()
         self.launch_output = b"Status: ok\n"
         self.connection_output = b"connected\n"
@@ -56,10 +57,8 @@ class FakeAdb:
             elif cmd == ["get-state"]:
                 raw = self.devices.get(serial, "offline").encode()
             elif cmd == ["exec-out", "screencap", "-p"]:
-                raw = self.png
-            elif cmd == ["shell", "wm", "size"]:
                 time.sleep(self.delay)
-                raw = self.size_output
+                raw = self.png
             elif cmd[:3] == ["shell", "am", "start"]:
                 raw = self.launch_output
             else:
@@ -83,7 +82,8 @@ class AdbClientTests(unittest.TestCase):
         self.assertEqual(self.client.status(), "device")
         self.fake.devices["emulator-5556"] = "device"
         with self.assertRaisesRegex(AdbError, "More than one"):
-            self.client.current_device()
+            AdbClient().current_device()
+        self.assertEqual(self.client.current_device(), "emulator-5554")
         self.client.select("emulator-5556")
         self.assertEqual(self.client.current_device(), "emulator-5556")
         self.assertEqual(self.client.status(), "device")
@@ -103,6 +103,16 @@ class AdbClientTests(unittest.TestCase):
         with self.assertRaisesRegex(AdbError, "unauthorized"):
             self.client.tap(0, 0)
         self.assertFalse(any("tap" in command for command in self.fake.calls))
+
+    def test_automatic_selection_pins_device(self) -> None:
+        self.assertEqual(self.client.current_device(), "emulator-5554")
+        self.fake.devices = {"emulator-5556": "device"}
+        with self.assertRaisesRegex(AdbError, "not connected"):
+            self.client.tap(0, 0)
+        self.assertFalse(any("tap" in command for command in self.fake.calls))
+        self.client.select("emulator-5556")
+        self.client.tap(0, 0)
+        self.assertIn(("-s", "emulator-5556", "shell", "input", "tap", "0", "0"), self.fake.calls)
 
     def test_configured_serial_pins_initial_target_without_io(self) -> None:
         self.fake.devices = {"emulator-5554": "device"}
@@ -140,7 +150,7 @@ class AdbClientTests(unittest.TestCase):
         with self.assertRaises(AdbError):
             self.client.screenshot()
 
-    def test_touch_commands_and_override_bounds(self) -> None:
+    def test_touch_commands_and_screenshot_bounds(self) -> None:
         self.client.tap(479, 853)
         self.client.swipe(1, 2, 479, 853, 500)
         self.assertIn(("-s", "emulator-5554", "shell", "input", "tap", "479", "853"), self.fake.calls)
@@ -156,10 +166,25 @@ class AdbClientTests(unittest.TestCase):
         self.assertEqual(sum("tap" in call for call in self.fake.calls), 1)
         self.assertEqual(sum("swipe" in call for call in self.fake.calls), 1)
 
-    def test_touch_fail_closed_without_screen_size(self) -> None:
-        self.fake.size_output = b"unexpected response"
-        with self.assertRaisesRegex(AdbError, "verify screen bounds"):
+    def test_touch_uses_fresh_rotated_display_dimensions(self) -> None:
+        self.client.tap(479, 853)
+        self.fake.png = _png(854, 480)
+        self.client.tap(853, 479)
+        self.client.swipe(700, 10, 853, 479, 100)
+        with self.assertRaisesRegex(AdbError, "outside"):
+            self.client.tap(479, 853)
+        with self.assertRaisesRegex(AdbError, "outside"):
+            self.client.swipe(1, 1, 854, 10, 100)
+        self.assertFalse(any("wm" in command for command in self.fake.calls))
+        self.assertEqual(sum("screencap" in command for command in self.fake.calls), 5)
+        self.assertEqual(sum("tap" in command for command in self.fake.calls), 2)
+        self.assertEqual(sum("swipe" in command for command in self.fake.calls), 1)
+
+    def test_touch_fail_closed_without_usable_screenshot(self) -> None:
+        self.fake.png = b"unexpected response: hidden-secret"
+        with self.assertRaisesRegex(AdbError, "verify screen bounds") as caught:
             self.client.tap(1, 1)
+        self.assertNotIn("hidden-secret", str(caught.exception))
         self.assertFalse(any("tap" in command for command in self.fake.calls))
 
     def test_key_and_restart(self) -> None:
@@ -223,6 +248,69 @@ class AdbClientTests(unittest.TestCase):
             with self.subTest(timeout=timeout), self.assertRaises(AdbError):
                 AdbClient(timeout=timeout)
 
+    def test_frozen_linux_child_library_path_without_parent_mutation(self) -> None:
+        original = {"LD_LIBRARY_PATH": "/tmp/bundled:/original", "LD_LIBRARY_PATH_ORIG": "/original", "PATH": "/system", "BOT_TOKEN": "fake-secret", "ALLOWED_USER_IDS": "fake-ids"}
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", "/tmp/bundled", create=True), patch.object(sys, "platform", "linux"), patch.dict(os.environ, original, clear=True), patch("lap_auto.adb.subprocess.run", side_effect=self.fake) as run:
+            self.client.list_devices()
+            child_env = run.call_args.kwargs["env"]
+            self.assertEqual(child_env["LD_LIBRARY_PATH"], "/original")
+            self.assertNotIn("BOT_TOKEN", child_env)
+            self.assertNotIn("ALLOWED_USER_IDS", child_env)
+            self.assertEqual(dict(os.environ), original)
+            del os.environ["LD_LIBRARY_PATH_ORIG"]
+            self.client.list_devices()
+            self.assertNotIn("LD_LIBRARY_PATH", run.call_args.kwargs["env"])
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], original["LD_LIBRARY_PATH"])
+        source = {"LD_LIBRARY_PATH": "/system", "PATH": "/bin", "BOT_TOKEN": "fake-secret", "allowed_user_ids": "fake-ids"}
+        with patch.object(sys, "frozen", False, create=True), patch.dict(os.environ, source, clear=True), patch("lap_auto.adb.subprocess.run", side_effect=self.fake) as run:
+            self.client.list_devices()
+            self.assertEqual(run.call_args.kwargs["env"], {"LD_LIBRARY_PATH": "/system", "PATH": "/bin"})
+            # os.environ keys are normalized on Windows; compare casefolded.
+            self.assertEqual({key.upper(): value for key, value in os.environ.items()}, {key.upper(): value for key, value in source.items()})
+
+    def test_frozen_windows_restores_dll_directory_before_wait(self) -> None:
+        bundle = r"C:\bundle"
+        events = []
+        process = MagicMock()
+        process.returncode = 0
+
+        def set_directory(directory):
+            events.append(("dll", directory))
+
+        def spawn(*args, **kwargs):
+            events.append(("spawn", kwargs.get("shell")))
+            self.assertNotIn("BOT_TOKEN", kwargs["env"])
+            self.assertNotIn("ALLOWED_USER_IDS", kwargs["env"])
+            self.assertEqual(kwargs["env"]["PATH"], r"C:\system")
+            return process
+
+        def communicate(*args, **kwargs):
+            events.append(("communicate", kwargs.get("timeout")))
+            return (b"List of devices attached\nemulator-5554\tdevice\n", b"")
+
+        process.communicate.side_effect = communicate
+        original = {"PATH": r"C:\system", "BOT_TOKEN": "fake-secret", "ALLOWED_USER_IDS": "fake-ids"}
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", bundle, create=True), patch.object(sys, "platform", "win32"), patch.dict(os.environ, original, clear=True), patch("lap_auto.adb._set_windows_dll_directory", side_effect=set_directory), patch("lap_auto.adb.subprocess.Popen", side_effect=spawn):
+            self.assertEqual(self.client.list_devices(), [Device("emulator-5554", "device")])
+            self.assertEqual(dict(os.environ), original)
+        self.assertEqual(events, [("dll", None), ("spawn", False), ("dll", bundle), ("communicate", 15.0)])
+
+    def test_frozen_windows_restores_on_spawn_error_and_sanitizes_timeout(self) -> None:
+        bundle = r"C:\bundle"
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", bundle, create=True), patch.object(sys, "platform", "win32"), patch("lap_auto.adb._set_windows_dll_directory") as setter, patch("lap_auto.adb.subprocess.Popen", side_effect=FileNotFoundError("hidden-secret")):
+            with self.assertRaisesRegex(AdbError, "executable not found") as caught:
+                self.client.list_devices()
+            self.assertNotIn("hidden-secret", str(caught.exception))
+            self.assertEqual(setter.call_args_list, [call(None), call(bundle)])
+        process = MagicMock()
+        process.communicate.side_effect = [subprocess.TimeoutExpired(["hidden-secret"], 15), (b"", b"")]
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", bundle, create=True), patch.object(sys, "platform", "win32"), patch("lap_auto.adb._set_windows_dll_directory") as setter, patch("lap_auto.adb.subprocess.Popen", return_value=process):
+            with self.assertRaisesRegex(AdbError, "timed out") as caught:
+                self.client.list_devices()
+            self.assertNotIn("hidden-secret", str(caught.exception))
+            self.assertEqual(setter.call_args_list, [call(None), call(bundle)])
+            process.kill.assert_called_once()
+
     def test_device_operations_are_serialized(self) -> None:
         self.fake.delay = 0.02
         barrier = threading.Barrier(2)
@@ -242,10 +330,11 @@ class AdbClientTests(unittest.TestCase):
             thread.join(timeout=2)
             self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
-        self.assertEqual([call[-2] if "tap" in call else call[-1] for call in self.fake.calls[0:2]], ["devices", "size"])
+        self.assertEqual(self.fake.calls[0], ("devices",))
+        self.assertEqual(self.fake.calls[1][-3:], ("exec-out", "screencap", "-p"))
         self.assertEqual(self.fake.calls[2][:5], ("-s", "emulator-5554", "shell", "input", "tap"))
         self.assertEqual(self.fake.calls[3], ("devices",))
-        self.assertEqual(self.fake.calls[4][-2:], ("wm", "size"))
+        self.assertEqual(self.fake.calls[4][-3:], ("exec-out", "screencap", "-p"))
         self.assertEqual(self.fake.calls[5][:5], ("-s", "emulator-5554", "shell", "input", "tap"))
         self.assertEqual({self.fake.calls[2][-2], self.fake.calls[5][-2]}, {"10", "20"})
 

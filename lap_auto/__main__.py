@@ -8,7 +8,8 @@ from typing import Callable
 
 from . import __version__
 from .adb import AdbClient
-from .config import ConfigError, load_config
+from .config import ConfigError, load_bot_token, load_config
+from .identify import identify
 from .controller import Controller
 from .telegram import TelegramAPI, TelegramError
 
@@ -43,6 +44,8 @@ def poll(api: TelegramAPI, controller: Controller, *, max_polls: int | None = No
             offset = _next_offset(pending, 0)
             break
         except TelegramError as exc:
+            if exc.status_code in {401, 403, 404, 409} or exc.error_code in {401, 403, 404, 409}:
+                raise
             print("Telegram недоступен. Повтор подключения…", file=sys.stderr, flush=True)
             sleep(_retry_seconds(exc, delay))
             delay = min(delay * 2, 60)
@@ -53,6 +56,8 @@ def poll(api: TelegramAPI, controller: Controller, *, max_polls: int | None = No
         try:
             updates = api.get_updates(offset=offset, timeout=25)
         except TelegramError as exc:
+            if exc.status_code in {401, 403, 404, 409} or exc.error_code in {401, 403, 404, 409}:
+                raise
             print("Telegram недоступен. Повтор подключения…", file=sys.stderr, flush=True)
             sleep(_retry_seconds(exc, delay))
             delay = min(delay * 2, 60)
@@ -78,9 +83,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LAP-auto: управление Android через Telegram.")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--env-file", type=Path, help="Прочитать указанный .env вместо .env в текущей папке.")
-    parser.add_argument("--check-config", action="store_true", help="Проверить настройки без сети/ADB.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-config", action="store_true", help="Проверить настройки без сети/ADB.")
+    mode.add_argument("--identify", action="store_true", help="Определить свой Telegram ID по одноразовой проверке; команды Android отключены.")
     args = parser.parse_args(argv)
     try:
+        if args.identify:
+            api = TelegramAPI(load_bot_token(env_file=args.env_file), timeout=10)
+            found = identify(api, write=lambda message: print(message, flush=True))
+            if found is None:
+                print("ID не определён. Проверьте конфигурацию и запустите --identify ещё раз.", file=sys.stderr)
+                return 3
+            print(f"Ваш Telegram ID: {found}. Укажите его в ALLOWED_USER_IDS и запустите обычный режим.")
+            return 0
         cfg = load_config(env_file=args.env_file)
         if args.check_config:
             print("Конфигурация корректна (без подключения к Telegram или Android).")
@@ -95,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"Ошибка конфигурации: {exc}", file=sys.stderr)
         return 2
+    except TelegramError:
+        print("Не удалось связаться с Telegram. Проверьте токен, интернет и отсутствие другой копии бота.", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("LAP-auto остановлен.", flush=True)
         return 0

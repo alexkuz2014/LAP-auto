@@ -1,3 +1,4 @@
+import struct
 import unittest
 from dataclasses import dataclass
 
@@ -5,7 +6,8 @@ from lap_auto.adb import AdbError
 from lap_auto.controller import Controller
 
 
-PNG = b"\x89PNG\r\n\x1a\nexample"
+PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+       + struct.pack(">II", 1080, 1920) + b"example")
 PACKAGE = "com.phs.global"
 OWNER = 42
 
@@ -142,7 +144,7 @@ class ControllerTests(unittest.TestCase):
     def test_owner_screenshot_sent_as_photo(self):
         self.send("/screen")
         self.assertEqual(self.adb.calls, [("screenshot",)])
-        self.assertEqual(self.api.photos, [(OWNER, PNG, "Текущий экран")])
+        self.assertEqual(self.api.photos, [(OWNER, PNG, "Текущий экран: 1080×1920 px. (0,0) — верхний левый угол.")])
         self.assertEqual(self.api.messages, [])
 
     def test_non_png_is_not_sent(self):
@@ -151,6 +153,14 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.api.photos, [])
         self.assertNotIn("private", self.api.messages[0][1])
         self.assertIn("Не удалось", self.api.messages[0][1])
+
+    def test_png_with_invalid_dimensions_or_header_is_not_sent(self):
+        for malformed in (b"\x89PNG\r\n\x1a\n", PNG[:16] + struct.pack(">II", 0, 1920),
+                          PNG[:16] + struct.pack(">II", 65536, 1920)):
+            self.adb.png = malformed
+            self.send("/screen")
+        self.assertEqual(self.api.photos, [])
+        self.assertTrue(all("Не удалось" in text for _, text in self.api.messages))
 
     def test_invalid_status_bytes_are_not_sent_as_photo(self):
         self.adb.status_result = PNG
@@ -214,7 +224,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_fixed_package_and_invalid_commands(self):
         for command in (
-            "/tap 10", "/tap -1 0", "/tap 8192 0", "/tap 1.5 2",
+            "/tap 10", "/tap -1 0", "/tap 32768 0", "/tap 1.5 2",
             "/tap ١ 2", "/tap 1 2 3", "/tap 1 2;whoami", "/tap 1\n2",
             "/swipe 1 2 3", "/swipe 1 2 3 4 0", "/swipe 1 2 3 4 3001",
             "/swipe 1 2 3 4 100 200", "/swipe 1 2 -3 4", "/device",

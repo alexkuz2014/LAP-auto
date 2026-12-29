@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ _FIELDS = {
 }
 _TOKEN = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{10,256}\Z")
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
-_SERIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-\[\]]{0,255}\Z")
+_SERIAL = re.compile(r"[A-Za-z0-9\[][A-Za-z0-9_.:\-\[\]]{0,255}\Z")
 _TARGET = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9a-fA-F:]+\]):([0-9]{1,5})\Z")
 
 
@@ -59,7 +60,7 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def load_config(environ: Mapping[str, str] | None = None, env_file: Path | None = None) -> Config:
+def _load_values(environ: Mapping[str, str] | None, env_file: Path | None) -> dict[str, str]:
     env = os.environ if environ is None else environ
     values: dict[str, str] = {}
     if env_file is not None:
@@ -67,10 +68,24 @@ def load_config(environ: Mapping[str, str] | None = None, env_file: Path | None 
     elif Path(".env").exists():
         values.update(_read_env_file(Path(".env")))
     values.update({k: env[k] for k in _FIELDS if k in env})
+    return values
 
+
+def _validated_token(values: Mapping[str, str]) -> str:
     token = values.get("BOT_TOKEN", "").strip()
-    if not _TOKEN.fullmatch(token):
+    if len(token) > 256 or not _TOKEN.fullmatch(token):
         raise ConfigError("BOT_TOKEN: необходим токен отдельного Telegram-бота.")
+    return token
+
+
+def load_bot_token(environ: Mapping[str, str] | None = None, env_file: Path | None = None) -> str:
+    """Identity setup reads just the token; never turns on device commands."""
+    return _validated_token(_load_values(environ, env_file))
+
+
+def load_config(environ: Mapping[str, str] | None = None, env_file: Path | None = None) -> Config:
+    values = _load_values(environ, env_file)
+    token = _validated_token(values)
     ids = values.get("ALLOWED_USER_IDS", "").split(",")
     if not ids or not all(re.fullmatch(r"[1-9][0-9]{0,15}", i.strip()) for i in ids):
         raise ConfigError("ALLOWED_USER_IDS: укажите числовые Telegram user ID через запятую.")
@@ -84,8 +99,13 @@ def load_config(environ: Mapping[str, str] | None = None, env_file: Path | None 
     target = values.get("ADB_CONNECT", "").strip() or None
     if target:
         match = _TARGET.fullmatch(target)
-        if not match or not 1 <= int(match.group(1)) <= 65535:
+        if len(target) > 255 or not match or not 1 <= int(match.group(1)) <= 65535:
             raise ConfigError("ADB_CONNECT: ожидается адрес хоста и порт, например localhost:5555.")
+        if target.startswith("["):
+            try:
+                ipaddress.IPv6Address(target[1:target.index("]")])
+            except ValueError:
+                raise ConfigError("ADB_CONNECT: некорректный адрес IPv6.") from None
     serial = values.get("ADB_SERIAL", "").strip() or None
     if serial and not _SERIAL.fullmatch(serial):
         raise ConfigError("ADB_SERIAL: некорректный идентификатор устройства.")

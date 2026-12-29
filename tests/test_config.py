@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from lap_auto.config import ConfigError, load_config
+from lap_auto.config import ConfigError, load_bot_token, load_config
 
 
 VALID = {"BOT_TOKEN": "123456:testdummy_abcdefghijk", "ALLOWED_USER_IDS": "99, 123"}
@@ -29,6 +29,11 @@ class ConfigTests(unittest.TestCase):
                 load_config(VALID | fields)
             self.assertNotIn(VALID["BOT_TOKEN"], str(raised.exception))
             self.assertNotIn("wrong_secret", str(raised.exception))
+
+    def test_identity_only_token_does_not_require_allowlist(self):
+        self.assertEqual(load_bot_token({"BOT_TOKEN":VALID["BOT_TOKEN"]}), VALID["BOT_TOKEN"])
+        with self.assertRaises(ConfigError):
+            load_config({"BOT_TOKEN":VALID["BOT_TOKEN"]})
 
     def test_explicit_env_file_overrides_and_utf8_bom(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -7,13 +7,14 @@ accepts shell commands, credentials, or package names through chat.
 from __future__ import annotations
 
 import re
+import struct
 import threading
 from dataclasses import dataclass
 from typing import Final
 
 from .adb import AdbError
 
-MAX_COORDINATE: Final = 8191
+MAX_COORDINATE: Final = 32767
 MIN_SWIPE_MS: Final = 50
 MAX_SWIPE_MS: Final = 3000
 DEFAULT_SWIPE_MS: Final = 300
@@ -21,7 +22,7 @@ _MAX_COMMAND_LENGTH: Final = 300
 _MAX_MESSAGE_LENGTH: Final = 4000
 _SERIAL: Final = re.compile(r"[A-Za-z0-9\[][A-Za-z0-9_.:\-\[\]]{0,255}\Z")
 _PACKAGE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
-_DECIMAL: Final = re.compile(r"[0-9]{1,4}\Z")
+_DECIMAL: Final = re.compile(r"[0-9]{1,5}\Z")
 _PNG_HEADER: Final = b"\x89PNG\r\n\x1a\n"
 
 # Telegram places these on media, forwarded messages, and other non-chat
@@ -54,6 +55,8 @@ _HELP: Final = "\n".join((
 @dataclass(frozen=True)
 class _Photo:
     png: bytes
+    width: int
+    height: int
 
 
 class _UsageError(Exception):
@@ -165,7 +168,11 @@ class Controller:
             # failure must not trigger the device command (or photo) again.
             try:
                 if isinstance(response, _Photo):
-                    self.api.send_photo(chat_id, response.png, caption="Текущий экран")
+                    self.api.send_photo(
+                        chat_id, response.png,
+                        caption=(f"Текущий экран: {response.width}×{response.height} px. "
+                                 "(0,0) — верхний левый угол."),
+                    )
                 else:
                     self.api.send_message(chat_id, response)
             except Exception:
@@ -200,9 +207,13 @@ class Controller:
         if command == "/screen":
             _no_args(args, command)
             png = self.adb.screenshot()
-            if not isinstance(png, bytes) or not png.startswith(_PNG_HEADER):
+            if (not isinstance(png, bytes) or len(png) < 24
+                    or not png.startswith(_PNG_HEADER + b"\x00\x00\x00\x0dIHDR")):
                 raise RuntimeError("Invalid screenshot")
-            return _Photo(png)
+            width, height = struct.unpack(">II", png[16:24])
+            if not (1 <= width <= MAX_COORDINATE + 1 and 1 <= height <= MAX_COORDINATE + 1):
+                raise RuntimeError("Invalid screenshot dimensions")
+            return _Photo(png, width, height)
         if command == "/tap":
             usage = f"Использование: /tap <x> <y> (0–{MAX_COORDINATE})"
             if len(args) != 2:

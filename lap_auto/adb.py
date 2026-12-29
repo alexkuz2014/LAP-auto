@@ -11,9 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ipaddress
 import math
+import os
 import re
 import struct
 import subprocess
+import sys
 import threading
 import time
 
@@ -32,9 +34,9 @@ class Device:
 
 _SERIAL = re.compile(r"[A-Za-z0-9\[][A-Za-z0-9_.:\-\[\]]{0,255}\Z")
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
-_SIZE = re.compile(r"^\s*(Physical|Override) size:\s*(\d+)x(\d+)\s*$", re.MULTILINE)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+_WINDOWS_SPAWN_LOCK = threading.Lock()
 
 
 def _valid_serial(serial: object) -> bool:
@@ -88,11 +90,86 @@ def _package(package: str) -> None:
         raise AdbError("Invalid Android package name.")
 
 
+def _frozen_bundle() -> str | None:
+    bundle = getattr(sys, "_MEIPASS", None)
+    return bundle if getattr(sys, "frozen", False) and isinstance(bundle, str) and bundle else None
+
+
+def _external_env() -> dict[str, str]:
+    """Copy the child environment, excluding unrelated bot credentials.
+
+    In frozen POSIX builds, also undo PyInstaller's bundled-library search
+    path for the external executable. Never mutate the parent environment.
+    """
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"BOT_TOKEN", "ALLOWED_USER_IDS"}
+    }
+    if _frozen_bundle() is not None and sys.platform not in {"win32", "darwin"}:
+        key = "LIBPATH" if sys.platform.startswith("aix") else "LD_LIBRARY_PATH"
+        if key + "_ORIG" in env:
+            env[key] = env[key + "_ORIG"]
+        else:
+            env.pop(key, None)
+    return env
+
+
+def _set_windows_dll_directory(directory: str | None) -> None:
+    # Windows inherits the parent's SetDllDirectoryW value on process creation.
+    # Imported only on the frozen Windows path; no effect on Linux/source tests.
+    import ctypes
+    from ctypes import wintypes
+
+    setter = ctypes.WinDLL("kernel32", use_last_error=True).SetDllDirectoryW
+    setter.argtypes = [wintypes.LPCWSTR]
+    setter.restype = wintypes.BOOL
+    if not setter(directory):
+        raise OSError("Could not adjust Windows DLL search path.")
+
+
+def _run_frozen_windows(argv: list[str], timeout: float, bundle: str) -> subprocess.CompletedProcess:
+    """Restore the PyInstaller DLL directory immediately after child creation."""
+    process = None
+    with _WINDOWS_SPAWN_LOCK:
+        _set_windows_dll_directory(None)
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                env=_external_env(),
+            )
+        finally:
+            try:
+                _set_windows_dll_directory(bundle)
+            except OSError:
+                if process is not None:
+                    with process:
+                        process.kill()
+                        process.communicate()
+                raise
+    # The application's DLL search is restored before waiting for ADB.
+    assert process is not None
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        except BaseException:
+            process.kill()
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 class AdbClient:
     """ADB transport with explicit or unambiguous single-device selection.
 
     ``select`` pins a particular serial; it never silently changes to another
-    device. Without a pin, operations require exactly one online device.
+    device. Without a pin, the first unambiguous single online device is pinned.
     ``reconnect`` returns the verified serial and pins the recovered transport.
     ``status`` returns ADB's ``device`` state, or raises :class:`AdbError`.
     """
@@ -125,15 +202,21 @@ class AdbClient:
     def _run(self, label: str, *args: str) -> bytes:
         """Execute a fixed, validated command, without relaying raw ADB output."""
         try:
-            completed = subprocess.run(
-                [self.adb_path, *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=self.timeout,
-                check=False,
-                shell=False,
-            )
+            argv = [self.adb_path, *args]
+            bundle = _frozen_bundle()
+            if sys.platform == "win32" and bundle is not None:
+                completed = _run_frozen_windows(argv, self.timeout, bundle)
+            else:
+                completed = subprocess.run(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    timeout=self.timeout,
+                    check=False,
+                    shell=False,
+                    env=_external_env(),
+                )
         except subprocess.TimeoutExpired:
             raise AdbError(f"ADB {label} timed out.") from None
         except FileNotFoundError:
@@ -201,7 +284,7 @@ class AdbClient:
                 return self._selected
             online = [device.serial for device in devices if device.state == "device"]
             if len(online) == 1:
-                self._last_seen = online[0]
+                self._selected = self._last_seen = online[0]
                 return online[0]
             if len(online) > 1:
                 raise AdbError("More than one ADB device is online; select a device first.")
@@ -217,33 +300,34 @@ class AdbClient:
                 raise _state_error(state)
             return state
 
+    def _capture(self, serial: str) -> tuple[bytes, tuple[int, int]]:
+        data = self._on(serial, "screenshot", "exec-out", "screencap", "-p")
+        # Reject non-PNG and incomplete output rather than saving a shell
+        # error or truncated stream as an image. Avoid rewriting PNG bytes.
+        if (
+            len(data) < 45
+            or not data.startswith(_PNG_SIGNATURE + b"\x00\x00\x00\rIHDR")
+            or not data.endswith(_PNG_END)
+        ):
+            raise AdbError("ADB screenshot did not return a complete PNG.")
+        width, height = struct.unpack(">II", data[16:24])
+        if not (1 <= width <= 32768 and 1 <= height <= 32768):
+            raise AdbError("ADB screenshot has invalid dimensions.")
+        return data, (width, height)
+
     def screenshot(self) -> bytes:
         with self._lock:
-            serial = self.current_device()
-            data = self._on(serial, "screenshot", "exec-out", "screencap", "-p")
-            # Reject non-PNG and incomplete output rather than saving a shell
-            # error or truncated stream as an image. Avoid rewriting PNG bytes.
-            if (
-                len(data) < 45
-                or not data.startswith(_PNG_SIGNATURE + b"\x00\x00\x00\rIHDR")
-                or not data.endswith(_PNG_END)
-            ):
-                raise AdbError("ADB screenshot did not return a complete PNG.")
-            width, height = struct.unpack(">II", data[16:24])
-            if not (1 <= width <= 32768 and 1 <= height <= 32768):
-                raise AdbError("ADB screenshot has invalid dimensions.")
+            data, _ = self._capture(self.current_device())
             return data
 
-    def _screen_bounds(self, serial: str) -> tuple[int, int]:
-        raw = self._on(serial, "screen size", "shell", "wm", "size")
-        sizes = {kind: (int(width), int(height)) for kind, width, height in _SIZE.findall(raw.decode("ascii", errors="replace"))}
-        bounds = sizes.get("Override", sizes.get("Physical"))
-        if bounds is None or any(not 1 <= size <= 32768 for size in bounds):
-            raise AdbError("Cannot verify screen bounds; refusing to send touch input.")
-        return bounds
-
     def _check_points(self, serial: str, *points: tuple[int, int]) -> None:
-        width, height = self._screen_bounds(serial)
+        # The screenshot describes the currently rendered orientation; `wm
+        # size` can report natural portrait size even when the display is
+        # rotated. Capture immediately before touch; never guess dimensions.
+        try:
+            _, (width, height) = self._capture(serial)
+        except AdbError:
+            raise AdbError("Cannot verify screen bounds; refusing to send touch input.") from None
         if any(x >= width or y >= height for x, y in points):
             raise AdbError("Screen coordinate is outside the current display bounds.")
 
