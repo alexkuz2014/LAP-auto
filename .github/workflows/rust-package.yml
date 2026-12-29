@@ -7,6 +7,7 @@ on:
       - 'README.md'
       - 'docs/RUST-RUNTIME.md'
       - 'docs/SAAS-ARCHITECTURE.md'
+      - 'docs/MULTI-RUNTIME.md'
       - '.github/workflows/rust-package.yml'
   workflow_dispatch:
 
@@ -37,6 +38,7 @@ jobs:
             bin: lap-auto
             file: lap-auto.exe
             checker_file: lap-multi-check.exe
+            extra_features: --features multi-runtime
           - platform: linux-x64
             runner: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
@@ -44,6 +46,7 @@ jobs:
             bin: lap-auto-linux
             file: lap-auto-linux
             checker_file: lap-multi-check
+            extra_features: ""
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
@@ -51,6 +54,7 @@ jobs:
             bin: lap-auto-linux
             file: lap-auto-linux
             checker_file: lap-multi-check
+            extra_features: ""
     steps:
       - uses: actions/checkout@v7
         with:
@@ -108,8 +112,11 @@ jobs:
       - name: Test Windows local UI and lifecycle (offline fixtures)
         if: runner.os == 'Windows'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-windows --all-targets
+      - name: Test Windows experimental multi UI (owned-process fixtures only)
+        if: runner.os == 'Windows'
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-windows --features multi-runtime --all-targets
       - name: Build release executable
-        run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p ${{ matrix.crate }} --bin ${{ matrix.bin }}
+        run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p ${{ matrix.crate }} ${{ matrix.extra_features }} --bin ${{ matrix.bin }}
       - name: Build offline multi-AVD checker
         run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p lap-multi-config --bin lap-multi-check
       - name: Headless native smoke test and stage download

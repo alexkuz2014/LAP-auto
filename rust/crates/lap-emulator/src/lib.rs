@@ -10,6 +10,7 @@
 //! See AOSP qemu-setup.cpp, emu-master-dev, and android/android-grpc/docs.
 
 use command_group::{CommandGroup, GroupChild};
+use lap_session_registry::{BackendFactory, InstanceBackend, LiveBinding, ValidatedInstance};
 use lap_core::{Control, ControlError, ControlKey, Frame};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -18,13 +19,18 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
+
+mod registry_binding;
+#[cfg(windows)]
+mod windows_owned;
+use registry_binding::{RegistryIdentity, StrictEvidence};
 
 mod proto {
     tonic::include_proto!("android.emulation.control");
@@ -81,6 +87,7 @@ impl EmulatorResources {
 pub struct ManagedEmulator {
     config: EmulatorConfig,
     resources: Option<EmulatorResources>,
+    registry_identity: Option<RegistryIdentity>,
     owned: Mutex<Option<Owned>>,
 }
 
@@ -90,10 +97,71 @@ struct Session {
     authorization: MetadataValue<Ascii>,
 }
 
+enum OwnedChild {
+    Group { child: GroupChild, strict: bool },
+    #[cfg(windows)]
+    WindowsJob(windows_owned::WindowsOwnedChild),
+}
+impl OwnedChild {
+    fn exited(&mut self) -> Result<bool, ControlError> {
+        match self {
+            Self::Group { child, strict } => {
+                let leader_exited = child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_some();
+                // For Unix strict mode never assume a reaped leader proves its
+                // whole group is gone. Query group existence only; if it still
+                // exists, refuse to signal a potentially reused numeric group.
+                #[cfg(unix)]
+                if *strict && leader_exited {
+                    let leader = i32::try_from(child.id()).map_err(|_| err("Invalid owned process identifier."))?;
+                    if leader <= 0 { return Err(err("Invalid owned process identifier.")); }
+                    // SAFETY: signal 0 checks existence; it sends no signal.
+                    let result = unsafe { libc::kill(-leader, 0) };
+                    if result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                        return Err(err("Owned emulator group exit is unconfirmed after leader exit."));
+                    }
+                }
+                #[cfg(not(unix))] let _ = strict;
+                Ok(leader_exited)
+            }
+            #[cfg(windows)] Self::WindowsJob(child) => child.is_exited(),
+        }
+    }
+    fn owns_advertised_pid(&mut self, pid: u32) -> Result<bool, ControlError> {
+        if pid == 0 || self.exited()? { return Ok(false); }
+        match self {
+            // On Unix launcher normally execs the QEMU worker. Require exact
+            // retained live child; refuse an unverified descendant/PID reuse.
+            Self::Group { child, .. } => Ok(child.id() == pid),
+            #[cfg(windows)] Self::WindowsJob(child) => child.contains_live_pid(pid),
+        }
+    }
+    fn terminate_and_wait(&mut self) -> Result<(), ControlError> {
+        if self.exited()? { return Ok(()); }
+        match self {
+            Self::Group { child, strict } => {
+                let strict = *strict;
+                if child.kill().is_err() && child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_none() {
+                    return Err(err("Could not terminate the owned emulator process group."));
+                }
+                if !strict { child.wait().map_err(|_| err("Could not reap the owned emulator process group."))?; return Ok(()); }
+            }
+            #[cfg(windows)] Self::WindowsJob(child) => return child.terminate_and_wait(STOP_TIMEOUT),
+        }
+        // Bounded check; do not claim a strict group drained until proven.
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            if self.exited()? { return Ok(()); }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(err("Owned emulator process group exit is unconfirmed."))
+    }
+}
 struct Owned {
-    child: GroupChild,
+    child: OwnedChild,
     _discovery: TempDir,
     session: Option<Session>,
+    registry_evidence: Option<StrictEvidence>,
+    strict: bool,
     exited: bool,
 }
 
@@ -299,6 +367,20 @@ fn append_resource_args(command:&mut Command,resources:EmulatorResources) -> Res
     // Official AOSP Android Emulator cmdline-options.h and main-common.c:
     // -memory sets guest RAM in MB, -cores sets guest vCPU count.
     command.arg("-memory").arg(resources.memory_mb.to_string()).arg("-cores").arg(resources.cpu_cores.to_string());
+    Ok(())
+}
+
+const STRICT_ENV: &[&str] = &["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PATHEXT", "PATH", "USERNAME", "USERDOMAIN", "COMSPEC", "HOME", "USER", "LANG", "LC_ALL", "TZ", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_AVD_HOME", "ANDROID_EMULATOR_DISCOVERY_DIR"];
+fn strict_env_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| STRICT_ENV.contains(&name.to_ascii_uppercase().as_str()))
+}
+fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path, parent: &Path) -> Result<(), ControlError> {
+    command.env_clear();
+    for (key,value) in std::env::vars_os() {
+        if strict_env_name(&key) && !key.eq_ignore_ascii_case("ANDROID_AVD_HOME") && !key.eq_ignore_ascii_case("ANDROID_EMULATOR_DISCOVERY_DIR") { command.env(key,value); }
+    }
+    command.env("ANDROID_AVD_HOME",parent).env("ANDROID_EMULATOR_DISCOVERY_DIR",discovery);
+    command.current_dir(executable.parent().ok_or_else(|| err("SDK executable has no directory."))?);
     Ok(())
 }
 
@@ -530,16 +612,13 @@ fn interpolate(from: u32, to: u32, step: u32, steps: u32) -> u32 {
 impl Owned {
     fn has_exited(&mut self) -> Result<bool, ControlError> {
         if !self.exited {
-            self.exited = self.child.try_wait().map_err(|_| err("Could not check the owned emulator process."))?.is_some();
+            self.exited = self.child.exited()?;
         }
         Ok(self.exited)
     }
     fn kill_owned(&mut self) -> Result<(), ControlError> {
         if !self.has_exited()? {
-            if self.child.kill().is_err() && !self.has_exited()? {
-                return Err(err("Could not terminate the owned emulator process group."));
-            }
-            self.child.wait().map_err(|_| err("Could not reap the owned emulator process group."))?;
+            self.child.terminate_and_wait()?;
             self.exited = true;
         }
         Ok(())
@@ -563,7 +642,12 @@ impl Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if !self.exited { let _ = self.close(); }
+        if !self.exited {
+            // A strict drop has no opportunity to revalidate the advertisement;
+            // use only retained process/job cleanup, never stale gRPC shutdown.
+            if self.strict { self.session = None; }
+            let _ = self.close();
+        }
     }
 }
 
@@ -574,13 +658,21 @@ impl ManagedEmulator {
             return Err(err("An existing SDK emulator path and valid AVD name are required."));
         }
         // Construction does not inspect the host or execute the emulator.
-        Ok(Self { config, resources: None, owned: Mutex::new(None) })
+        Ok(Self { config, resources: None, registry_identity: None, owned: Mutex::new(None) })
     }
     /// Configure fixed, validated per-AVD resource overrides without any I/O.
     pub fn new_with_resources(config:EmulatorConfig,resources:EmulatorResources)->Result<Self,ControlError>{
         resources.validate()?;
         let mut emulator=Self::new(config)?;
         emulator.resources=Some(resources);
+        Ok(emulator)
+    }
+    /// Construct a registry backend bound to an exact existing writable AVD.
+    /// No launch, network, guest access or login occurs during construction.
+    pub fn new_for_instance(emulator_path: PathBuf, instance: &ValidatedInstance, headless: bool) -> Result<Self, ControlError> {
+        let (config, resources, identity) = registry_binding::registry_config(instance, emulator_path, headless)?;
+        let mut emulator = Self::new_with_resources(config, resources)?;
+        emulator.registry_identity = Some(identity);
         Ok(emulator)
     }
     /// Check only our retained process handle. Does not connect to gRPC,
@@ -599,10 +691,22 @@ impl ManagedEmulator {
     fn lock(&self) -> Result<MutexGuard<'_, Option<Owned>>, ControlError> {
         self.owned.lock().map_err(|_| err("Emulator control state is unavailable."))
     }
-    fn session(owned: &mut Option<Owned>) -> Result<Session, ControlError> {
+    fn session(&self, owned: &mut Option<Owned>) -> Result<Session, ControlError> {
         let owned = owned.as_mut().ok_or_else(|| err("Start the owned emulator first."))?;
         if owned.has_exited()? { return Err(err("The owned emulator has exited.")); }
-        owned.session.clone().ok_or_else(|| err("The owned emulator does not have a verified authenticated session."))
+        let original = owned.session.clone().ok_or_else(|| err("The owned emulator does not have a verified authenticated session."))?;
+        if let Some(identity) = &self.registry_identity {
+            let root = fs::canonicalize(owned._discovery.path()).map_err(|_| err("Could not resolve the owned registry discovery directory."))?;
+            let (current, evidence) = registry_binding::strict_registration(&root, &self.config, identity, |pid| owned.child.owns_advertised_pid(pid))?
+                .ok_or_else(|| err("Private registry advertisement is no longer available."))?;
+            if owned.registry_evidence.as_ref() != Some(&evidence) || current.port != original.port {
+                return Err(err("Owned registry binding changed; refusing control."));
+            }
+            run_rpc(current.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
+            if owned.has_exited()? || !owned.child.owns_advertised_pid(evidence.pid)? { return Err(err("The owned registry worker exited during verification.")); }
+            return Ok(current);
+        }
+        Ok(original)
     }
 }
 
@@ -610,10 +714,14 @@ impl Control for ManagedEmulator {
     fn start(&self) -> Result<(), ControlError> {
         let mut state = self.lock()?;
         if let Some(owned) = state.as_mut() {
-            if !owned.has_exited()? && owned.session.is_some() { return Ok(()); }
+            if !owned.has_exited()? && owned.session.is_some() {
+                if self.registry_identity.is_some() { self.session(&mut state)?; }
+                return Ok(());
+            }
             if !owned.has_exited()? { owned.close()?; }
             *state = None;
         }
+        if let Some(identity) = &self.registry_identity { registry_binding::verify_registered_avd(&self.config, identity)?; }
         let executable = resolve_executable(&self.config.emulator_path)?;
         let avd_root = resolve_avd_root(self.config.avd_root.as_deref())?;
         if avd_root.as_deref().is_some_and(|root| !avd_in_root(root, &self.config.avd_name)) {
@@ -623,67 +731,111 @@ impl Control for ManagedEmulator {
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
         let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
-        // command-group 5.0.1 exposes this builder flag for Windows job
-        // objects. Unix uses a fresh process group; Owned::drop handles it.
+        let strict = self.registry_identity.is_some();
+        if strict { strict_environment(&mut command, &executable, &root, avd_root.as_deref().ok_or_else(|| err("Registry AVD parent is required."))?)?; }
         #[cfg(windows)]
-        let spawn = command.group().kill_on_drop(true).spawn();
+        let child = if strict {
+            OwnedChild::WindowsJob(windows_owned::WindowsOwnedChild::spawn(&command)?)
+        } else {
+            OwnedChild::Group { child: command.group().kill_on_drop(true).spawn().map_err(|_| err("Could not launch the configured SDK emulator."))?, strict:false }
+        };
         #[cfg(not(windows))]
-        let spawn = command.group_spawn();
-        let child = spawn.map_err(|_| err("Could not launch the configured SDK emulator."))?;
-        // Group handle covers the Windows SDK launcher and its QEMU worker;
-        // no PID scans or termination of externally started emulators.
-        let mut owned = Owned { child, _discovery: discovery, session: None, exited: false };
-        let deadline = Instant::now() + START_TIMEOUT;
-        while Instant::now() < deadline {
-            if owned.has_exited()? { return Err(err("The owned emulator exited before authenticated startup.")); }
-            if let Some(session) = find_registration(&root, &self.config)? {
-                run_rpc(session.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
-                if owned.has_exited()? { return Err(err("The owned emulator exited during authenticated startup.")); }
-                owned.session = Some(session);
-                *state = Some(owned);
-                return Ok(());
+        let child = OwnedChild::Group { child: command.group_spawn().map_err(|_| err("Could not launch the configured SDK emulator."))?, strict };
+        // Keep the handle as soon as spawn succeeds. If startup and cleanup
+        // both fail, retain ownership so registry cannot falsely release the slot.
+        *state = Some(Owned { child, _discovery: discovery, session: None, registry_evidence: None, strict, exited: false });
+        let owned = state.as_mut().ok_or_else(|| err("Owned emulator state unavailable."))?;
+        let result = (|| {
+            let deadline = Instant::now() + START_TIMEOUT;
+            while Instant::now() < deadline {
+                if owned.has_exited()? { return Err(err("The owned emulator exited before authenticated startup.")); }
+                let candidate = if let Some(identity) = &self.registry_identity {
+                    registry_binding::strict_registration(&root, &self.config, identity, |pid| owned.child.owns_advertised_pid(pid))?.map(|(session,evidence)| (session, Some(evidence)))
+                } else { find_registration(&root, &self.config)?.map(|session| (session,None)) };
+                if let Some((session,evidence)) = candidate {
+                    run_rpc(session.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
+                    if owned.has_exited()? { return Err(err("The owned emulator exited during authenticated startup.")); }
+                    if let Some(ref evidence) = evidence {
+                        if !owned.child.owns_advertised_pid(evidence.pid)? { return Err(err("The owned registry worker exited during authenticated startup.")); }
+                    }
+                    owned.session = Some(session);
+                    owned.registry_evidence = evidence;
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(200));
+            Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))
+        })();
+        if result.is_err() {
+            owned.session = None;
+            let _ = owned.close();
+            if owned.exited { *state = None; }
         }
-        Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))
+        result
     }
 
     fn status(&self) -> Result<String, ControlError> {
         let mut state = self.lock()?;
         if state.is_none() { return Ok("stopped".to_string()); }
         if state.as_mut().unwrap().has_exited()? { *state = None; return Ok("stopped".to_string()); }
-        let session = Self::session(&mut state)?;
+        let session = self.session(&mut state)?;
         let status = run_rpc(session, |mut rpc| async move { rpc.status().await })?;
         Ok(if status.booted { "ready" } else { "booting" }.to_string())
     }
 
     fn screenshot(&self) -> Result<Frame, ControlError> {
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, |mut rpc| async move { rpc.image().await.map(|(frame, _)| frame) })
+        run_rpc(self.session(&mut state)?, |mut rpc| async move { rpc.image().await.map(|(frame, _)| frame) })
     }
 
     fn tap(&self, x: u32, y: u32) -> Result<(), ControlError> {
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.tap(x, y).await })
+        run_rpc(self.session(&mut state)?, move |mut rpc| async move { rpc.tap(x, y).await })
     }
 
     fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), ControlError> {
         if !(1..=10000).contains(&duration_ms) { return Err(err("Swipe duration must be from 1 to 10000 milliseconds.")); }
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.swipe(x1, y1, x2, y2, duration_ms).await })
+        run_rpc(self.session(&mut state)?, move |mut rpc| async move { rpc.swipe(x1, y1, x2, y2, duration_ms).await })
     }
 
     fn key(&self, key: ControlKey) -> Result<(), ControlError> {
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.key(key).await })
+        run_rpc(self.session(&mut state)?, move |mut rpc| async move { rpc.key(key).await })
     }
 
     fn stop(&self) -> Result<(), ControlError> {
         let mut state = self.lock()?;
+        if state.is_none() { return Ok(()); }
+        // Strict graceful shutdown is permitted only with a freshly verified
+        // owned binding; otherwise terminate the retained child/job directly.
+        if self.registry_identity.is_some() && self.session(&mut state).is_err() {
+            if let Some(owned) = state.as_mut() { owned.session = None; }
+        }
         let Some(owned) = state.as_mut() else { return Ok(()) };
         let result = owned.close();
         if owned.exited { *state = None; }
         result
+    }
+}
+
+impl InstanceBackend for ManagedEmulator {
+    fn is_owned_process_running(&self) -> Result<bool, ControlError> { self.is_owned_running() }
+    fn live_binding(&self) -> Result<LiveBinding, ControlError> {
+        let identity = self.registry_identity.as_ref().ok_or_else(|| err("Registry requires a strictly configured owned emulator."))?;
+        let mut state = self.lock()?;
+        self.session(&mut state)?;
+        let evidence = state.as_ref().and_then(|owned| owned.registry_evidence.as_ref()).ok_or_else(|| err("Registry authenticated binding evidence unavailable."))?;
+        registry_binding::live_binding(&self.config, identity, evidence)
+    }
+}
+
+/// Factory for the owner-approved registry configuration; never launches an
+/// emulator or contacts an endpoint during construction.
+pub struct ManagedEmulatorFactory { pub emulator_path: PathBuf, pub headless: bool }
+impl BackendFactory for ManagedEmulatorFactory {
+    fn create(&self, instance: &ValidatedInstance) -> Result<Arc<dyn InstanceBackend>, ControlError> {
+        Ok(Arc::new(ManagedEmulator::new_for_instance(self.emulator_path.clone(), instance, self.headless)?))
     }
 }
 

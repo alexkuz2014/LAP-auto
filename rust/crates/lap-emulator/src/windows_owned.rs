@@ -1,0 +1,298 @@
+//! Strict registry launch only. Own an actual Windows Job Object from before
+//! the suspended launcher is resumed. Membership is checked against that exact
+//! retained job, not any job, not a process scan, not a guessed wrapper PID.
+use super::{err, strict_env_name, ControlError};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+use winapi::shared::winerror::WAIT_TIMEOUT;
+use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
+use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+use winapi::um::jobapi::IsProcessInJob;
+use winapi::um::jobapi2::{AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject};
+use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
+use winapi::um::processthreadsapi::{CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION};
+use winapi::um::synchapi::WaitForSingleObject;
+use winapi::um::winbase::{CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW, WAIT_OBJECT_0};
+use winapi::um::winnt::{HANDLE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE};
+
+// WinSDK ProcThreadAttributeValue(ProcThreadAttributeHandleList=2,
+// FALSE, TRUE, FALSE); winapi 0.3 omits the macro constant.
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+
+struct OwnedHandle(HANDLE);
+// SAFETY: this is an owned, non-pseudohandle Windows kernel handle. Moving
+// its sole owner between threads is supported by Win32; only the owner closes.
+unsafe impl Send for OwnedHandle {}
+impl OwnedHandle {
+    fn new(raw: HANDLE, message: &'static str) -> Result<Self, ControlError> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE { Err(err(message)) } else { Ok(Self(raw)) }
+    }
+}
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: non-null, valid handle owned exactly once by this wrapper.
+        unsafe { CloseHandle(self.0); }
+    }
+}
+
+fn wide(value: &OsStr) -> Result<Vec<u16>, ControlError> {
+    let mut result: Vec<u16> = value.encode_wide().collect();
+    if result.contains(&0) { return Err(err("Invalid Windows emulator argument or path.")); }
+    result.push(0);
+    Ok(result)
+}
+fn quote_windows_arg(value: &OsStr) -> Result<Vec<u16>, ControlError> {
+    // Independently quote each argument using Microsoft CRT argv rules.
+    let mut out = vec![b'"' as u16];
+    let mut slashes = 0usize;
+    for ch in value.encode_wide() {
+        if ch == 0 { return Err(err("Invalid Windows emulator argument.")); }
+        if ch == b'\\' as u16 { slashes += 1; continue; }
+        let count = if ch == b'"' as u16 { slashes.saturating_mul(2).saturating_add(1) } else { slashes };
+        out.extend(std::iter::repeat_n(b'\\' as u16, count));
+        slashes = 0;
+        out.push(ch);
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, slashes.saturating_mul(2)));
+    out.push(b'"' as u16);
+    Ok(out)
+}
+fn command_line(command: &Command) -> Result<Vec<u16>, ControlError> {
+    let mut line = quote_windows_arg(command.get_program())?;
+    for arg in command.get_args() {
+        line.push(b' ' as u16);
+        line.extend(quote_windows_arg(arg)?);
+        if line.len() >= 32767 { return Err(err("Windows emulator command is too long.")); }
+    }
+    line.push(0);
+    Ok(line)
+}
+fn environment_block(command: &Command) -> Result<Vec<u16>, ControlError> {
+    let mut values = BTreeMap::<String, OsString>::new();
+    // The strict launcher constructs an explicit env_clear allowlist. Reject
+    // any unexpected key rather than inherit arbitrary ambient credentials.
+    for (key,value) in command.get_envs() {
+        let Some(value) = value else { continue };
+        let key = key.to_str().filter(|key| key.is_ascii() && !key.contains('=') && !key.is_empty() && strict_env_name(OsStr::new(key)))
+            .ok_or_else(|| err("Unexpected Windows emulator environment variable."))?;
+        if values.insert(key.to_ascii_uppercase(), value.to_owned()).is_some() { return Err(err("Ambiguous Windows emulator environment.")); }
+    }
+    if !values.contains_key("ANDROID_AVD_HOME") || !values.contains_key("ANDROID_EMULATOR_DISCOVERY_DIR") {
+        return Err(err("Strict Windows launch requires explicit AVD and discovery paths."));
+    }
+    let mut block = Vec::new();
+    for (key, value) in values {
+        block.extend(key.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(wide(&value)?);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+struct HandleAttributes {
+    _storage: Vec<usize>,
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+impl HandleAttributes {
+    fn handle_list(handles: &mut [HANDLE]) -> Result<Self, ControlError> {
+        let mut size = 0usize;
+        // SAFETY: documented first size-query call; null pointer and size out.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size); }
+        if size == 0 || size > 1_048_576 { return Err(err("Could not size the private Windows handle list.")); }
+        let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let list = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        // SAFETY: stable pointer-aligned storage covers the queried byte count;
+        // retained for the attribute-list lifetime.
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(err("Could not initialize the private Windows handle list."));
+        }
+        let result = Self { _storage: storage, list };
+        // SAFETY: handles points to the exact inheritable NUL handle array,
+        // retained by the caller through CreateProcessW; no other handles listed.
+        if unsafe { UpdateProcThreadAttribute(result.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_mut_ptr() as _, std::mem::size_of_val(handles), ptr::null_mut(), ptr::null_mut()) } == 0 {
+            return Err(err("Could not restrict Windows emulator handle inheritance."));
+        }
+        Ok(result)
+    }
+}
+impl Drop for HandleAttributes {
+    fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.list); } }
+}
+
+pub(super) struct WindowsOwnedChild {
+    job: OwnedHandle,
+    _launcher: OwnedHandle,
+}
+impl WindowsOwnedChild {
+    pub(super) fn spawn(command: &Command) -> Result<Self, ControlError> {
+        let executable = Path::new(command.get_program());
+        if !executable.is_absolute() { return Err(err("Strict Windows launch requires an absolute SDK executable.")); }
+        let application = wide(executable.as_os_str())?;
+        let mut line = command_line(command)?;
+        let mut environment = environment_block(command)?;
+        let current = wide(command.get_current_dir().ok_or_else(|| err("Strict Windows launch requires an explicit working directory."))?.as_os_str())?;
+        // SAFETY: CreateJobObjectW returns a non-inherited, unnamed kernel handle.
+        let job = OwnedHandle::new(unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) }, "Could not create an owned Windows emulator job.")?;
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // No BREAKAWAY_OK / SILENT_BREAKAWAY_OK: descendants stay in this job.
+        if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &mut limits as *mut _ as _, std::mem::size_of_val(&limits) as u32) } == 0 {
+            return Err(err("Could not configure owned Windows emulator job limits."));
+        }
+        let mut security: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
+        security.nLength = std::mem::size_of_val(&security) as u32;
+        security.bInheritHandle = 1;
+        let nul_name = wide(OsStr::new("NUL"))?;
+        // SAFETY: only NUL is opened, read/write shared, in an inheritable handle.
+        let nul = OwnedHandle::new(unsafe { CreateFileW(nul_name.as_ptr(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &mut security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, ptr::null_mut()) }, "Could not open private emulator stdio.")?;
+        let mut handles = [nul.0];
+        let attributes = HandleAttributes::handle_list(&mut handles)?;
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of_val(&startup) as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul.0;
+        startup.StartupInfo.hStdOutput = nul.0;
+        startup.StartupInfo.hStdError = nul.0;
+        startup.lpAttributeList = attributes.list;
+        let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: executable path explicit, writable command line, double-NUL
+        // private Unicode environment, explicit cwd, extended startup and NUL
+        // only inherited. CREATE_SUSPENDED prevents worker spawn before job attach.
+        if unsafe { CreateProcessW(application.as_ptr(), line.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), 1,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+            environment.as_mut_ptr() as _, current.as_ptr(), &mut startup.StartupInfo, &mut process) } == 0 {
+            return Err(err("Could not launch the configured Windows SDK emulator."));
+        }
+        // The successful Win32 call returns both owned handles; close each once.
+        let child = OwnedHandle(process.hProcess);
+        let primary = OwnedHandle(process.hThread);
+        if unsafe { AssignProcessToJobObject(job.0, child.0) } == 0 {
+            // No suspended unowned child may execute. Terminate only the exact
+            // process handle just returned by CreateProcessW; no PID lookup.
+            let _ = unsafe { TerminateProcess(child.0, 1) };
+            let _ = unsafe { WaitForSingleObject(child.0, 5000) };
+            return Err(err("Could not assign the suspended emulator to its owned job."));
+        }
+        // The job now owns launcher and all non-breakaway descendants. If resume
+        // fails, dropping the retained job also terminates this launch only.
+        if unsafe { ResumeThread(primary.0) } == u32::MAX {
+            let _ = unsafe { TerminateJobObject(job.0, 1) };
+            return Err(err("Could not resume the owned emulator launcher."));
+        }
+        drop(primary);
+        Ok(Self { job, _launcher: child })
+    }
+    /// Job accounting, not just wrapper exit: QEMU may be a separate worker.
+    pub(super) fn is_exited(&self) -> Result<bool, ControlError> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: retained exact owned job and accurately sized output buffer.
+        if unsafe { QueryInformationJobObject(self.job.0, JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as _, std::mem::size_of_val(&info) as u32, ptr::null_mut()) } == 0 {
+            return Err(err("Could not verify owned Windows emulator job state."));
+        }
+        Ok(info.ActiveProcesses == 0)
+    }
+    /// Open only the advertised PID read-only; verify membership of the exact
+    /// retained private job while the process handle is live (not merely any job).
+    pub(super) fn contains_live_pid(&self, pid: u32) -> Result<bool, ControlError> {
+        if pid == 0 { return Ok(false); }
+        if self.is_exited()? { return Ok(false); }
+        // SAFETY: query+synchronize only; no process write/terminate permission.
+        let process = OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) }, "Could not open the advertised owned worker for membership verification.")?;
+        let mut member = 0;
+        if unsafe { IsProcessInJob(process.0, self.job.0, &mut member) } == 0 {
+            return Err(err("Could not verify the advertised worker's owned job membership."));
+        }
+        let live = unsafe { WaitForSingleObject(process.0, 0) };
+        match live { WAIT_TIMEOUT => Ok(member != 0), WAIT_OBJECT_0 => Ok(false), _ => Err(err("Could not verify owned worker liveness.")) }
+    }
+    pub(super) fn terminate_and_wait(&self, timeout: Duration) -> Result<(), ControlError> {
+        if self.is_exited()? { return Ok(()); }
+        if unsafe { TerminateJobObject(self.job.0, 1) } == 0 && !self.is_exited()? {
+            return Err(err("Could not terminate the owned Windows emulator job."));
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.is_exited()? { return Ok(()); }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if self.is_exited()? { Ok(()) } else { Err(err("Owned Windows emulator job exit is unconfirmed.")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Pure test-binary helpers (never an SDK/game process). Only the owning
+    // Windows test creates a private marker and starts these ignored tests.
+    fn fixture_dir() -> Option<std::path::PathBuf> {
+        let root = std::path::PathBuf::from(std::env::var_os("ANDROID_EMULATOR_DISCOVERY_DIR")?);
+        root.join("lap-job-fixture.marker").is_file().then_some(root)
+    }
+    fn fixture_command(root: &Path, test: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored", "--exact", test]).current_dir(root).env_clear()
+            .env("ANDROID_AVD_HOME", root).env("ANDROID_EMULATOR_DISCOVERY_DIR", root)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        for name in ["SystemRoot", "WINDIR", "TEMP", "TMP", "PATH"] {
+            if let Some(value) = std::env::var_os(name) { command.env(name, value); }
+        }
+        command
+    }
+    #[test]
+    #[ignore]
+    fn native_job_worker_fixture() {
+        if fixture_dir().is_some() { thread::sleep(Duration::from_secs(10)); }
+    }
+    #[test]
+    #[ignore]
+    fn native_job_launcher_fixture() {
+        let Some(root) = fixture_dir() else { return; };
+        let mut worker = fixture_command(&root, "windows_owned::tests::native_job_worker_fixture").spawn().unwrap();
+        std::fs::write(root.join("worker.pid"), worker.id().to_string()).unwrap();
+        let _ = worker.wait();
+    }
+    #[test]
+    fn native_job_contains_worker_and_excludes_unrelated_process() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(fixture.path()).unwrap();
+        std::fs::write(root.join("lap-job-fixture.marker"), b"test only").unwrap();
+        let command = fixture_command(&root, "windows_owned::tests::native_job_launcher_fixture");
+        let child = WindowsOwnedChild::spawn(&command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(root.join("worker.pid")) {
+                if let Ok(pid) = text.parse::<u32>() { if pid != 0 { break pid; } }
+            }
+            assert!(Instant::now() < deadline, "owned fixture worker did not report its PID");
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(child.contains_live_pid(pid).unwrap());
+        assert!(!child.contains_live_pid(std::process::id()).unwrap());
+        child.terminate_and_wait(Duration::from_secs(5)).unwrap();
+        assert!(child.is_exited().unwrap());
+        assert!(!child.contains_live_pid(pid).unwrap());
+    }
+    #[test]
+    fn quoted_arguments_and_explicit_environment_are_data_only() {
+        assert_eq!(String::from_utf16(&quote_windows_arg(OsStr::new("C:\\Program Files\\sdk\\")).unwrap()).unwrap(), "\"C:\\Program Files\\sdk\\\\\"");
+        assert_eq!(String::from_utf16(&quote_windows_arg(OsStr::new("a\"b")).unwrap()).unwrap(), "\"a\\\"b\"");
+        let mut command = Command::new("unused.exe");
+        command.env_clear().env("ANDROID_AVD_HOME", "fixture-avd").env("ANDROID_EMULATOR_DISCOVERY_DIR", "fixture-discovery").env("SystemRoot", "fixture-root");
+        let block = String::from_utf16(&environment_block(&command).unwrap()).unwrap();
+        assert!(block.ends_with("\0\0"));
+        assert!(block.contains("ANDROID_AVD_HOME=fixture-avd\0"));
+        command.env("BOT_TOKEN", "FAKE_SECRET");
+        let error = environment_block(&command).unwrap_err();
+        assert!(!error.to_string().contains("FAKE_SECRET"));
+    }
+}

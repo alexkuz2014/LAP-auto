@@ -81,9 +81,12 @@ jobs:
       - name: Test Windows local UI and lifecycle (offline fixtures)
         if: runner.os == 'Windows'
         run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-windows --all-targets
+      - name: Test Windows experimental multi UI (owned-process fixtures only)
+        if: runner.os == 'Windows'
+        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-windows --features multi-runtime --all-targets
       - name: Build native Windows GUI
         if: runner.os == 'Windows'
-        run: cargo +${{ env.RUST_VERSION }} build --locked -p lap-windows --bin lap-auto
+        run: cargo +${{ env.RUST_VERSION }} build --locked -p lap-windows --features multi-runtime --bin lap-auto
       # Only save after the full test/build/smoke workflow succeeded. Trim the
       # workspace's own outputs first; keep reusable third-party dependencies.
       - name: Remove workspace artifacts before dependency cache save

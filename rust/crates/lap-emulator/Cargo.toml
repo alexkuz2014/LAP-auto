@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 lap-core = { path = "../lap-core" }
+lap-session-registry = { path = "../lap-session-registry" }
+ring = "0.17.14"
 command-group = "5.0.1"
 prost = "0.13"
 # Only for the official local EmulatorController gRPC service.
@@ -19,3 +21,9 @@ protoc-bin-vendored = "3"
 [dev-dependencies]
 tokio = { version = "1", features = ["sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["fileapi", "handleapi", "jobapi", "jobapi2", "minwinbase", "processthreadsapi", "synchapi", "winbase", "winnt", "winerror"] }

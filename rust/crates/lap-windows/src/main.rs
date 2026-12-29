@@ -6,11 +6,14 @@ mod design;
 mod background;
 mod local_ui;
 mod link_ui;
+mod instance_selector;
+mod multi_ui;
 
 use design::{Icon, Tab};
 use background::{BackgroundPolicy,NativeTray,TrayAction,WindowAction};
 use local_ui::{LocalCommand,LocalUi};
 use link_ui::LinkUi;
+use multi_ui::MultiUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
 use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
@@ -329,6 +332,8 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 
 struct LapApp {
     tab: Tab,
+    multi_view:bool,
+    multi:MultiUi,
     local_ui: LocalUi,
     local_session: Option<Arc<LocalSaas>>,
     link_ui: LinkUi,
@@ -401,7 +406,7 @@ impl LapApp {
             Err(_)=>{local_ui.result="Ошибка: локальные инструменты не инициализированы.".into();(None,None,None)}
         };
         Self {
-            tab: Tab::Overview, local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false, setup: SetupState::Unknown,
+            tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
             provision_stop: None, avd_root: None,
@@ -439,14 +444,14 @@ impl LapApp {
         self.post(Work::ListAvds(path,self.avd_root.clone()));
     }
     fn detect_setup(&mut self) {
-        if self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE { return; }
+        if self.multi.blocks_single()||self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE { return; }
         self.setup = SetupState::Checking;
         self.setup_message = "Проверяем имеющийся SDK, AVD и Java на компьютере…".into();
         self.busy = true;
         if !self.post(Work::DetectSetup) { self.setup = SetupState::Failed; }
     }
     fn start_provision(&mut self) {
-        if !self.license_review || self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE
+        if self.multi.blocks_single()||!self.license_review || self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE
             || self.provision_stop.is_some() || !matches!(self.setup, SetupState::NeedInstall | SetupState::Failed) { return; }
         let stop = Arc::new(AtomicBool::new(false));
         self.provision_stop = Some(stop.clone());
@@ -475,6 +480,7 @@ impl LapApp {
         self.license_review = false;
     }
     fn launch_settings(&self, headless: bool) -> Option<LaunchSettings> {
+        if self.multi.blocks_single(){return None;}
         if let Some(runtime) = &self.runtime {
             let mut settings = runtime.settings.clone();
             settings.headless = headless;
@@ -515,6 +521,7 @@ impl LapApp {
         if self.bot_state != BotState::Stopped { self.bot_state = BotState::Stopping; }
     }
     fn start_bot(&mut self) {
+        if self.multi.blocks_single(){return;}
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE { return; }
         let Some(runtime) = self.runtime.as_ref().filter(|r| r.ready && r.settings.headless) else { return; };
         if validate_token(self.token.trim()).is_err() {
@@ -609,6 +616,7 @@ impl LapApp {
     fn apply_window_action(&mut self,action:WindowAction,ctx:&egui::Context){
         if matches!(action,WindowAction::HideToTray|WindowAction::Minimize|WindowAction::Exit){
             if self.privacy.mode()==PREVIEW{self.close_preview();}
+            self.multi.close_preview();
             self.cancel_pairing();
         }
         match action{
@@ -620,12 +628,13 @@ impl LapApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             WindowAction::Exit=>{
-                self.privacy.set(IDLE);self.stop_bot_flag();self.clear_preview();self.cancel_provision();
+                self.privacy.set(IDLE);self.stop_bot_flag();self.clear_preview();self.cancel_provision();self.multi.stop_all();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
     fn request_stop_all(&mut self){
+        self.multi.stop_all();
         self.cancel_pairing();self.cancel_provision();
         if self.privacy.mode()==PREVIEW{self.close_preview();}
         self.stop_requested=true;
@@ -637,7 +646,7 @@ impl LapApp {
         if !self.stop_requested||self.busy{return;}
         if self.runtime.is_some(){self.stop_requested=false;self.transition(Pending::Stop);}
         else if self.bot_state!=BotState::Stopped{self.privacy.set(IDLE);self.stop_bot_flag();}
-        else{self.stop_requested=false;self.status="Android и Telegram остановлены.".into();}
+        else{self.stop_requested=false;self.status=if self.multi.blocks_single(){"Одиночный Android и Telegram остановлены. Состояние группы проверьте на вкладке Android."}else{"Android и Telegram остановлены."}.into();}
     }
     fn process_window_events(&mut self,ctx:&egui::Context){
         while let Some(action)=self.tray.as_ref().and_then(|tray|tray.poll()){
@@ -653,7 +662,7 @@ impl LapApp {
             self.apply_window_action(action,ctx);
         }
         if let Some(tray)=self.tray.as_mut(){
-            let android=if self.runtime.is_some(){"AVD-сеанс"}else{"Android остановлен"};
+            let android=if self.multi.owns_registry(){"Группа AVD"}else if self.runtime.is_some(){"AVD-сеанс"}else{"Android остановлен"};
             let telegram=match self.bot_state{BotState::Stopped=>"TG выкл",BotState::Running=>"TG поток",BotState::Stopping=>"TG остановка"};
             tray.update_status(&format!("LAP-auto · {android} · {telegram}"));
         }
@@ -819,6 +828,7 @@ impl LapApp {
 impl Drop for LapApp {
     fn drop(&mut self) {
         self.privacy.set(IDLE); self.stop_bot_flag();
+        self.multi.stop_all();
         self.cancel_pairing(); self.cancel_provision();
         self.clear_preview(); self.token.clear(); self.tracker_key.clear();
         self.tray=None;
@@ -837,14 +847,15 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab == Tab::Device && tab != Tab::Device && self.privacy.mode() == PREVIEW { self.close_preview(); }
+        if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();}
         self.tab = tab;
     }
     fn can_start_bot(&self) -> bool {
-        !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
+        !self.multi.blocks_single()&&!self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
             && self.runtime.as_ref().is_some_and(|r| r.settings.headless && r.ready)
     }
     fn request_launch(&mut self, headless: bool) {
+        if self.multi.blocks_single(){self.status="Сначала остановите и закройте реестр нескольких AVD.".into();return;}
         if self.busy { return; }
         if let Some(settings) = self.launch_settings(headless) { self.transition(Pending::Configure(settings)); }
         else { self.status = "Укажите путь SDK, имя AVD и порт (0–65535).".into(); }
@@ -988,6 +999,11 @@ impl LapApp {
             });
         }
         design::card(ui,|ui|{
+            design::title(ui,Icon::Device,"Несколько Android-сеансов");
+            design::muted(ui,"Планирование ресурсов для 2–5 независимых AVD. Никакого копирования аккаунтов или автоматического запуска.");
+            if design::action(ui,"Открыть сеансы AVD",Icon::Arrow,true,true).clicked(){self.multi_view=true;if self.privacy.mode()==PREVIEW{self.close_preview();}self.switch_tab(Tab::Device);}
+        });
+        design::card(ui,|ui|{
             design::title(ui,Icon::Planner,"Локальные инструменты");
             design::muted(ui,"Задачи, профили, ресурсы, калькуляторы, ручные напоминания и Tracker — без Telegram и без Android.");
             if design::action(ui,"Открыть инструменты",Icon::Arrow,true,true).clicked(){self.switch_tab(Tab::Tools);}
@@ -1000,6 +1016,18 @@ impl LapApp {
         self.status_card(ui);
     }
     fn device_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
+        let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
+        ui.horizontal(|ui|{
+            if ui.add_enabled(!self.multi.blocks_single(),egui::Button::new("Один AVD").min_size(egui::vec2(width,34.0)).selected(!self.multi_view)).clicked(){self.multi.close_preview();self.multi_view=false;}
+            if ui.add(egui::Button::new("Сеансы 2–5").min_size(egui::vec2(width,34.0)).selected(self.multi_view)).clicked(){if self.privacy.mode()==PREVIEW{self.close_preview();}self.multi_view=true;}
+        });
+        if self.multi.owns_registry(){self.multi_view=true;}
+        if self.multi_view {
+            let can_mutate=self.runtime.is_none()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE;
+            self.multi.draw(ui,ctx,can_mutate);
+            if let Some(runtime)=self.multi.take_login_request(){if can_mutate&&!self.multi.blocks_single(){self.accept_provisioned_runtime(runtime);self.multi_view=false;self.switch_tab(Tab::Overview);self.status="Выбран отдельный AVD. Для Google-входа откройте официальное видимое Android-окно вручную.".into();}}
+            return;
+        }
         design::section(ui,"Локальный экран","Ручной просмотр · без автоматических снимков.");
         if self.privacy.mode()==LOGIN {
             design::card(ui, |ui| {
@@ -1141,6 +1169,8 @@ impl LapApp {
 impl LapApp {
     fn render(&mut self,ctx:&egui::Context)->(f32,f32){
         self.drain_events(ctx);
+        self.multi.drain(ctx);
+        if ctx.input(|i|i.viewport().minimized==Some(true)){self.multi.close_preview();}
         // Bot settings are immutable while running. If a changed identity set
         // is ever observed, revoke and stop rather than leave a stale route.
         if self.bot_state==BotState::Running&&!self.link_ui.allowlist_matches(parse_allowlist(self.allowed.trim()).ok().as_ref()){

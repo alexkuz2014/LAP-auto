@@ -1638,13 +1638,17 @@ version = "0.2.0"
 dependencies = [
  "command-group",
  "lap-core",
+ "lap-session-registry",
+ "libc",
  "prost",
  "protoc-bin-vendored",
+ "ring",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "winapi",
 ]
 
 [[package]]
@@ -1751,9 +1755,11 @@ dependencies = [
  "lap-emulator",
  "lap-link",
  "lap-local",
+ "lap-multi-config",
  "lap-planner",
  "lap-provision",
  "lap-reminders",
+ "lap-session-registry",
  "lap-tracker",
  "tray-icon",
 ]
