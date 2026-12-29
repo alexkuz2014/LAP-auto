@@ -71,7 +71,7 @@ fn run() -> ExitCode {
         },
         None=>lap_tracker::TrackerExtension::disabled(),
     };
-    let modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker)];
+    let modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker),Arc::new(lap_reminders::LocalReminders::default())];
     let extensions=Arc::new(ExtensionHub::new(modules));
     let cancelled = match install_cancellation() {
         Ok(cancelled) => cancelled,

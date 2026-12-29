@@ -1620,9 +1620,20 @@ dependencies = [
  "lap-core",
  "lap-emulator",
  "lap-planner",
+ "lap-reminders",
  "lap-tracker",
  "libc",
  "rpassword",
+]
+
+[[package]]
+name = "lap-local"
+version = "0.1.0"
+dependencies = [
+ "lap-core",
+ "lap-planner",
+ "lap-reminders",
+ "lap-tracker",
 ]
 
 [[package]]
@@ -1647,6 +1658,13 @@ dependencies = [
  "tokio",
  "winapi",
  "zip",
+]
+
+[[package]]
+name = "lap-reminders"
+version = "0.1.0"
+dependencies = [
+ "lap-core",
 ]
 
 [[package]]

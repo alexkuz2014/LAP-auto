@@ -1,0 +1,10 @@
+[package]
+name = "lap-local"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lap-core = { path = "../lap-core" }
+lap-planner = { path = "../lap-planner" }
+lap-tracker = { path = "../lap-tracker" }
+lap-reminders = { path = "../lap-reminders" }

@@ -161,6 +161,21 @@ fn menu_exposes_only_installed_features() {
 }
 
 #[test]
+fn menu_reminders_shown_only_for_installed_module() {
+    struct Reminders;
+    impl BotExtension for Reminders {
+        fn handle(&self, _: i64, _: &str) -> Option<String> { None }
+        fn accepts(&self, name: &str) -> bool { matches!(name, "/reminders" | "/reminders_due" | "/reminders_on" | "/reminders_off" | "/reminder_add") }
+    }
+    let rows = menu_rows(Some(&Reminders));
+    for name in ["/reminders", "/reminders_due", "/reminders_on", "/reminders_off"] {
+        assert!(rows.iter().flatten().any(|entry| *entry == name));
+        assert!(!menu_rows(None).iter().flatten().any(|entry| *entry == name));
+    }
+    assert!(!rows.iter().flatten().any(|entry| *entry == "/reminder_add"));
+}
+
+#[test]
 fn discovery_drains_backlog_and_only_accepts_exact_direct_private_message() {
     let code = "abcdef0123456789abcdef0123456789";
     let exact = format!("/id {code}");

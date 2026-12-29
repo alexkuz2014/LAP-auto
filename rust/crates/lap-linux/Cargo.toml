@@ -12,6 +12,7 @@ lap-core = { path = "../lap-core" }
 lap-emulator = { path = "../lap-emulator" }
 lap-planner = { path = "../lap-planner" }
 lap-tracker = { path = "../lap-tracker" }
+lap-reminders = { path = "../lap-reminders" }
 rpassword = "7"
 ctrlc = { version = "3", features = ["termination"] }
 
