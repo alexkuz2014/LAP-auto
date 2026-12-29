@@ -1,0 +1,12 @@
+[package]
+name = "lap-android-control"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+lap-android-platform = { path = "../lap-android-platform" }
+lap-core = { path = "../lap-core" }
+
+[dev-dependencies]
+lap-android = { path = "../lap-android" }
+

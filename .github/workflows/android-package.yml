@@ -5,6 +5,7 @@ on:
     paths:
       - 'rust/android-app/**'
       - 'rust/crates/lap-android/**'
+      - 'rust/crates/lap-android-platform/**'
       - 'rust/rust-toolchain.toml'
       - '.github/workflows/android-package.yml'
   workflow_dispatch:

@@ -11,4 +11,12 @@ name = "lap-android-jni"
 version = "0.2.0"
 dependencies = [
  "lap-android",
+ "lap-android-platform",
+]
+
+[[package]]
+name = "lap-android-platform"
+version = "0.2.0"
+dependencies = [
+ "lap-android",
 ]

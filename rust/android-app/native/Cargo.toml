@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 lap-android = { path = "../../crates/lap-android" }
+lap-android-platform = { path = "../../crates/lap-android-platform" }
 
 # Remain independent of the Windows/Linux workspace and lockfile.
 [workspace]

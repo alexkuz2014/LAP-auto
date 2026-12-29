@@ -181,7 +181,7 @@ ReDroid и Waydroid — контейнерные реализации Android, �
 ## Android-напрямую: эксперимент локального consent-просмотра
 
 Отдельный проект [rust/android-app](../rust/android-app/README.md) использует
-системный MediaProjection и Rust-ядро `lap-android` через JNI. Реализованы видимая
+системный MediaProjection и Rust-ядро `lap-android`/`lap-android-platform` через JNI. Общий `lap-android-control` тестируется отдельно, но не связан с APK/Telegram и не отдаёт remote screenshot или ввод. Реализованы видимая
 Activity, одноразовый запрос согласия пользователя, непубличный foreground service,
 уведомление с Stop, отзыв доступа и ограниченная длительность сеанса. JNI передаёт
 только идентификаторы сеанса; Android выводит изображение на локальный Surface,

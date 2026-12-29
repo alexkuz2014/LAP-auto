@@ -3,22 +3,25 @@
 //! actual OS consent; Rust controls the one-shot request and bounded lease.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use lap_android::{ConsentRequest, LocalScreenSession, SessionId, SessionStatus, MAX_SESSION_DURATION};
+use lap_android::{ConsentRequest, SessionId, SessionStatus, MAX_SESSION_DURATION};
+use lap_android_platform::{local_platform_pair, AndroidPlatformBridge};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 struct Bridge {
-    guard: LocalScreenSession,
+    platform: AndroidPlatformBridge,
     next_id: i64,
     pending: Option<(i64, ConsentRequest)>,
     active: Option<(i64, SessionId)>,
 }
 impl Bridge {
     fn new() -> Self {
-        Self { guard: LocalScreenSession::new(), next_id: 1, pending: None, active: None }
+        let (platform, _metadata) = local_platform_pair();
+        // Direct Surface preview never submits frames or exposes a generic Control.
+        Self { platform, next_id: 1, pending: None, active: None }
     }
     fn refresh(&mut self) -> SessionStatus {
-        let status = self.guard.status();
+        let status = self.platform.local_status().unwrap_or(SessionStatus::Inactive);
         match status {
             SessionStatus::Inactive => { self.pending = None; self.active = None; }
             SessionStatus::AwaitingConsent { request, .. } => {
@@ -35,7 +38,7 @@ impl Bridge {
     fn request(&mut self) -> i64 {
         self.refresh();
         let Some(next) = self.next_id.checked_add(1) else { return 0; };
-        let Ok(request) = self.guard.request_consent() else { return 0; };
+        let Ok(request) = self.platform.request_from_local_ui() else { return 0; };
         let id = self.next_id;
         self.next_id = next;
         self.pending = Some((id, request));
@@ -46,7 +49,7 @@ impl Bridge {
         let Some((id, request)) = self.pending else { return false; };
         if id != ticket { return false; }
         self.pending = None;
-        self.guard.deny_consent(request)
+        self.platform.deny_os_request(request).unwrap_or(false)
     }
     fn confirm(&mut self, ticket: i64) -> i64 {
         self.refresh();
@@ -56,7 +59,7 @@ impl Bridge {
         // Only the private Service calls after OS permission, foreground startup,
         // and registering the actual MediaProjection.Callback. Rust cannot
         // independently authenticate Android's permission result.
-        let Ok(session) = self.guard.confirm_projection(request, MAX_SESSION_DURATION) else { return 0; };
+        let Ok(session) = self.platform.confirm_os_projection(request, MAX_SESSION_DURATION) else { return 0; };
         self.active = Some((id, session));
         id
     }
@@ -70,10 +73,12 @@ impl Bridge {
     }
     fn stop(&mut self, id: i64) -> bool {
         self.refresh();
-        let Some((active_id, session)) = self.active else { return false; };
+        let Some((active_id, _session)) = self.active else { return false; };
         if active_id != id { return false; }
         self.active = None;
-        self.guard.projection_stopped(session)
+        // This only revokes the Rust lease. The Java service releases the real
+        // MediaProjection/VirtualDisplay/Surface itself, or handles OS onStop.
+        self.platform.revoke_local_access().is_ok()
     }
 }
 

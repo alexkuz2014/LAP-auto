@@ -31,8 +31,15 @@ android.sourceSets.main.jniLibs.srcDir(nativeOutput)
 def buildRustNative = tasks.register('buildRustNative', Exec) {
     inputs.files(fileTree(rootProject.file('native')) { exclude 'target/**' })
     inputs.files(fileTree(rootProject.file('../crates/lap-android')))
+    inputs.files(fileTree(rootProject.file('../crates/lap-android-platform')) { exclude 'target/**' })
     inputs.file(rootProject.file('scripts/build-native.sh'))
     outputs.dir(nativeOutput)
     commandLine 'bash', rootProject.file('scripts/build-native.sh').absolutePath, nativeOutput.get().asFile.absolutePath
 }
 tasks.named('preBuild').configure { dependsOn(buildRustNative) }
+// Native library collection must wait even if a variant task is invoked directly.
+tasks.configureEach {
+    if (name.startsWith('merge') && name.endsWith('JniLibFolders')) {
+        dependsOn(buildRustNative)
+    }
+}

@@ -68,14 +68,22 @@ public final class ProjectionService extends Service {
     private long session;
     private long startingTicket;
     private boolean foreground;
+    private long lastReportedSeconds = -1;
 
     private final Runnable leaseTick = new Runnable() {
         @Override public void run() {
             // Never keep a display alive without the Rust lease, visible local
             // preview surface and foreground notification. No automatic renewals.
-            if (session <= 0 || NativeGuard.remaining(session) <= 0 || preview == null || observer == null || !canNotify()) {
+            long remainingMillis = NativeGuard.remaining(session);
+            if (session <= 0 || remainingMillis <= 0 || preview == null || observer == null || !canNotify()) {
                 finishProjection("Разрешение или локальное окно больше недоступно.", false);
             } else {
+                long seconds = (remainingMillis + 999) / 1000;
+                if (seconds != lastReportedSeconds) {
+                    lastReportedSeconds = seconds;
+                    // Local lease metadata only; no image, token, or remote status.
+                    notifyState(true, "Локальный просмотр активен. Осталось " + (seconds / 60) + " мин " + (seconds % 60) + " с.");
+                }
                 main.postDelayed(this, 200);
             }
         }
@@ -209,6 +217,7 @@ public final class ProjectionService extends Service {
     }
     private void finishProjection(String message, boolean fromSystem) {
         main.removeCallbacks(leaseTick);
+        lastReportedSeconds = -1;
         // Clear the Rust lease before any platform resource release or UI update.
         long oldSession = session;
         long oldTicket = startingTicket;
