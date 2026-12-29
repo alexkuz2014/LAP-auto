@@ -1681,6 +1681,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-multi-config"
+version = "0.2.0"
+dependencies = [
+ "lap-session-registry",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "lap-planner"
 version = "0.2.0"
 dependencies = [

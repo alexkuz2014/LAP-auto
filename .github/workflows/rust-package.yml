@@ -36,18 +36,21 @@ jobs:
             crate: lap-windows
             bin: lap-auto
             file: lap-auto.exe
+            checker_file: lap-multi-check.exe
           - platform: linux-x64
             runner: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
             crate: lap-linux
             bin: lap-auto-linux
             file: lap-auto-linux
+            checker_file: lap-multi-check
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             crate: lap-linux
             bin: lap-auto-linux
             file: lap-auto-linux
+            checker_file: lap-multi-check
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,7 +101,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test core, emulator, planner, Android, tracker, provisioning and local tools
-        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link --all-targets
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link -p lap-multi-config --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-linux --all-targets
@@ -107,9 +110,11 @@ jobs:
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-windows --all-targets
       - name: Build release executable
         run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p ${{ matrix.crate }} --bin ${{ matrix.bin }}
+      - name: Build offline multi-AVD checker
+        run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p lap-multi-config --bin lap-multi-check
       - name: Headless native smoke test and stage download
         shell: pwsh
-        run: ./scripts/prepare-package.ps1 -Executable target/${{ matrix.rust_target }}/release/${{ matrix.file }} -OutputDirectory target/packages/${{ matrix.platform }}
+        run: ./scripts/prepare-package.ps1 -Executable target/${{ matrix.rust_target }}/release/${{ matrix.file }} -OutputDirectory target/packages/${{ matrix.platform }} -MultiChecker target/${{ matrix.rust_target }}/release/${{ matrix.checker_file }}
       - name: Upload downloadable ZIP
         uses: actions/upload-artifact@v7
         with:

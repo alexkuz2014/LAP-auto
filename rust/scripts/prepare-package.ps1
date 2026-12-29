@@ -5,7 +5,8 @@ device/network access, then stage the executable, documentation and hashes.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Executable,
-    [Parameter(Mandatory = $true)][string]$OutputDirectory
+    [Parameter(Mandatory = $true)][string]$OutputDirectory,
+    [string]$MultiChecker
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -16,15 +17,19 @@ $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw 'The compiled executable does not exist.'
 }
+if ($MultiChecker) {
+    $checker = (Resolve-Path -LiteralPath $MultiChecker).Path
+    if (-not (Test-Path -LiteralPath $checker -PathType Leaf)) { throw 'Offline checker executable is missing.' }
+} else { $checker = $null }
 if (Test-Path -LiteralPath $out) {
     throw 'Refusing to overwrite an existing package directory.'
 }
 $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('lap-auto-rust-smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smokeDir | Out-Null
 
-function Test-HeadlessFlag([string]$Flag) {
+function Test-HeadlessFlag([string]$Flag, [string]$ExecutablePath = $exe) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $exe
+    $psi.FileName = $ExecutablePath
     $psi.WorkingDirectory = $smokeDir
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -70,6 +75,7 @@ function Test-HeadlessFlag([string]$Flag) {
 try {
     Test-HeadlessFlag '--help'
     Test-HeadlessFlag '--check-config'
+    if ($checker) { Test-HeadlessFlag '--help' $checker }
     if ($IsWindows) {
         # Conditional on the new Windows local planner/lifecycle implementation.
         Test-HeadlessFlag '--check-local'
@@ -86,7 +92,13 @@ Copy-Item -LiteralPath $exe -Destination (Join-Path $out $binName)
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $out 'README.md')
 Copy-Item -LiteralPath (Join-Path $repo 'docs/RUST-RUNTIME.md') -Destination (Join-Path $out 'docs/RUST-RUNTIME.md')
 Copy-Item -LiteralPath (Join-Path $repo 'docs/SAAS-ARCHITECTURE.md') -Destination (Join-Path $out 'docs/SAAS-ARCHITECTURE.md')
-$hashLines = foreach ($name in @($binName, 'README.md', 'docs/RUST-RUNTIME.md', 'docs/SAAS-ARCHITECTURE.md') | Sort-Object) {
+$files = @($binName, 'README.md', 'docs/RUST-RUNTIME.md', 'docs/SAAS-ARCHITECTURE.md')
+if ($checker) {
+    $checkerName = [IO.Path]::GetFileName($checker)
+    Copy-Item -LiteralPath $checker -Destination (Join-Path $out $checkerName)
+    $files += $checkerName
+}
+$hashLines = foreach ($name in $files | Sort-Object) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $name"
 }
