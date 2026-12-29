@@ -9,6 +9,8 @@ fn pinned_official_download_and_checksum() {
     assert!(ArchiveKind::Java.url().starts_with("https://corretto.aws/downloads/resources/17.0.21.1.2/"));
     assert_eq!(ArchiveKind::Java.checksum().len(),64);
     assert!(safe_zip_name_for("jdk17.0.21_2/bin/java.exe",ArchiveKind::Java).is_ok());
+    assert_eq!(safe_zip_name_for("bin/java.exe",ArchiveKind::Java).unwrap(),Path::new("corretto-rootless/bin/java.exe"));
+    assert!(safe_zip_name_for("unrelated.exe",ArchiveKind::Java).is_err());
     assert!(safe_zip_name_for("jdk17.0.21_2/../outside.exe",ArchiveKind::Java).is_err());
     assert!(safe_zip_name_for("cmdline-tools/bin/java.exe",ArchiveKind::Java).is_err());
     assert!(checksum_matches(&sha256_hex(b"abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
@@ -65,4 +67,21 @@ fn fake_managed_runtime_detected_without_execution() {
     assert!(runtime_at(&sdk,&avd,"unrelated").is_none());
     fs::write(avd.join("LAP_Auto.ini"),"path=/not/our/avd\n").unwrap();
     assert!(runtime_at(&sdk,&avd,MANAGED_AVD).is_none());
+}
+
+#[test]
+fn extractor_rejects_symlink_and_mixed_java_roots() {
+    let root=tempfile::tempdir().unwrap();
+    let cancel=AtomicBool::new(false);
+    let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.add_symlink("cmdline-tools/link","../outside",SimpleFileOptions::default()).unwrap();
+    let mut out=zip.finish().unwrap(); out.set_position(0);
+    assert!(extract_verified_archive(out,root.path(),&cancel).is_err());
+    assert!(!root.path().join("cmdline-tools/link").exists());
+    let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["bin/java.exe","jdk17.0.21_2/bin/java.exe"] {
+        zip.start_file(name,SimpleFileOptions::default()).unwrap(); zip.write_all(b"fixture").unwrap();
+    }
+    let mut out=zip.finish().unwrap(); out.set_position(0);
+    assert!(extract_archive_kind(out,root.path(),&cancel,ArchiveKind::Java).is_err());
 }

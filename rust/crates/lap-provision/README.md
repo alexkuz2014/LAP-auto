@@ -18,7 +18,7 @@ setup and reviews the applicable terms. The portrait desktop wizard now calls th
   extraction, path/entry validation and staging directories. Downloads can be
   cancelled; verified tools and existing AVDs are reused, not wiped. Retrying
   an incomplete download starts that archive again; no partial-resume promise.
-- Additional Android SDK licenses appear in the official tool's console for
+- Windows creates a real visible console without inherited redirected handles and confines its process to an owned kill-on-close job. Additional Android SDK licenses appear in the official tool's console for
   the user to read and choose. No scripted acceptance. The official SDK manager
   obtains emulator and Android 15 Google Play x86_64 image; AVD manager creates
   a dedicated `LAP_Auto` profile. Hardware acceleration is checked before use.
@@ -28,8 +28,8 @@ setup and reviews the applicable terms. The portrait desktop wizard now calls th
   and app installation are not automated. The installation cannot guarantee the
   game will run on this emulator; do not bypass platform protections.
 
-Five offline unit tests on Linux exercise pins, Java metadata, synthetic SDK/AVD
-read-only discovery, Windows-safe path validation, archive extraction and cancel.
-Windows implementation will be compiled/tested by the Windows CI job. The actual
+Six offline unit tests on Linux exercise pins, Java metadata, synthetic SDK/AVD
+read-only discovery, Windows-safe path validation, archive extraction (including rootless Corretto), mixed-root/symlink rejection and cancel.
+The earlier Windows core provisioning tests passed in CI; this native console hardening is tested by a new Windows CI run. The actual
 vendor download, official installer, acceleration check and Android boot have not
 been tested on Windows. The source does not include Google or Corretto binaries.

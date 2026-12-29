@@ -259,6 +259,14 @@ impl ArchiveKind {
     fn allows_root(self, root: &str) -> bool {
         match self { Self::Tools => root == "cmdline-tools", Self::Java => root.starts_with("jdk17") || root.starts_with("amazon-corretto-17") }
     }
+    fn rootless_java_component(self, component: &str) -> bool {
+        // Amazon's own Windows packaging build.gradle begins with a rootless
+        // JDK image; released archives can wrap it in a JDK-named directory.
+        // Accept either shape, never mixed or arbitrary root-level content.
+        matches!(self, Self::Java) && matches!(component,
+            "bin" | "conf" | "include" | "jmods" | "legal" | "lib" | "man" | "release"
+            | "ADDITIONAL_LICENSE_INFO" | "ASSEMBLY_EXCEPTION" | "LICENSE" | "README" | "README.md" | "commitId.txt" | "version.txt")
+    }
     fn url(self) -> &'static str { match self { Self::Tools => TOOLS_URL, Self::Java => JAVA_URL } }
     fn checksum(self) -> &'static str { match self { Self::Tools => TOOLS_SHA256, Self::Java => JAVA_SHA256 } }
     fn label(self) -> &'static str { match self { Self::Tools => "Google Android command-line tools", Self::Java => "Amazon Corretto 17 OpenJDK" } }
@@ -271,7 +279,12 @@ fn safe_zip_name_for(name: &str, kind: ArchiveKind) -> Result<PathBuf, Provision
     let name = name.strip_suffix('/').unwrap_or(name);
     let mut path = PathBuf::new();
     let mut parts = name.split('/').peekable();
-    if !parts.peek().is_some_and(|root| kind.allows_root(root)) { return Err(err("Invalid official archive layout.")); }
+    let first = *parts.peek().ok_or_else(|| err("Invalid official archive layout."))?;
+    if !kind.allows_root(first) {
+        if !kind.rootless_java_component(first) { return Err(err("Invalid official archive layout.")); }
+        // Synthetic staging root distinct from any allowed original root.
+        path.push("corretto-rootless");
+    }
     for part in parts {
         let reserved = part.split('.').next().unwrap_or("").to_ascii_uppercase();
         let device = matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -336,6 +349,8 @@ fn extract_archive_kind(reader: impl Read + Seek, destination: &Path, cancel: &A
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_console;
 
 /// Blocking worker operation. The caller must not run this on the UI thread.
 /// No emulator launch, credentials, or terms acceptance are automated.

@@ -1645,6 +1645,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "winapi",
  "zip",
 ]
 

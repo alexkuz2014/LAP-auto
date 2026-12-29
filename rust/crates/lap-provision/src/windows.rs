@@ -1,7 +1,7 @@
 use super::*;
 use command_group::CommandGroup;
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
+use std::os::windows::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(60 * 45);
 const LICENSE_TIMEOUT: Duration = Duration::from_secs(60 * 20);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
-const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn create_private_dir(path: &Path) -> Result<(), ProvisionError> {
@@ -129,14 +128,16 @@ fn ensure_java(config: &ProvisionConfig, cancel: &AtomicBool, progress: &impl Fn
     Ok(target)
 }
 
-fn sensitive_env(key: &OsStr) -> bool {
-    let key = key.to_string_lossy().to_ascii_uppercase();
-    key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM")
-        || key.contains("PASSWORD") || key.contains("API_KEY") || key.contains("SECRET")
-        || matches!(key.as_str(), "TG_TOKEN"|"TG_BOT_ID"|"JAVA_OPTS"|"JDK_JAVA_OPTIONS"|"JAVA_TOOL_OPTIONS"|"_JAVA_OPTIONS"|"CLASSPATH"|"SDKMANAGER_OPTS"|"AVDMANAGER_OPTS"|"REPO_OS_OVERRIDE"|"ANDROID_SDK_HOME"|"ANDROID_EMULATOR_HOME"|"ANDROID_PREFS_ROOT"|"ANDROID_SDK_MANAGER_OPTS")
-}
 fn sanitize_env(command: &mut Command) {
-    for (name,_) in std::env::vars_os() { if sensitive_env(&name) { command.env_remove(name); } }
+    // Build an explicit environment rather than passing unrelated app or
+    // developer secrets to the SDK/JVM. Keep only ordinary OS paths needed
+    // by native binaries. Managed Android/Java vars are added below.
+    command.env_clear();
+    for key in ["SystemRoot", "windir", "SystemDrive", "TEMP", "TMP", "USERPROFILE",
+        "LOCALAPPDATA", "APPDATA", "ProgramData", "COMPUTERNAME", "USERNAME", "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE", "PATH", "OS", "HOMEDRIVE", "HOMEPATH", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(value) = std::env::var_os(key) { command.env(key,value); }
+    }
 }
 fn java_command(config: &ProvisionConfig, java_home: &Path, avdmanager: bool) -> Command {
     let tools = commandline_tools(config);
@@ -153,11 +154,14 @@ fn java_command(config: &ProvisionConfig, java_home: &Path, avdmanager: bool) ->
     command.arg(prop).arg("-classpath").arg(tools.join("lib").join(jar)).arg(class);
     // The isolated Android user directory prevents user SDK update-site files
     // or other AVD settings from influencing this managed installation.
+    sanitize_env(&mut command);
     command.current_dir(&config.sdk_root)
         .env("JAVA_HOME",java_home).env("ANDROID_HOME",&config.sdk_root).env("ANDROID_SDK_ROOT",&config.sdk_root)
         .env("ANDROID_USER_HOME",config.sdk_root.join("user")).env("ANDROID_AVD_HOME",&config.avd_root);
-    sanitize_env(&mut command);
-    // Re-set managed variables (sanitizer intentionally removes only external overrides).
+    if !avdmanager {
+        let mut sdk = std::ffi::OsString::from("--sdk_root="); sdk.push(&config.sdk_root);
+        command.arg(sdk);
+    }
     command
 }
 
@@ -165,11 +169,12 @@ fn wait_child(mut command: Command, interactive: bool, cancel: &AtomicBool, time
     check_cancel(cancel)?;
     // Additional licenses run in the actual official tool's visible console;
     // never synthesize yes, never capture or forward license text/user input.
-    if !interactive {
-        command.stdin(if default_no { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::null());
+    if interactive {
+        if default_no { return Err(err("Interactive license review cannot be given automated input.")); }
+        return super::windows_console::review_licenses(command, cancel, timeout);
     }
-    let flags = if interactive { CREATE_NEW_CONSOLE } else { CREATE_NO_WINDOW };
-    let mut child = command.group().creation_flags(flags).kill_on_drop(true).spawn().map_err(|_| err("Could not start official Android SDK tool."))?;
+    command.stdin(if default_no { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.group().creation_flags(CREATE_NO_WINDOW).kill_on_drop(true).spawn().map_err(|_| err("Could not start official Android SDK tool."))?;
     if default_no {
         // Only avdmanager's optional custom hardware profile prompt; never
         // used for SDK licenses or package installation.
@@ -238,13 +243,12 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
     if config.sdk_root != base.join("sdk") || config.avd_root != base.join("avd") { return Err(err("Managed provisioning is confined to the application-owned LocalAppData SDK and AVD directories.")); }
     check_cancel(cancel)?;
     create_private_dir(&base)?; create_private_dir(&config.sdk_root)?; create_private_dir(&config.avd_root)?;
-    // Lock avoids simultaneous writers; OS deletes temp lock on normal exit.
-    // A crash leaves a lock: report rather than remove another process's file.
+    // Exclusive Windows file sharing provides a crash-safe process lock. The
+    // empty file may remain after exit; the OS releases its handle automatically.
     let lock_path = base.join("provision.lock");
-    let lock = OpenOptions::new().write(true).create_new(true).open(&lock_path).map_err(|_| err("Managed provisioning is already running or its previous lock remains. Close other setup windows before retrying."))?;
-    struct Lock { path:PathBuf, file:Option<File> }
-    impl Drop for Lock { fn drop(&mut self) { drop(self.file.take()); let _ = fs::remove_file(&self.path); } }
-    let _lock = Lock { path:lock_path, file:Some(lock) };
+    if fs::symlink_metadata(&lock_path).is_ok() && !real_file(&lock_path) { return Err(err("Managed setup lock is not a regular file.")); }
+    let _lock = OpenOptions::new().write(true).create(true).share_mode(0).open(&lock_path)
+        .map_err(|_| err("Managed provisioning is already running. Close other setup windows before retrying."))?;
     for name in ["user", "licenses", "emulator", "system-images", "cmdline-tools"] {
         let path=config.sdk_root.join(name);
         if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) { return Err(err("Managed SDK contains an unsafe directory; refusing setup.")); }
@@ -285,9 +289,10 @@ mod tests {
         assert!(!accel_ok(b"accel:\n1\nWHPX not usable\naccel\n"));
         assert!(!accel_ok(b"0\n"));
     }
-    #[test] fn sensitive_variables_are_scrubbed() {
-        assert!(sensitive_env(OsStr::new("LAP_BOT_TOKEN")));
-        assert!(sensitive_env(OsStr::new("JAVA_TOOL_OPTIONS")));
-        assert!(!sensitive_env(OsStr::new("ANDROID_HOME")));
+    #[test] fn sdk_command_env_has_only_explicit_requirements() {
+        let mut command = Command::new("unused-java.exe");
+        command.env("BOT_TOKEN","fake-only").env("JAVA_TOOL_OPTIONS","fake-only");
+        sanitize_env(&mut command);
+        assert!(!command.get_envs().any(|(key,value)| value.is_some() && (key == "BOT_TOKEN" || key == "JAVA_TOOL_OPTIONS")));
     }
 }
