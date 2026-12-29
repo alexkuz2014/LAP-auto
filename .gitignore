@@ -52,3 +52,10 @@ adbkey.pub
 *.apks
 *.xapk
 *.apkm
+
+# Rust builds and machine-local emulator / credential configuration
+/rust/target/
+/rust/config.local.*
+/rust/*.local.toml
+/rust/**/.env
+/rust/**/.env.local

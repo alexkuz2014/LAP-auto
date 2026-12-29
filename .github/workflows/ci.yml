@@ -1,7 +1,17 @@
 name: CI
 on:
   push:
+    paths:
+      - 'lap_auto/**'
+      - 'tests/**'
+      - '.env.example'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths:
+      - 'lap_auto/**'
+      - 'tests/**'
+      - '.env.example'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
