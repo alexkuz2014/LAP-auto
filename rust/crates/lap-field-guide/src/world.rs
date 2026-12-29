@@ -142,9 +142,105 @@ fn result(scene: &'static str, detail: &'static str, target: Option<Target>) -> 
         target,
     })
 }
+
+// Launch point in Daily Tasks. Clicking the earned-reward card is a separate
+// operation; opening this card alone never claims, refreshes or assists.
+fn ops_navigation(f: &Frame<'_>) -> Option<Finding> {
+    let title = Zone(0, 0, 690, 130);
+    let account_clock = Zone(0, 50, 680, 220);
+    if !phrase(f, &["Daily", "Tasks"], title, 82.0)
+        || !phrase(f, &["Server", "Time"], account_clock, 80.0)
+    {
+        return None;
+    }
+    let card = Zone(0, 240, 575, 530);
+    if !phrase(f, &["Black", "Ops"], card, 83.0)
+        || !phrase(f, &["Daily", "Help"], card, 76.0)
+        || !phrase(f, &["Daily", "Plunders"], card, 76.0)
+        || !phrase(f, &["Today's", "Quests"], card, 76.0)
+        || !phrase(f, &["Expedition", "Battle"], Zone(0, 440, 700, 780), 78.0)
+    {
+        return None;
+    }
+    // Modal/dialog vocabulary or missing English evidence → no target.
+    let all = Zone(0, 0, 1000, 1000);
+    if [
+        "Buy",
+        "Pay",
+        "Purchase",
+        "Confirm",
+        "Cancel",
+        "Google",
+        "Password",
+        "Checkout",
+        "Diamond",
+        "Diamonds",
+        "Offer",
+        "Offers",
+        "Pack",
+        "USD",
+        "EUR",
+        "Shop",
+        "Continue",
+        "Подтвердить",
+        "Оплатить",
+        "Купить",
+        "Отмена",
+    ]
+    .iter()
+    .any(|s| word(f, s, all, 40.0).is_some())
+    {
+        return None;
+    }
+    let h = word(f, "Black", card, 83.0)?;
+    let next = word(f, "Ops", card, 83.0)?;
+    if !adjacent(f, h, next) {
+        return None;
+    }
+    let (x, y) = center(h);
+    let purple = |p: Option<[u8; 3]>| {
+        matches!(p,Some([r,g,b]) if (55..=174).contains(&r)
+        && (22..=95).contains(&g) && (94..=205).contains(&b)
+        && i16::from(b)-i16::from(r)>18 && i16::from(r)-i16::from(g)>32)
+    };
+    let left = h.x.checked_sub((f.width / 75).max(1))?;
+    let right = next
+        .x
+        .checked_add(next.w)?
+        .checked_add((f.width / 45).max(2))?;
+    if ![left, right]
+        .iter()
+        .all(|&sx| [y, y + h.h / 4].iter().all(|&sy| purple(f.pixel(sx, sy))))
+    {
+        return None;
+    }
+    // A darkened overlay can still leave OCR words readable. Check that the
+    // observed label itself remains bright rather than picking a fixed point.
+    let mut bright = 0usize;
+    for yy in h.y..h.y + h.h {
+        for xx in h.x..h.x + h.w {
+            if f.pixel(xx, yy)
+                .is_some_and(|[r, g, b]| r >= 225 && g >= 225 && b >= 225)
+            {
+                bright += 1;
+            }
+        }
+    }
+    let area = u64::from(h.w) * u64::from(h.h);
+    if (bright as u64) * 100 < area * 8 {
+        return None;
+    }
+    result("Ежедневные дела: вход в тайные операции",
+        "Найдена фиолетовая карточка Black Ops с отдельными счётчиками помощи, добычи и заданий. Это вход в меню, а не выдача наград.",
+        Some(Target{x,y,label:"Открыть тайные операции"}))
+}
+
 pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
     if f.width < 220 || f.height < 330 || f.width >= f.height || f.words.len() > 640 {
         return None;
+    }
+    if let Some(nav) = ops_navigation(f) {
+        return Some(nav);
     }
     let top = Zone(0, 0, 1000, 225);
     let tabs = Zone(0, 240, 1000, 540);
@@ -342,5 +438,48 @@ mod tests {
         let hit = probe(&ws, &[]).unwrap();
         assert_eq!(hit.scene, RECEIPT);
         assert!(hit.target.is_none());
+    }
+
+    #[test]
+    fn menu_navigation_requires_live_card_and_excludes_payment_overlay() {
+        let mut words = vec![
+            t("Daily", 95, 16, 70, 23),
+            t("Tasks", 175, 16, 74, 23),
+            t("Server", 80, 94, 58, 14),
+            t("Time", 148, 94, 50, 14),
+            t("Black", 37, 319, 50, 16),
+            t("Ops", 94, 319, 35, 16),
+            t("Daily", 37, 355, 36, 14),
+            t("Help:", 79, 355, 38, 14),
+            t("Daily", 37, 376, 36, 14),
+            t("Plunders:", 80, 376, 65, 14),
+            t("Today's", 36, 399, 58, 14),
+            t("Quests:", 100, 399, 54, 14),
+            t("Expedition", 37, 540, 95, 20),
+            t("Battle", 143, 540, 50, 20),
+        ];
+        let mut colors = vec![0; 557 * 909 * 4];
+        for y in 304..350 {
+            for x in 21..301 {
+                let i = (y * 557 + x) * 4;
+                colors[i..i + 4].copy_from_slice(&[107, 52, 139, 255]);
+            }
+        }
+        for y in 319..332 {
+            for x in 37..62 {
+                let i = (y * 557 + x) * 4;
+                colors[i..i + 4].copy_from_slice(&[245, 245, 245, 255]);
+            }
+        }
+        assert_eq!(
+            probe(&words, &colors).unwrap().target.unwrap().label,
+            "Открыть тайные операции"
+        );
+        words.push(t("Buy", 210, 510, 62, 20));
+        assert!(probe(&words, &colors).is_none());
+        words.pop();
+        assert!(probe(&words, &vec![0; 557 * 909 * 4]).is_none());
+        words.remove(8);
+        assert!(probe(&words, &colors).is_none());
     }
 }
