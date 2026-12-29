@@ -287,6 +287,80 @@ fn button(f: &Frame<'_>, row_y: u32) -> Option<Target> {
     })
 }
 
+/// Independent geometry guard. A floating rectangular plate can obscure a
+/// different row while the target button itself stays visible. Never rely on
+/// recognizing a payment message in the chosen OCR language. Daily's own
+/// task cards extend almost to both edges of the screen; the normal broad
+/// progress bar is short. A substantial centered flat plate with contrasting
+/// margins, independently sustained vertical edges, and room around both
+/// edges is inconsistent with the observed no-dialog Daily layout.
+fn floating_plate(f: &Frame<'_>) -> bool {
+    fn difference(a: [u8; 3], b: [u8; 3]) -> u8 {
+        a.into_iter()
+            .zip(b)
+            .map(|(a, b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0)
+    }
+    let step = (f.width / 180).max(1);
+    let mid = f.width / 2;
+    let mut tracks: Vec<(u32, u32, u32, u32)> = Vec::new(); // left,right,last y,support
+    for y in (px(f, 235)..f.height.saturating_sub(px(f, 35))).step_by(step as usize) {
+        tracks.retain(|t| y.saturating_sub(t.2) <= px(f, 55));
+        let Some(c) = f.pixel(mid, y) else {
+            return true;
+        };
+        let (mut left, mut right) = (mid, mid);
+        while left >= step
+            && f.pixel(left - step, y)
+                .is_some_and(|p| difference(p, c) <= 12)
+        {
+            left -= step;
+        }
+        while right + step < f.width
+            && f.pixel(right + step, y)
+                .is_some_and(|p| difference(p, c) <= 12)
+        {
+            right += step;
+        }
+        if right - left < px(f, 300)
+            || right - left > px(f, 870)
+            || left < px(f, 58)
+            || right > px(f, 942)
+        {
+            continue;
+        }
+        // Require independent contrasts at both plate edges and both outer
+        // margins; ordinary row cards fill screen width and use the tone at
+        // the unobstructed side gutters.
+        let probes = [
+            left.saturating_sub(step * 3),
+            right.saturating_add(step * 3).min(f.width - 1),
+            px(f, 30),
+            px(f, 965),
+        ];
+        if !probes
+            .into_iter()
+            .all(|x| f.pixel(x, y).is_some_and(|p| difference(p, c) >= 27))
+        {
+            continue;
+        }
+        if let Some(t) = tracks
+            .iter_mut()
+            .find(|t| t.0.abs_diff(left) <= px(f, 25) && t.1.abs_diff(right) <= px(f, 25))
+        {
+            t.2 = y;
+            t.3 += step;
+            if t.3 >= px(f, 122) {
+                return true;
+            }
+        } else {
+            tracks.push((left, right, y, step));
+        }
+    }
+    false
+}
+
 pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
     if !(400..=1600).contains(&f.width)
         || f.height < f.width * 3 / 2
@@ -297,26 +371,27 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
     {
         return None;
     }
-    let held = f.words.iter().any(|w| {
-        w.confidence.is_finite()
-            && w.confidence >= 40.0
-            && (w.text.contains(['$', '€', '£', '¥'])
-                || matches!(
-                    w.text.to_ascii_lowercase().as_str(),
-                    "buy"
-                        | "purchase"
-                        | "price"
-                        | "confirm"
-                        | "shop"
-                        | "offer"
-                        | "claimed"
-                        | "upgrade"
-                        | "payment"
-                        | "cancel"
-                        | "unlock"
-                        | "vip"
-                ))
-    });
+    let held = floating_plate(f)
+        || f.words.iter().any(|w| {
+            w.confidence.is_finite()
+                && w.confidence >= 40.0
+                && (w.text.contains(['$', '€', '£', '¥'])
+                    || matches!(
+                        w.text.to_ascii_lowercase().as_str(),
+                        "buy"
+                            | "purchase"
+                            | "price"
+                            | "confirm"
+                            | "shop"
+                            | "offer"
+                            | "claimed"
+                            | "upgrade"
+                            | "payment"
+                            | "cancel"
+                            | "unlock"
+                            | "vip"
+                    ))
+        });
     if held {
         return Some(Finding {
             scene: SCENE,
@@ -467,6 +542,16 @@ mod tests {
         let (mut img, words) = sample();
         rect(&mut img, 275, 55, 273, 62, [66, 81, 98]);
         assert!(!has(&img, &words));
+    }
+    #[test]
+    fn foreign_or_unreadable_dialog_away_from_candidate_blocks_all_rows() {
+        for color in [[35, 37, 56], [198, 198, 198]] {
+            let (mut img, words) = sample();
+            // The original candidate itself is untouched. Model a floating
+            // plate at a different vertical position / unknown OCR language.
+            rect(&mut img, 115, 235, 310, 160, color);
+            assert!(!has(&img, &words));
+        }
     }
     #[test]
     fn crop_without_header_or_wrong_task_does_not_target() {
