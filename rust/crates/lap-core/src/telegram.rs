@@ -392,7 +392,7 @@ fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
     // Parameterized operations appear with syntax in help, not as misleading
     // one-touch actions. Every button is an exact supported command.
     if let Some(ext) = extension {
-        for names in [["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/report", "/audit"].as_slice()] {
+        for names in [["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice()] {
             let row = names.iter().copied().filter(|name| ext.accepts(name)).collect::<Vec<_>>();
             if !row.is_empty() { rows.push(row); }
         }

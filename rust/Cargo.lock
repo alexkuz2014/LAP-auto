@@ -1539,6 +1539,7 @@ dependencies = [
  "protoc-bin-vendored",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-build",
 ]

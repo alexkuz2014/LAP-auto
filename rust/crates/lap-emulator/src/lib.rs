@@ -350,6 +350,29 @@ impl Rpc {
         let req = self.request(TouchEvent { touches: vec![Touch { x: x as i32, y: y as i32, identifier: 0, pressure }], display: 0 });
         self.client.send_touch(req).await.map(|_| ()).map_err(rpc_error)
     }
+    async fn tap(&mut self, x: u32, y: u32) -> Result<(), ControlError> {
+        let (frame, can_touch) = self.image().await?;
+        verify_touch(&frame, can_touch, &[(x,y)])?;
+        let down = self.touch(x,y,1).await;
+        if down.is_ok() { tokio::time::sleep(Duration::from_millis(40)).await; }
+        let up = self.touch(x,y,0).await; // release even if ACK was uncertain
+        down.and(up)
+    }
+    async fn swipe(&mut self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), ControlError> {
+        let (frame, can_touch) = self.image().await?;
+        verify_touch(&frame, can_touch, &[(x1,y1),(x2,y2)])?;
+        let steps = (duration_ms / 50).clamp(1,60);
+        let mut last = (x1,y1);
+        let mut result = self.touch(x1,y1,1).await;
+        for i in 1..=steps {
+            if result.is_err() { break; }
+            tokio::time::sleep(Duration::from_millis(u64::from(duration_ms / steps))).await;
+            last = (interpolate(x1,x2,i,steps), interpolate(y1,y2,i,steps));
+            result = self.touch(last.0,last.1,1).await;
+        }
+        let up = self.touch(last.0,last.1,0).await;
+        result.and(up)
+    }
     async fn key(&mut self, key: ControlKey) -> Result<(), ControlError> {
         // Verified AOSP GoBack/GoHome named key mappings, keypress=2.
         let key = match key { ControlKey::Back => "GoBack", ControlKey::Home => "GoHome" };
@@ -549,34 +572,13 @@ impl Control for ManagedEmulator {
 
     fn tap(&self, x: u32, y: u32) -> Result<(), ControlError> {
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, move |mut rpc| async move {
-            let (frame, can_touch) = rpc.image().await?;
-            verify_touch(&frame, can_touch, &[(x,y)])?;
-            let down = rpc.touch(x,y,1).await;
-            if down.is_ok() { tokio::time::sleep(Duration::from_millis(40)).await; }
-            let up = rpc.touch(x,y,0).await; // release even if ACK was uncertain
-            down.and(up)
-        })
+        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.tap(x, y).await })
     }
 
     fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), ControlError> {
         if !(1..=10000).contains(&duration_ms) { return Err(err("Swipe duration must be from 1 to 10000 milliseconds.")); }
         let mut state = self.lock()?;
-        run_rpc(Self::session(&mut state)?, move |mut rpc| async move {
-            let (frame, can_touch) = rpc.image().await?;
-            verify_touch(&frame, can_touch, &[(x1,y1),(x2,y2)])?;
-            let steps = (duration_ms / 50).clamp(1,60);
-            let mut last = (x1,y1);
-            let mut result = rpc.touch(x1,y1,1).await;
-            for i in 1..=steps {
-                if result.is_err() { break; }
-                tokio::time::sleep(Duration::from_millis(u64::from(duration_ms / steps))).await;
-                last = (interpolate(x1,x2,i,steps), interpolate(y1,y2,i,steps));
-                result = rpc.touch(last.0,last.1,1).await;
-            }
-            let up = rpc.touch(last.0,last.1,0).await;
-            result.and(up)
-        })
+        run_rpc(Self::session(&mut state)?, move |mut rpc| async move { rpc.swipe(x1, y1, x2, y2, duration_ms).await })
     }
 
     fn key(&self, key: ControlKey) -> Result<(), ControlError> {
@@ -721,3 +723,6 @@ mod tests {
         assert_eq!(interpolate(100,0,1,2), 50);
     }
 }
+
+#[cfg(test)]
+mod rpc_tests;

@@ -1,5 +1,7 @@
 //! Shared manual device control and private Telegram transport.
 mod telegram;
+mod extensions;
+pub use extensions::ExtensionHub;
 
 pub use telegram::{discover_user_id, parse_allowlist, run_bot, run_bot_with_extension, validate_token, BotConfig, BotExtension};
 
