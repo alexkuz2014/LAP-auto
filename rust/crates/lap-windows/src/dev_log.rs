@@ -373,6 +373,14 @@ mod native {
 
     // Both the native tests and CLI smoke entrypoint use independent, fresh
     // temporary dirs. Never read or remove files from the actual dev directory.
+    // SystemTime on Windows can have coarser resolution than parallel test
+    // starts. PID + timestamp alone can make two legitimate test fixtures race
+    // for the same private directory. Keep CREATE_NEW semantics; never reuse it.
+    fn fixture_leaf(at_nanos:u128)->String{
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        format!("LAP-auto-dev-test-{}-{}-{}",std::process::id(),at_nanos,NEXT.fetch_add(1,Ordering::Relaxed))
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new()->Option<Self>{
@@ -385,8 +393,7 @@ mod native {
             let volume=volume(&paths[0])?;
             let mut pins=Vec::new();
             for path in &paths {pins.push(PinnedDir::open(path,&user,volume,false,false)?);}
-            let path=root.join(format!("LAP-auto-dev-test-{}-{}",std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos()));
+            let path=root.join(fixture_leaf(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos()));
             let name=wide(&path)?;
             // Unlike the production leaf, a fixture must not already exist.
             if unsafe{CreateDirectoryW(name.as_ptr(),&security.attrs)}==0{return None;}
@@ -406,32 +413,44 @@ mod native {
             }
         }
     }
-    pub(crate) fn check_fixture()->bool{
-        fn smoke()->Option<()>{
-            let f=Fixture::new()?;
-            let user=current_user()?;
-            let mut log=DevLog::open_at(&f.0,None,&user)?;
-            if log.folder()!=f.0.join("dev") || !log.record(DevEvent::LaunchFinished,DevClass::ExitedEarly,Some(7)) {return None;}
-            let path=log.folder.slot_path(log.slot.index);
-            drop(log);
-            let content=std::fs::read(path).ok()?;
-            let expected=b"event=LaunchFinished class=ExitedEarly exit=7\n";
-            if !valid_log(&content)||!content.ends_with(expected)||content.iter().filter(|&&b|b==b'\n').count()!=2 {return None;}
-            // Exact allowlisted fields leave no place for user IDs, paths,
-            // commands, environment or output. Keep this explicit in smoke.
-            let output=std::str::from_utf8(&content).ok()?;
-            if output.contains("LAP-auto-dev-test-")||output.contains("token=")||output.contains("password=")||output.contains("PATH="){return None;}
-            Some(())
-        }
-        smoke().is_some()
+    // Fixed stage names report a failing assertion without exposing the
+    // temporary path, log contents, SID or any other host information.
+    #[derive(Debug,PartialEq,Eq)]
+    enum FixtureFailure{PrivateTempDirectory,OwnerIdentity,PrivateLogOpen,UnexpectedFolder,
+        PrivateWrite,ReadBack,RecordFormat,RecordCount,PrivateContent}
+    fn check_fixture_stage()->Result<(),FixtureFailure>{
+        use FixtureFailure::*;
+        let f=Fixture::new().ok_or(PrivateTempDirectory)?;
+        let user=current_user().ok_or(OwnerIdentity)?;
+        let mut log=DevLog::open_at(&f.0,None,&user).ok_or(PrivateLogOpen)?;
+        if log.folder()!=f.0.join("dev"){return Err(UnexpectedFolder);}
+        if !log.record(DevEvent::LaunchFinished,DevClass::ExitedEarly,Some(7)){return Err(PrivateWrite);}
+        let path=log.folder.slot_path(log.slot.index);
+        drop(log);
+        let content=std::fs::read(path).map_err(|_|ReadBack)?;
+        let expected=b"event=LaunchFinished class=ExitedEarly exit=7\n";
+        if !valid_log(&content)||!content.ends_with(expected){return Err(RecordFormat);}
+        if content.iter().filter(|&&b|b==b'\n').count()!=2{return Err(RecordCount);}
+        let output=std::str::from_utf8(&content).map_err(|_|RecordFormat)?;
+        if output.contains("LAP-auto-dev-test-")||output.contains("token=")||output.contains("password=")||output.contains("PATH="){return Err(PrivateContent);}
+        Ok(())
     }
+    pub(crate) fn check_fixture()->bool{check_fixture_stage().is_ok()}
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::fs;
         #[test]
-        fn native_cli_logging_fixture(){assert!(check_fixture());}
+        fn native_cli_logging_fixture(){assert_eq!(check_fixture_stage(),Ok(()));}
+        #[test]
+        fn parallel_fixture_names_never_share_a_directory_at_same_clock_tick(){
+            let names=std::thread::scope(|scope|{
+                (0..8).map(|_|scope.spawn(||(0..32).map(|_|fixture_leaf(0)).collect::<Vec<_>>()))
+                    .collect::<Vec<_>>().into_iter().flat_map(|t|t.join().unwrap()).collect::<std::collections::BTreeSet<_>>()
+            });
+            assert_eq!(names.len(),256);
+        }
         #[test]
         fn bounded_rotation_skips_unrelated_slots() {
             let f=Fixture::new().unwrap();let user=current_user().unwrap();
