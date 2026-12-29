@@ -8,17 +8,34 @@ pub enum Resource {
     Grain,
     Timber,
     Herb,
+    Antitoxin,
+    Cloth,
+    Gearstone,
 }
 
-/// Canonical lineup of modeled **basic** city stores, not premium currencies,
-/// crafting materials, world nodes or the early gathering mini-game.
+/// Six ordinary city products in the model. The first three are the basic
+/// gathering stockpiles; the last three are workshop products, not equivalent
+/// to world-map nodes, paid currency or raw materials of a seasonal event.
 impl Resource {
+    /// Preserved API: only the three basic stocks.
     pub const ALL: [Resource; 3] = [Self::Grain, Self::Timber, Self::Herb];
+    pub const WORKSHOPS: [Resource; 3] = [Self::Antitoxin, Self::Cloth, Self::Gearstone];
+    pub const ALL_PRODUCED: [Resource; 6] = [
+        Self::Grain,
+        Self::Timber,
+        Self::Herb,
+        Self::Antitoxin,
+        Self::Cloth,
+        Self::Gearstone,
+    ];
     const fn index(self) -> usize {
         match self {
             Self::Grain => 0,
             Self::Timber => 1,
             Self::Herb => 2,
+            Self::Antitoxin => 3,
+            Self::Cloth => 4,
+            Self::Gearstone => 5,
         }
     }
     pub const fn id(self) -> &'static str {
@@ -26,6 +43,9 @@ impl Resource {
             Self::Grain => "grain",
             Self::Timber => "timber",
             Self::Herb => "herb",
+            Self::Antitoxin => "antitoxin",
+            Self::Cloth => "cloth",
+            Self::Gearstone => "gearstone",
         }
     }
     pub const fn name_ru(self) -> &'static str {
@@ -33,10 +53,13 @@ impl Resource {
             Self::Grain => "Зерно",
             Self::Timber => "Древесина",
             Self::Herb => "Травы",
+            Self::Antitoxin => "Противоядие",
+            Self::Cloth => "Ткань",
+            Self::Gearstone => "Камни снаряжения",
         }
     }
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|r| r.id() == id)
+        Self::ALL_PRODUCED.into_iter().find(|r| r.id() == id)
     }
 }
 
@@ -97,12 +120,17 @@ impl CollectionReport {
 // Card order may vary. Every digit is 3x5 pixels and every resource marker is
 // a distinct 3x3 glyph. Unknown pixels are not rounded to the closest match.
 const WIDTH: usize = 45;
-const HEIGHT: usize = 22;
+const PRODUCTS: usize = Resource::ALL_PRODUCED.len();
+const ROW_Y: [usize; PRODUCTS] = [2, 9, 16, 23, 30, 37];
+const HEIGHT: usize = 43;
 const HEADER: [u8; 5] = [1, 0, 1, 1, 1];
-const SYMBOLS: [[u8; 3]; 3] = [
+const SYMBOLS: [[u8; 3]; PRODUCTS] = [
     [0b010, 0b111, 0b010], // cross
     [0b111, 0b101, 0b111], // square
     [0b100, 0b010, 0b001], // diagonal
+    [0b001, 0b010, 0b100], // reverse diagonal
+    [0b111, 0b010, 0b111], // bars
+    [0b100, 0b100, 0b111], // bent
 ];
 const DIGITS: [[u8; 5]; 10] = [
     [7, 5, 5, 5, 7],
@@ -162,15 +190,15 @@ struct Row {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Reading {
     revision: u32,
-    rows: [Row; 3],
+    rows: [Row; PRODUCTS],
 }
 fn read(s: &Surface) -> Option<Reading> {
     if s.pixels[0][..5] != HEADER {
         return None;
     }
-    let mut rows = [None; 3];
-    for y in [2, 9, 16] {
-        let r = Resource::ALL
+    let mut rows = [None; PRODUCTS];
+    for y in ROW_Y {
+        let r = Resource::ALL_PRODUCED
             .into_iter()
             .find(|r| s.matches(1, y, &SYMBOLS[r.index()]))?;
         let balance = Balance {
@@ -188,13 +216,13 @@ fn read(s: &Surface) -> Option<Reading> {
     }
     Some(Reading {
         revision: s.revision,
-        rows: [rows[0]?, rows[1]?, rows[2]?],
+        rows: [rows[0]?, rows[1]?, rows[2]?, rows[3]?, rows[4]?, rows[5]?],
     })
 }
 
 struct Town {
-    balances: [Balance; 3],
-    order: [Resource; 3],
+    balances: [Balance; PRODUCTS],
+    order: [Resource; PRODUCTS],
     revision: u32,
     modal: bool,
 }
@@ -215,8 +243,27 @@ impl Town {
                     stored: 90,
                     ready: 48,
                 },
+                Balance {
+                    stored: 710,
+                    ready: 96,
+                },
+                Balance {
+                    stored: 55,
+                    ready: 22,
+                },
+                Balance {
+                    stored: 36,
+                    ready: 17,
+                },
             ],
-            order: [Resource::Herb, Resource::Grain, Resource::Timber],
+            order: [
+                Resource::Herb,
+                Resource::Cloth,
+                Resource::Grain,
+                Resource::Gearstone,
+                Resource::Timber,
+                Resource::Antitoxin,
+            ],
             revision: 1,
             modal: false,
         }
@@ -230,7 +277,7 @@ impl Town {
             return s;
         }
         s.pixels[0][..5].copy_from_slice(&HEADER);
-        for (r, y) in self.order.into_iter().zip([2, 9, 16]) {
+        for (r, y) in self.order.into_iter().zip(ROW_Y) {
             let b = self.balances[r.index()];
             s.stamp(1, y, &SYMBOLS[r.index()]);
             s.paint_value(STORED_X, y, b.stored);
@@ -243,7 +290,7 @@ impl Town {
         if self.modal || revision != self.revision || pos.0 != BUTTON_X {
             return false;
         }
-        let Some(slot) = [4, 11, 18].into_iter().position(|y| y == pos.1) else {
+        let Some(slot) = ROW_Y.into_iter().position(|y| y + 2 == pos.1) else {
             return false;
         };
         if self.order[slot] != r {
@@ -272,7 +319,7 @@ fn proof(kind: Resource, before: &Reading, after: &Reading) -> bool {
     if before.revision.checked_add(1) != Some(after.revision) {
         return false;
     }
-    Resource::ALL.into_iter().all(|r| {
+    Resource::ALL_PRODUCED.into_iter().all(|r| {
         let b = before.rows[r.index()];
         let a = after.rows[r.index()];
         if r != kind {
@@ -334,10 +381,18 @@ fn collect(t: &mut Town, r: Resource, mut cancelled: impl FnMut() -> bool) -> Co
 pub fn run_demo(resource: Resource) -> CollectionReport {
     collect(&mut Town::new(), resource, || false)
 }
-/// Run the whole exercise in the same model town, not independent mocks.
+/// Run only the three basic resource collections in the same model town.
 pub fn run_all() -> Vec<CollectionReport> {
+    run_group(Resource::ALL)
+}
+/// A separate model exercise for ordinary workshop products (hero experience
+/// consumable and equipment materials). It does not open or craft equipment.
+pub fn run_workshops() -> Vec<CollectionReport> {
+    run_group(Resource::WORKSHOPS)
+}
+fn run_group(group: [Resource; 3]) -> Vec<CollectionReport> {
     let mut town = Town::new();
-    Resource::ALL
+    group
         .into_iter()
         .map(|r| collect(&mut town, r, || false))
         .collect()
@@ -348,10 +403,19 @@ mod tests {
     use super::*;
     #[test]
     fn registry_excludes_items_and_travel_activities() {
-        for r in Resource::ALL {
+        for r in Resource::ALL_PRODUCED {
             assert_eq!(Resource::from_id(r.id()), Some(r));
         }
-        for id in ["diamond", "antitoxin", "map", "mini_game", "", "food"] {
+        for id in [
+            "diamond",
+            "raven_chest",
+            "iron_ore",
+            "charcoal",
+            "map",
+            "mini_game",
+            "",
+            "food",
+        ] {
             assert_eq!(Resource::from_id(id), None);
         }
     }
@@ -373,12 +437,26 @@ mod tests {
     #[test]
     fn relocated_cards_and_independent_balances_no_second_claim() {
         let mut t = Town::new();
-        t.order = [Resource::Grain, Resource::Herb, Resource::Timber];
-        for r in [Resource::Herb, Resource::Timber, Resource::Grain] {
+        t.order = [
+            Resource::Grain,
+            Resource::Antitoxin,
+            Resource::Herb,
+            Resource::Cloth,
+            Resource::Timber,
+            Resource::Gearstone,
+        ];
+        for r in [
+            Resource::Herb,
+            Resource::Gearstone,
+            Resource::Timber,
+            Resource::Cloth,
+            Resource::Grain,
+            Resource::Antitoxin,
+        ] {
             let original = t.balances;
             let done = collect(&mut t, r, || false);
             assert!(done.verified());
-            for other in Resource::ALL {
+            for other in Resource::ALL_PRODUCED {
                 if other != r {
                     assert_eq!(original[other.index()], t.balances[other.index()]);
                 }
@@ -389,6 +467,42 @@ mod tests {
             assert_eq!(second.model_taps, 0);
             assert_eq!(t.revision, rev);
         }
+    }
+    #[test]
+    fn workshops_are_separate_and_exact() {
+        let reports = run_workshops();
+        assert_eq!(reports.len(), 3);
+        for (i, (r, old, ready)) in [
+            (Resource::Antitoxin, 710, 96),
+            (Resource::Cloth, 55, 22),
+            (Resource::Gearstone, 36, 17),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(reports[i], run_demo(r));
+            assert_eq!((reports[i].resource, reports[i].model_taps), (r, 1));
+            assert!(reports[i].verified());
+            assert_eq!(reports[i].before, Some(Balance { stored: old, ready }));
+            assert_eq!(
+                reports[i].after,
+                Some(Balance {
+                    stored: old + ready,
+                    ready: 0
+                })
+            );
+        }
+        let mut t = Town::new();
+        let original = t.balances;
+        // A workshop marker is not a basic marker: cross-resource taps fail.
+        let reading = read(&t.capture()).unwrap();
+        let pos = reading.rows[Resource::Cloth.index()].button.unwrap();
+        assert!(!t.tap(Resource::Timber, reading.revision, pos));
+        assert_eq!(t.balances, original);
+        assert!(collect(&mut t, Resource::Cloth, || false).verified());
+        let mut mismatched = read(&t.capture()).unwrap();
+        mismatched.rows[Resource::Antitoxin.index()].balance.ready += 1;
+        assert!(!proof(Resource::Cloth, &reading, &mismatched));
     }
     #[test]
     fn mismatched_target_or_old_action_or_unknown_layout_never_mutate() {
