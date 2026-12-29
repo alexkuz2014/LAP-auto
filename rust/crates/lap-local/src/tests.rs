@@ -84,3 +84,30 @@ fn typed_arguments_reject_injection_invalid_bounds_and_missing_values() {
     assert!(planner(&s,PlannerAction::Tasks,100).contains("нет"));
     assert!(planner(&s,PlannerAction::CurrentProfile,100).contains("default"));
 }
+
+#[test]
+fn exact_profile_link_shares_selected_scope_not_local_selection_or_other_modules(){
+    let s=LocalSaas::new(1).unwrap();
+    planner(&s,PlannerAction::SelectProfile{alias:"alpha".into()},10);
+    planner(&s,PlannerAction::AddTask{category:Category::Research,minutes:1,label:"AlphaSecret".into()},10);
+    planner(&s,PlannerAction::SelectProfile{alias:"beta".into()},10);
+    planner(&s,PlannerAction::AddTask{category:Category::Resources,minutes:1,label:"BetaSecret".into()},10);
+    assert_eq!(s.local_profile_aliases().unwrap(),vec!["alpha","beta","default"]);
+    let link=s.new_bot_link(BTreeSet::from([11,22])).unwrap();assert!(link.linked_profile().unwrap().is_none());
+    let before=link.handle_at(11,"/linked_tasks",20).unwrap();assert!(!before.contains("AlphaSecret"));
+    link.link_profile(11,"alpha").unwrap();
+    let linked=link.handle_at(11,"/linked_tasks",20).unwrap();assert!(linked.contains("AlphaSecret")&&!linked.contains("BetaSecret"));
+    assert!(!link.handle_at(22,"/linked_tasks",20).unwrap().contains("AlphaSecret"));
+    assert!(link.handle_at(11,"/linked_task_add resources 3 NewLocal",20).unwrap().contains("#2"));
+    assert!(planner(&s,PlannerAction::CurrentProfile,20).contains("beta"));
+    assert!(!planner(&s,PlannerAction::Tasks,20).contains("NewLocal"));
+    planner(&s,PlannerAction::SelectProfile{alias:"alpha".into()},21);assert!(planner(&s,PlannerAction::Tasks,21).contains("NewLocal"));
+    assert!(link.handle_at(11,"/tracker",21).is_none());assert!(link.handle_at(11,"/reminders",21).is_none());
+}
+#[test]
+fn bot_session_replacement_close_and_local_drop_revoke_old_router(){
+    let s=LocalSaas::new(1).unwrap();let old=s.new_bot_link(BTreeSet::from([11])).unwrap();old.link_profile(11,"default").unwrap();
+    let next=s.new_bot_link(BTreeSet::from([11])).unwrap();assert!(old.link_profile(11,"default").is_err());assert!(next.linked_profile().unwrap().is_none());
+    next.link_profile(11,"default").unwrap();s.close_bot_link().unwrap();assert!(next.link_profile(11,"default").is_err());
+    let last=s.new_bot_link(BTreeSet::from([11])).unwrap();last.link_profile(11,"default").unwrap();drop(s);assert!(last.link_profile(11,"default").is_err());
+}

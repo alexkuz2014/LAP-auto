@@ -74,7 +74,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test core, emulator, planner, Android, tracker, provisioning and local tools (offline fixtures)
-        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control --all-targets
+        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-linux --all-targets

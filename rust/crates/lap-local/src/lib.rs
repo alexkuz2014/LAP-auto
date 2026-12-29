@@ -2,6 +2,8 @@
 //! or background work. The caller must instantiate its own local-only session.
 use lap_core::{BotExtension, ControlError};
 use lap_planner::LocalPlanner;
+use lap_link::LocalProfileLink;
+use std::collections::BTreeSet;
 use lap_reminders::LocalReminders;
 use lap_tracker::TrackerExtension;
 use std::sync::{Arc, Mutex};
@@ -163,18 +165,38 @@ impl ReminderAction {
 /// no network or disk operation.
 pub struct LocalSaas {
     owner_id: i64,
-    planner: LocalPlanner,
+    planner: Arc<LocalPlanner>,
     reminders: LocalReminders,
     tracker: Mutex<Arc<TrackerExtension>>,
+    bot_link: Mutex<Option<Arc<LocalProfileLink>>>,
 }
 impl LocalSaas {
     pub fn new(owner_id:i64)->Result<Self,ControlError> {
         if !valid_owner(owner_id) { return Err(invalid("Недопустимый локальный ID владельца.")); }
-        Ok(Self {owner_id,planner:LocalPlanner::default(),reminders:LocalReminders::default(),tracker:Mutex::new(Arc::new(TrackerExtension::disabled()))})
+        Ok(Self {owner_id,planner:Arc::new(LocalPlanner::default()),reminders:LocalReminders::default(),tracker:Mutex::new(Arc::new(TrackerExtension::disabled())),bot_link:Mutex::new(None)})
     }
     pub fn owner_id(&self)->i64 { self.owner_id }
     pub fn is_persistent(&self)->bool { self.planner.is_persistent() }
     pub fn tracker_enabled(&self)->bool { self.tracker.lock().map(|value|value.is_enabled()).unwrap_or(false) }
+
+    /// Exact local aliases for a structured local consent form; not a remote API.
+    pub fn local_profile_aliases(&self)->Result<Vec<String>,ControlError>{self.planner.profile_aliases(self.owner_id)}
+
+    /// Create a new, unlinked router for a new bot session. Call only when the
+    /// old bot session is stopping/stopped. Permanently revokes any old router.
+    /// User must separately confirm a specific local alias and authorized ID on
+    /// the returned object's link_profile method; never auto-link after discovery.
+    pub fn new_bot_link(&self,authorized:BTreeSet<i64>)->Result<Arc<LocalProfileLink>,ControlError>{
+        let next=Arc::new(LocalProfileLink::new(self.planner.clone(),self.owner_id,authorized)?);
+        let mut current=self.bot_link.lock().map_err(|_|invalid("Связь профиля недоступна."))?;
+        if let Some(previous)=current.as_ref(){previous.close_session()?;}
+        *current=Some(next.clone());Ok(next)
+    }
+    pub fn close_bot_link(&self)->Result<(),ControlError>{
+        let mut current=self.bot_link.lock().map_err(|_|invalid("Связь профиля недоступна."))?;
+        if let Some(previous)=current.as_ref(){previous.close_session()?;}
+        *current=None;Ok(())
+    }
 
     /// Local-only key setup: no remote key verification, no API requests and no
     /// persistence. If validation fails, the previous state remains unchanged.
@@ -213,6 +235,15 @@ impl LocalSaas {
             },
         };
         response.ok_or_else(||invalid("Локальная операция недоступна."))
+    }
+}
+
+impl Drop for LocalSaas {
+    fn drop(&mut self){
+        // If a remote dispatcher still holds an Arc to an old router, dropping
+        // the local session must revoke it rather than keep access alive.
+        let current=self.bot_link.get_mut().unwrap_or_else(|poisoned|poisoned.into_inner());
+        if let Some(router)=current.take(){let _=router.close_session();}
     }
 }
 

@@ -77,20 +77,50 @@ impl LocalPlanner {
         if !(1..=MAX_OWNER_ID).contains(&owner_id) || !(0..=MAX_TIME).contains(&now) || command.len()>512 || command.chars().any(|c| c.is_control()) { return Some("Некорректная команда планировщика.".into()); }
         if cmd=="/plan" { return Some(format!("{HELP}\n\nТекущий режим: {}.",if self.is_persistent(){"локальный файл (Unix, явно включён)"}else{"только память"})); }
         if cmd.starts_with("/calc_") { return Some(calculator(command)); }
-        let mut state=match self.state.lock(){Ok(v)=>v,Err(_)=>return Some("Планировщик недоступен.".into())};
-        if state.storage.is_none() {
-            return apply_command(&mut state.owners, owner_id, command, cmd, now);
+        self.apply_transaction(|owners| apply_command(owners, owner_id, command, cmd, now))
+    }
+
+    /// Check the exact local alias without changing selection or creating a
+    /// record. The implicit default profile exists for a new local owner.
+    pub fn has_profile(&self, owner_id:i64, alias:&str)->bool {
+        if !(1..=MAX_OWNER_ID).contains(&owner_id) || !valid_alias(alias) { return false; }
+        self.state.lock().map(|state| state.owners.get(&owner_id)
+            .map_or(alias=="default", |owner| owner.profiles.contains_key(alias))).unwrap_or(false)
+    }
+
+    /// Local UI list of aliases, not exposed by the profile-scoped route.
+    pub fn profile_aliases(&self, owner_id:i64)->Result<Vec<String>,ControlError>{
+        if !(1..=MAX_OWNER_ID).contains(&owner_id){return Err(ControlError::new("Некорректный локальный ID владельца."));}
+        let state=self.state.lock().map_err(|_|ControlError::new("Планировщик недоступен."))?;
+        Ok(state.owners.get(&owner_id).map_or_else(||vec!["default".into()],|owner|owner.profiles.keys().cloned().collect()))
+    }
+
+    /// Apply only profile-scoped operations to an explicitly chosen existing
+    /// local alias, never to the owner's currently selected profile. The caller
+    /// must authenticate and authorize the mapping. Profile listing, switching,
+    /// calculators and arbitrary commands are not part of this restricted API.
+    /// No implicit profile creation except the ordinary implicit default.
+    pub fn handle_profile_at(&self, owner_id:i64, alias:&str, command:&str, now:i64)->Option<String> {
+        let cmd=command.split_whitespace().next()?;
+        if !matches!(cmd,"/task_add"|"/tasks"|"/today"|"/category"|"/resources"|"/resource_set"|"/resource_adjust"|"/task_done"|"/task_cancel"|"/task_archive"|"/report"|"/audit") { return None; }
+        if !(1..=MAX_OWNER_ID).contains(&owner_id) || !(0..=MAX_TIME).contains(&now) || !valid_alias(alias) || command.len()>512 || command.chars().any(|c|c.is_control()) {
+            return Some("Некорректная команда профиля.".into());
         }
-        // Transactional mutation: never advertise success or replace in-memory
-        // state if the atomic file write fails. A read-only command doesn't write.
-        let mut candidate = state.owners.clone();
-        let reply = apply_command(&mut candidate, owner_id, command, cmd, now);
-        if candidate != state.owners {
-            let saved = state.storage.as_mut().expect("storage checked").save(&candidate);
+        self.apply_transaction(|owners| apply_scoped_command(owners, owner_id, alias, command, cmd, now))
+    }
+
+    fn apply_transaction<F>(&self, apply:F)->Option<String> where F:FnOnce(&mut BTreeMap<i64,Owner>)->Option<String> {
+        let mut state=match self.state.lock(){Ok(v)=>v,Err(_)=>return Some("Планировщик недоступен.".into())};
+        if state.storage.is_none() { return apply(&mut state.owners); }
+        // Scoped and ordinary mutations share the exact same atomic commit rule.
+        let mut candidate=state.owners.clone();
+        let reply=apply(&mut candidate);
+        if candidate!=state.owners {
+            let saved=state.storage.as_mut().expect("storage checked").save(&candidate);
             if saved.is_err() {
                 return Some("Не удалось сохранить локальный файл. Изменения не применены; состояние этой сессии не изменено. Проверьте файл и его права локально.".into());
             }
-            state.owners = candidate;
+            state.owners=candidate;
         }
         reply
     }
@@ -119,15 +149,32 @@ fn apply_owner_command(owner:&mut Owner, command:&str, cmd:&str, now:i64)->Optio
         }
         let selected=owner.selected.clone();
         let profile=owner.profiles.get_mut(&selected).expect("owned selected profile exists");
+        apply_profile_command(profile,&selected,&args,cmd,now)
+}
+fn apply_scoped_command(owners:&mut BTreeMap<i64,Owner>,owner_id:i64,alias:&str,command:&str,cmd:&str,now:i64)->Option<String> {
+    let args:Vec<&str>=command.split_whitespace().collect();
+    if let Some(owner)=owners.get_mut(&owner_id) {
+        let Some(profile)=owner.profiles.get_mut(alias) else { return Some("Связанный профиль недоступен.".into()); };
+        return apply_profile_command(profile,alias,&args,cmd,now);
+    }
+    if alias!="default" { return Some("Связанный профиль недоступен.".into()); }
+    if owners.len()>=MAX_OWNERS { return Some("Достигнут локальный лимит профилей владельцев.".into()); }
+    let mut owner=Owner::default();
+    let profile=owner.profiles.get_mut(alias).expect("implicit default profile exists");
+    let reply=apply_profile_command(profile,alias,&args,cmd,now);
+    if owner!=Owner::default() { owners.insert(owner_id,owner); }
+    reply
+}
+fn apply_profile_command(profile:&mut Profile,selected:&str,args:&[&str],cmd:&str,now:i64)->Option<String> {
         let reply=match cmd {
-            "/task_add" => add_task(profile, &args, now),
-            "/tasks" if args.len()==1 => list_tasks(profile, &selected, now, None, false),
-            "/today" if args.len()==1 => list_tasks(profile, &selected, now, None, true),
-            "/category" if args.len()==2 => match Category::parse(args[1]) {Some(category)=>list_tasks(profile,&selected,now,Some(category),false),None=>"Неизвестная категория, см. /plan.".into()},
-            "/resources" if args.len()==1 => resource_list(profile,&selected),
-            "/resource_set"|"/resource_adjust" => resource_change(profile,&args,now,cmd=="/resource_adjust"),
+            "/task_add" => add_task(profile, args, now),
+            "/tasks" if args.len()==1 => list_tasks(profile, selected, now, None, false),
+            "/today" if args.len()==1 => list_tasks(profile, selected, now, None, true),
+            "/category" if args.len()==2 => match Category::parse(args[1]) {Some(category)=>list_tasks(profile,selected,now,Some(category),false),None=>"Неизвестная категория, см. /plan.".into()},
+            "/resources" if args.len()==1 => resource_list(profile,selected),
+            "/resource_set"|"/resource_adjust" => resource_change(profile,args,now,cmd=="/resource_adjust"),
             "/task_archive" if args.len()==1 => {let before=profile.tasks.len(); profile.tasks.retain(|t|t.state==TaskState::Open);let removed=before-profile.tasks.len();audit(profile,now,"tasks_archived",None);format!("Завершённых/отменённых задач убрано: {removed}. Открытые сохранены.")},
-            "/task_done"|"/task_cancel" => finish(profile,&args,now,if cmd=="/task_done"{TaskState::Done}else{TaskState::Cancelled}),
+            "/task_done"|"/task_cancel" => finish(profile,args,now,if cmd=="/task_done"{TaskState::Done}else{TaskState::Cancelled}),
             "/report" if args.len()==1 => {
                 let mut counts=[0usize;3];for task in &profile.tasks { counts[match task.state {TaskState::Open=>0,TaskState::Done=>1,TaskState::Cancelled=>2}]+=1; }
                 format!("Профиль {selected}. Открыто: {}; выполнено вручную: {}; отменено: {}.",counts[0],counts[1],counts[2])
@@ -136,7 +183,7 @@ fn apply_owner_command(owner:&mut Owner, command:&str, cmd:&str, now:i64)->Optio
                 let lines=profile.audit.iter().rev().take(10).map(|a|match a.task {Some(id)=>format!("UTC {} | {} | #{}",a.at,a.action,id),None=>format!("UTC {} | {}",a.at,a.action)}).collect::<Vec<_>>();
                 if lines.is_empty(){"Журнал пуст.".into()}else{format!("Локальный журнал (секунды Unix):\n{}",lines.join("\n"))}
             },
-            other if args.len()==1 && other.strip_prefix('/').and_then(Category::parse).is_some()=>list_tasks(profile,&selected,now,other.strip_prefix('/').and_then(Category::parse),false),
+            other if args.len()==1 && other.strip_prefix('/').and_then(Category::parse).is_some()=>list_tasks(profile,selected,now,other.strip_prefix('/').and_then(Category::parse),false),
             _=>"Используйте /plan для списка команд.".into(),
         };
         Some(reply)
@@ -224,5 +271,26 @@ fn calculator(command:&str)->String {
     #[test] fn due_and_audit(){let p=LocalPlanner::default();p.handle_at(1,"/task_add shield 1 Renew manually",100);assert!(p.handle_at(1,"/tasks",160).unwrap().contains("срок наступил"));assert!(p.handle_at(1,"/task_cancel 1",161).unwrap().contains("отменена"));assert!(p.handle_at(1,"/audit",200).unwrap().contains("task_cancelled"));assert!(!p.handle_at(1,"/audit",200).unwrap().contains("Renew manually"));}
     #[test] fn category_and_inventory_are_owner_scoped(){let p=LocalPlanner::default();p.handle_at(1,"/task_add construction 15 Build",100);p.handle_at(1,"/task_add heroes 2880 Hero",100);assert!(p.handle_at(1,"/construction",100).unwrap().contains("Build"));assert!(!p.handle_at(1,"/today",100).unwrap().contains("Hero"));assert!(p.handle_at(1,"/resource_set grain 100",100).unwrap().contains("100"));assert!(p.handle_at(1,"/resource_adjust grain -20",101).unwrap().contains("80"));assert!(p.handle_at(1,"/resource_adjust grain -81",101).unwrap().contains("не сохранено"));assert!(p.handle_at(1,"/resources",101).unwrap().contains("grain: 80"));assert!(!p.handle_at(2,"/resources",101).unwrap().contains("grain"));p.handle_at(1,"/profile second",101);assert!(!p.handle_at(1,"/resources",101).unwrap().contains("grain"));}
     #[test] fn archive_does_not_remove_open_tasks(){let p=LocalPlanner::default();p.handle_at(1,"/task_add shield 10 Keep",0);p.handle_at(1,"/task_add rewards 5 Complete",0);p.handle_at(1,"/task_done 2",1);assert!(p.handle_at(1,"/task_archive",2).unwrap().contains("1"));assert!(p.handle_at(1,"/tasks",2).unwrap().contains("Keep"));assert!(!p.handle_at(1,"/tasks",2).unwrap().contains("Complete"));}
+    #[test] fn explicit_profile_scope_does_not_move_selection_or_list_other_aliases(){
+        let p=LocalPlanner::default();p.handle_at(1,"/profile alpha",1);p.handle_at(1,"/task_add construction 1 AlphaOnly",1);
+        p.handle_at(1,"/profile beta",1);p.handle_at(1,"/task_add research 1 BetaOnly",1);
+        assert!(p.has_profile(1,"alpha"));assert!(!p.has_profile(1,"missing"));assert!(!p.has_profile(2,"alpha"));
+        assert!(p.handle_profile_at(1,"alpha","/tasks",2).unwrap().contains("AlphaOnly"));
+        assert!(!p.handle_profile_at(1,"alpha","/tasks",2).unwrap().contains("BetaOnly"));
+        assert!(p.handle_profile_at(1,"alpha","/resource_set grain 123",3).unwrap().contains("123"));
+        assert!(p.handle_at(1,"/profile",3).unwrap().contains("beta"));
+        assert!(!p.handle_at(1,"/resources",3).unwrap().contains("grain: 123"));
+        for blocked in ["/profiles","/profile beta","/plan","/calc_time 60 100"] {assert!(p.handle_profile_at(1,"alpha",blocked,4).is_none());}
+        assert!(p.handle_profile_at(1,"missing","/task_add resources 1 No",4).unwrap().contains("недоступен"));
+        assert!(!p.has_profile(1,"missing"));
+        p.handle_at(1,"/profile alpha",4);assert!(p.handle_at(1,"/resources",4).unwrap().contains("grain: 123"));
+    }
+    #[test] fn explicit_default_profile_scope_has_no_read_side_effect(){
+        let p=LocalPlanner::default();assert!(p.has_profile(1,"default"));assert!(p.handle_profile_at(1,"default","/tasks",1).unwrap().contains("нет"));
+        assert!(p.state.lock().unwrap().owners.is_empty());
+        assert!(p.handle_profile_at(1,"default","/task_add construction 1 First",2).unwrap().contains("#1"));
+        assert!(p.handle_at(1,"/tasks",3).unwrap().contains("First"));
+        assert!(!p.handle_at(2,"/tasks",3).unwrap().contains("First"));
+    }
     #[test] fn calculations(){let p=LocalPlanner::default();assert!(p.handle_at(1,"/calc_time 60 100",0).unwrap().contains("0 ч 30 мин"));assert!(p.handle_at(1,"/calc_resources 200 50 100",0).unwrap().contains("1 ч 30 мин"));assert!(p.handle_at(1,"/calc_train 100 30 2",0).unwrap().contains("0 ч 25 мин"));assert!(p.handle_at(1,"/calc_resources 100 200 10",0).unwrap().contains("Не хватает: 0"));}
 }

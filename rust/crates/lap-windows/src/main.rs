@@ -5,10 +5,12 @@
 mod design;
 mod background;
 mod local_ui;
+mod link_ui;
 
 use design::{Icon, Tab};
 use background::{BackgroundPolicy,NativeTray,TrayAction,WindowAction};
 use local_ui::{LocalCommand,LocalUi};
+use link_ui::LinkUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
 use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
@@ -328,6 +330,8 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 struct LapApp {
     tab: Tab,
     local_ui: LocalUi,
+    local_session: Option<Arc<LocalSaas>>,
+    link_ui: LinkUi,
     local_worker: Option<Sender<LocalWork>>,
     local_join: Option<JoinHandle<()>>,
     background: BackgroundPolicy,
@@ -386,17 +390,18 @@ impl LapApp {
         let worker_privacy = Arc::clone(&privacy);
         let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy));
         let mut local_ui=LocalUi::default();
-        let (local_worker,local_join)=match LocalSaas::new(1) {
+        let (local_session,local_worker,local_join)=match LocalSaas::new(1) {
             Ok(session)=>{
                 local_ui.ready=true;local_ui.persistent=session.is_persistent();
                 let (local_tx,local_rx)=mpsc::channel();let event_tx=tx.clone();
-                let join=thread::spawn(move||local_worker(local_rx,event_tx,Arc::new(session)));
-                (Some(local_tx),Some(join))
+                let session=Arc::new(session);let worker_session=session.clone();
+                let join=thread::spawn(move||local_worker(local_rx,event_tx,worker_session));
+                (Some(session),Some(local_tx),Some(join))
             }
-            Err(_)=>{local_ui.result="Ошибка: локальные инструменты не инициализированы.".into();(None,None)}
+            Err(_)=>{local_ui.result="Ошибка: локальные инструменты не инициализированы.".into();(None,None,None)}
         };
         Self {
-            tab: Tab::Overview, local_ui, local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false, setup: SetupState::Unknown,
+            tab: Tab::Overview, local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
             provision_stop: None, avd_root: None,
@@ -506,6 +511,7 @@ impl LapApp {
     }
     fn stop_bot_flag(&mut self) {
         if let Some(stop) = &self.bot_stop { stop.store(true, Ordering::SeqCst); }
+        self.link_ui.end(self.local_session.as_deref());
         if self.bot_state != BotState::Stopped { self.bot_state = BotState::Stopping; }
     }
     fn start_bot(&mut self) {
@@ -525,6 +531,7 @@ impl LapApp {
                 Err(_) => { self.status = "Неверная локальная настройка ключа стороннего Tracker. Отключите его или исправьте ключ.".into(); return; }
             }
         } else { TrackerExtension::disabled() };
+        let link=self.link_ui.begin(self.local_session.as_deref(),ids.clone());
         let config = BotConfig { token: self.token.trim().into(), allowed_user_ids: ids };
         let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: Arc::clone(&runtime.control), privacy: Arc::clone(&self.privacy) });
         let stop = Arc::new(AtomicBool::new(false));
@@ -533,10 +540,13 @@ impl LapApp {
         self.privacy.set(REMOTE);
         self.status = "Запущен поток Telegram; фактическое соединение проверяется фоновым опросом.".into();
         let tx = self.tx.clone();
-        let modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
+        let mut modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
+        if let Some(router)=&link{modules.push(router.clone());}
         let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
             let ok = run_bot_with_extension(config, control, stop, extensions).is_ok();
+            // Revoke on worker failure/exit even while the GUI is hidden.
+            if let Some(router)=link{let _=router.close_session();}
             let _ = tx.send(Event::BotStopped(ok));
         });
     }
@@ -750,6 +760,7 @@ impl LapApp {
                     self.status = if ok { "Команда выполнена. Для нового кадра нажмите «Обновить кадр»." } else { "Локальная команда не выполнена. Проверьте состояние и обновите кадр." }.into();
                 }
                 Event::BotStopped(ok) => {
+                    self.link_ui.end(self.local_session.as_deref());
                     self.bot_state = BotState::Stopped; self.bot_stop = None;
                     if let Some(pending) = self.pending.take() { self.perform(pending); }
                     else {
@@ -1095,6 +1106,7 @@ impl LapApp {
             }
             design::muted(ui,"Команды только из личного чата разрешённых пользователей. Планировщик: /plan; данные в памяти текущего запуска.");
         });
+        self.link_ui.draw(ui,self.local_session.as_deref(),self.bot_state==BotState::Running&&self.privacy.mode()==REMOTE,self.local_ui.busy);
         design::card(ui,|ui| {
             design::title(ui,Icon::Link,"Tracker · дополнительно");
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
@@ -1129,6 +1141,11 @@ impl LapApp {
 impl LapApp {
     fn render(&mut self,ctx:&egui::Context)->(f32,f32){
         self.drain_events(ctx);
+        // Bot settings are immutable while running. If a changed identity set
+        // is ever observed, revoke and stop rather than leave a stale route.
+        if self.bot_state==BotState::Running&&!self.link_ui.allowlist_matches(parse_allowlist(self.allowed.trim()).ok().as_ref()){
+            self.privacy.set(IDLE);self.stop_bot_flag();self.status="Список Telegram ID изменён; доступ отозван, остановка бота.".into();
+        }
         self.process_window_events(ctx);
         if self.background.exiting{return(0.0,0.0);}
         ctx.request_repaint_after(Duration::from_millis(150));
@@ -1224,6 +1241,19 @@ mod tests {
             assert!(used.0.is_finite()&&used.1.is_finite());
             assert!(used.1 <= used.0+4.0,"portrait content overflows: available {}, used {}",used.0,used.1);
         } }
+    }
+    #[test]
+    fn local_link_revoked_when_configured_allowlist_changes() {
+        let mut app=LapApp::new();app.allowed="42".into();
+        let route=app.link_ui.begin(app.local_session.as_deref(),parse_allowlist("42").unwrap()).unwrap();
+        route.link_profile(42,"default").unwrap();
+        app.bot_state=BotState::Running;app.privacy.set(REMOTE);
+        let stop=Arc::new(AtomicBool::new(false));app.bot_stop=Some(stop.clone());
+        app.allowed="43".into();
+        let ctx=egui::Context::default();design::configure(&ctx);
+        let _=ctx.run(egui::RawInput::default(),|ctx|{app.render(ctx);});
+        assert!(stop.load(Ordering::SeqCst)&&app.bot_state==BotState::Stopping);
+        assert!(route.linked_profile().unwrap().is_none()&&route.link_profile(42,"default").is_err());
     }
     #[test]
     fn direct_local_smoke_needs_no_token_or_device(){assert!(check_local());}

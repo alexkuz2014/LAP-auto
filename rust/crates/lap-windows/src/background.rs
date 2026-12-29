@@ -49,14 +49,14 @@ impl NativeTray {
     pub fn new(ctx:&eframe::egui::Context)->Option<Self> {
         use tray_icon::{TrayIconBuilder, menu::{Menu,MenuEvent,MenuItem}};
         TRAY_HANDLER.call_once(|| {
-            MenuEvent::set_event_handler(Some(|event:MenuEvent| {
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event:MenuEvent| {
                 let routed=ACTIVE_TRAY.lock().ok().and_then(|active| {
                     let binding=active.as_ref()?;
                     let action=if event.id==binding.open_id{TrayAction::Open}else if event.id==binding.stop_id{TrayAction::Stop}else if event.id==binding.exit_id{TrayAction::Exit}else{return None;};
                     Some((binding.tx.clone(),binding.ctx.clone(),action))
                 });
                 if let Some((tx,ctx,action))=routed{let _=tx.send(action);ctx.request_repaint();}
-            }));
+            })));
         });
         let menu=Menu::new();
         let status=MenuItem::new("LAP-auto · локальный режим",false,None);

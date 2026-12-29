@@ -1,0 +1,8 @@
+[package]
+name = "lap-link"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lap-core = { path = "../lap-core" }
+lap-planner = { path = "../lap-planner" }

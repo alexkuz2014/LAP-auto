@@ -431,6 +431,19 @@ mod tests {
             assert!(p.handle_at(1,"/task_add shield 2 Fresh",30).unwrap().contains("#2"));
         }
         #[test]
+        fn exact_profile_mutation_persists_without_moving_local_selection(){
+            let (_dir,parent)=private_dir();let path=parent.join("planner.json");
+            {
+                let p=LocalPlanner::open(&path).unwrap();p.handle_at(1,"/profile alpha",1);p.handle_at(1,"/profile beta",2);
+                assert!(p.handle_profile_at(1,"alpha","/task_add construction 1 LinkedOnly",3).unwrap().contains("#1"));
+                assert!(p.handle_at(1,"/profile",4).unwrap().contains("beta"));
+                assert!(!p.handle_at(1,"/tasks",4).unwrap().contains("LinkedOnly"));
+            }
+            let p=LocalPlanner::open(&path).unwrap();assert!(p.handle_at(1,"/profile",5).unwrap().contains("beta"));
+            assert!(p.handle_profile_at(1,"alpha","/tasks",5).unwrap().contains("LinkedOnly"));
+            assert!(!p.handle_at(1,"/tasks",5).unwrap().contains("LinkedOnly"));
+        }
+        #[test]
         fn legacy_file_preserved_until_successful_v2_mutation() {
             let (_dir,parent)=private_dir();let path=parent.join("planner.json");
             let bytes=serde_json::to_vec(&sample(1)).unwrap();write_private(&path,&bytes);

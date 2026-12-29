@@ -62,7 +62,7 @@ impl LocalUi {
         design::card(ui,|ui|{
             design::title(ui,Icon::Planner,"Ваш локальный профиль");
             ui.horizontal(|ui|{design::badge(ui,"Без Telegram",design::ACCENT);design::badge(ui,if self.persistent{"На диске"}else{"В памяти"},design::MUTED);});
-            design::muted(ui,"Локальный владелец и профили отделены от Telegram-аккаунтов. Данные не объединяются автоматически.");
+            design::muted(ui,"Локальный владелец и профили отделены от Telegram. Только один выбранный профиль можно связать по отдельному разрешению в Настройках.");
             ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
                 field(ui,"Псевдоним профиля",&mut self.profile,"default",24);
                 if design::action(ui,"Выбрать профиль",Icon::Check,true,!self.profile.trim().is_empty()).clicked(){next=Some(plan(PlannerAction::SelectProfile{alias:self.profile.trim().into()}));}

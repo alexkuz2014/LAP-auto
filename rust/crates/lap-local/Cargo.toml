@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 lap-core = { path = "../lap-core" }
+lap-link = { path = "../lap-link" }
 lap-planner = { path = "../lap-planner" }
 lap-tracker = { path = "../lap-tracker" }
 lap-reminders = { path = "../lap-reminders" }

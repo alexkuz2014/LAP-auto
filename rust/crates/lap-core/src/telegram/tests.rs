@@ -176,6 +176,21 @@ fn menu_reminders_shown_only_for_installed_module() {
 }
 
 #[test]
+fn menu_linked_profile_buttons_require_module_and_no_parameters() {
+    struct Link;
+    impl BotExtension for Link {
+        fn handle(&self, _: i64, _: &str) -> Option<String> { None }
+        fn accepts(&self,name:&str)->bool { matches!(name, "/linked" | "/linked_tasks" | "/linked_today" | "/linked_resources" | "/linked_report" | "/linked_audit" | "/linked_task_add") }
+    }
+    let rows = menu_rows(Some(&Link));
+    for name in ["/linked", "/linked_tasks", "/linked_resources", "/linked_today", "/linked_report", "/linked_audit"] {
+        assert!(rows.iter().flatten().any(|entry| *entry == name));
+        assert!(!menu_rows(None).iter().flatten().any(|entry| *entry == name));
+    }
+    assert!(!rows.iter().flatten().any(|entry| *entry == "/linked_task_add"));
+}
+
+#[test]
 fn discovery_drains_backlog_and_only_accepts_exact_direct_private_message() {
     let code = "abcdef0123456789abcdef0123456789";
     let exact = format!("/id {code}");

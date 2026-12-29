@@ -1648,6 +1648,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-link"
+version = "0.1.0"
+dependencies = [
+ "lap-core",
+ "lap-planner",
+]
+
+[[package]]
 name = "lap-linux"
 version = "0.2.0"
 dependencies = [
@@ -1666,6 +1674,7 @@ name = "lap-local"
 version = "0.1.0"
 dependencies = [
  "lap-core",
+ "lap-link",
  "lap-planner",
  "lap-reminders",
  "lap-tracker",
@@ -1728,6 +1737,7 @@ dependencies = [
  "image",
  "lap-core",
  "lap-emulator",
+ "lap-link",
  "lap-local",
  "lap-planner",
  "lap-provision",
