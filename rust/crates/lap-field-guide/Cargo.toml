@@ -1,0 +1,14 @@
+[package]
+name = "lap-field-guide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lap-screen-text = { path = "../lap-screen-text" }
+image = { version = "=0.25.5", default-features = false, features = ["png"] }
+lap-core = { path = "../lap-core" }
+[target.'cfg(windows)'.dependencies]
+sha2 = "=0.10.9"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

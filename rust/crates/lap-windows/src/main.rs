@@ -3,6 +3,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod design;
+mod field_ui;
+use lap_field_guide::reader::Language as GameLanguage;
 mod dev_log;
 mod support_ui;
 use dev_log::{DevLog, DevEvent, DevClass};
@@ -160,6 +162,7 @@ enum Work {
     Status,
     Barrier(u64),
     Refresh(u64),
+    InspectGame(u64, GameLanguage),
     Tap(u64, u32, u32),
     Swipe(u64, u32, u32, u32, u32),
     Key(u64, ControlKey),
@@ -179,6 +182,7 @@ enum Event {
     Status(String),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
+    GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
     LocalAction(u64, bool),
     BotStopped(bool),
     PairingReady(String),
@@ -359,6 +363,16 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                     .and_then(PreviewPixels::decode);
                 if privacy.preview(epoch) { let _ = tx.send(Event::Frame(epoch, result)); }
             }
+            Work::InspectGame(epoch,lang) => {
+                let result = local_call(&runtime,&privacy,epoch,|c|c.screenshot()).and_then(PreviewPixels::decode)
+                    .map(|px| {
+                        let found=if privacy.preview(epoch) {lap_field_guide::reader::default_provider(lang)
+                            .and_then(|p|lap_field_guide::reader::read(px.width,px.height,&px.rgba,&p))}
+                            else{Err("Локальная сессия закрыта.")};
+                        (px,found)
+                    });
+                if privacy.preview(epoch){let _=tx.send(Event::GameFrame(epoch,result));}
+            }
             Work::Tap(epoch, x, y) => {
                 let ok = local_call(&runtime, &privacy, epoch, |c| c.tap(x,y)).is_ok();
                 let _ = tx.send(Event::LocalAction(epoch, ok));
@@ -410,6 +424,7 @@ struct LapApp {
     multi_view:bool,
     multi:MultiUi,
     local_ui: LocalUi,
+    guide:field_ui::Guide,
     local_session: Option<Arc<LocalSaas>>,
     link_ui: LinkUi,
     local_worker: Option<Sender<LocalWork>>,
@@ -490,7 +505,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), support_feedback: support_ui::Feedback::default(),
-            setup_open: false,
+            guide:Default::default(),setup_open: false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -504,6 +519,7 @@ impl LapApp {
         }
     }
     fn clear_preview(&mut self) {
+        self.guide.reset();
         self.display = None;
         self.drag_start = None;
         self.preview_busy = false;
@@ -631,10 +647,18 @@ impl LapApp {
         let stop = Arc::new(AtomicBool::new(false));
         self.bot_stop = Some(Arc::clone(&stop));
         self.bot_state = BotState::Running;
-        self.privacy.set(REMOTE);
+        let epoch=self.privacy.set(REMOTE);
         self.status = "Запущен поток Telegram; фактическое соединение проверяется фоновым опросом.".into();
         let tx = self.tx.clone();
         let mut modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
+        let capture=control.clone();
+        let p1=self.privacy.clone();let p2=p1.clone();let stop1=stop.clone();let stop2=stop.clone();
+        if let Some(module)=lap_field_guide::telegram::InspectGame::new(&config.allowed_user_ids,
+            move||capture.screenshot().ok(),
+            move||!stop1.load(Ordering::Acquire)&&p1.mode()==REMOTE&&p1.epoch()==epoch,
+            move|send:&mut dyn FnMut()|{if let Ok(_lock)=p2.gate.lock(){if !stop2.load(Ordering::Acquire)&&p2.mode()==REMOTE&&p2.epoch()==epoch{send();}}}){
+            modules.push(Arc::new(module));
+        }
         if let Some(router)=&link{modules.push(router.clone());}
         let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
@@ -859,6 +883,19 @@ impl LapApp {
                     self.privacy.set(PREVIEW); self.busy = false;
                     self.status = "Локальный просмотр: Telegram остановлен. Нажмите «Обновить кадр».".into();
                 }
+                Event::GameFrame(epoch,result) if self.privacy.preview(epoch)=>{
+                    self.preview_busy=false;
+                    match result{
+                        Ok((px,finding))=>{
+                            let image=egui::ColorImage::from_rgba_unmultiplied([px.width as usize,px.height as usize], &px.rgba);
+                            let texture=ctx.load_texture("inspected-game-frame",image,egui::TextureOptions::LINEAR);
+                            self.display=Some(DisplayFrame{texture,width:px.width,height:px.height});
+                            self.guide.result=Some(finding);
+                            self.status="Разобран один локальный кадр. Команды в Android не отправлялись.".into();
+                        }
+                        Err(_)=>self.status="Не удалось получить игровой кадр. Проверьте скрытый Android.".into(),
+                    }
+                }
                 Event::Frame(epoch, result) if self.privacy.preview(epoch) => {
                     self.preview_busy = false;
                     match result {
@@ -957,7 +994,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.suspend_lab(); }
-        if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();}
+        if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
         self.tab = tab;
     }
     fn can_start_bot(&self) -> bool {
@@ -1188,12 +1225,19 @@ impl LapApp {
             });
             self.status_card(ui);return;
         }
+        if self.privacy.mode()==IDLE && self.runtime.is_none()
+            && design::action(ui,"Подготовить Android",Icon::Arrow,false,!self.busy).clicked(){
+            self.setup_open=true;self.switch_tab(Tab::Overview);return;
+        }
+        if self.privacy.mode()==IDLE && !self.multi.blocks_single() && self.bot_state==BotState::Stopped {
+            self.guide.panel(ui,false,false);
+        }
         if self.privacy.mode()!=PREVIEW {
             let ready=!self.busy&&self.runtime.as_ref().is_some_and(|r|r.ready&&r.settings.headless);
             design::card(ui,|ui| {
                 design::placeholder(ui,Icon::Device,"Экран скрыт","Кадр появится только после ручного запроса. Для просмотра Telegram полностью остановится.");
                 if design::action(ui,"Открыть локальный экран",Icon::Eye,true,ready).clicked(){self.transition(Pending::Preview);}
-                if self.runtime.is_none() && design::action(ui,"Подготовить Android",Icon::Arrow,false,!self.busy).clicked(){self.setup_open=true;self.switch_tab(Tab::Overview);}
+
             });
             if self.runtime.is_some(){design::card(ui,|ui|{
                 design::title(ui,Icon::Device,"Сеанс Android");
@@ -1201,6 +1245,12 @@ impl LapApp {
                 if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy).clicked(){self.transition(Pending::Stop);}
             });}
             self.status_card(ui);return;
+        }
+        if self.guide.panel(ui,true,self.preview_busy){
+            let lang=self.guide.lang;
+            self.clear_preview();self.preview_busy=true;
+            self.status="Распознаём один свежий кадр только на компьютере…".into();
+            self.post(Work::InspectGame(self.privacy.epoch(),lang));
         }
         design::card(ui,|ui| {
             ui.horizontal(|ui| {
@@ -1224,6 +1274,10 @@ impl LapApp {
                     let size=egui::vec2(width as f32*scale,height as f32*scale);
                     let response=ui.add(egui::Image::new((texture.id(),size)).sense(egui::Sense::click_and_drag()));
                     let epoch=self.privacy.epoch();
+                    if let Some(t)=self.guide.result.and_then(Result::ok).flatten().and_then(|r|r.target) {
+                        let p=response.rect.min+egui::vec2((t.x as f32+0.5)*size.x/width as f32,(t.y as f32+0.5)*size.y/height as f32);
+                        ui.painter().circle_stroke(p,9.0,egui::Stroke::new(2.5,design::ACCENT));
+                    }
                     if response.drag_started() {
                         self.drag_start=ui.input(|input|input.pointer.press_origin()).or_else(||response.interact_pointer_pos())
                             .filter(|pos|response.rect.contains(*pos)).map(|pos|pixel_at(response.rect,pos,width,height));
@@ -1377,6 +1431,18 @@ fn main() -> std::process::ExitCode {
         [arg] if arg == "--version" => {
             println!("lap-auto {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
+        }
+        [arg] if arg=="--check-field-ocr"=>{
+            return if lap_field_guide::reader::packaged_smoke(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
+        }
+        [arg] if arg=="--check-game-routine"=>{
+            let r=lap_field_guide::replay::run_demo();
+            return if r.state==lap_field_guide::replay::ReplayState::ModeledCollectionVerified && lap_field_guide::daily_sim::run_demo().0{std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
+        }
+        [arg,before,after,lang] if arg=="--replay-game"=>{
+            let lang=if lang=="en"{GameLanguage::English}else if lang=="ru"{GameLanguage::Russian}else{return std::process::ExitCode::from(2);};
+            let result=lap_field_guide::reader::default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs(std::path::Path::new(before),std::path::Path::new(after),&p));
+            return match result{Ok(report)=>{println!("{}",report.message);std::process::ExitCode::SUCCESS},Err(reason)=>{eprintln!("{reason}");std::process::ExitCode::FAILURE}};
         }
         [arg] if arg == "--check-diagnostics" => {
             return if dev_log::check_fixture() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE };

@@ -8,6 +8,7 @@ name = "lap-auto-linux"
 path = "src/main.rs"
 
 [dependencies]
+lap-field-guide = { path = "../lap-field-guide" }
 lap-core = { path = "../lap-core" }
 lap-emulator = { path = "../lap-emulator" }
 lap-planner = { path = "../lap-planner" }

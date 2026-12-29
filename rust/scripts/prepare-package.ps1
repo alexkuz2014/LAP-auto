@@ -90,6 +90,7 @@ try {
     if ($IsWindows) {
         # Conditional on the new Windows local planner/lifecycle implementation.
         Test-HeadlessFlag '--check-local'
+        Test-HeadlessFlag '--check-game-routine'
         # Run the *release* diagnostic entrypoint from a separate portable
         # copy with a spaced path. It must create/read back only its own
         # bounded mock diagnostics and return success without an Android
@@ -116,9 +117,12 @@ $packageDocs = @(
     'docs/RUST-RUNTIME.md'
     'docs/SAAS-ARCHITECTURE.md'
     'docs/MULTI-RUNTIME.md'
+    'docs/GAMEPLAY.md'
     'docs/AUTOMATION.md'
     'docs/RESOURCE-SOURCES.md'
 )
+[System.IO.Directory]::CreateDirectory((Join-Path $out 'docs/gameplay')) | Out-Null
+$packageDocs += @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs/gameplay') -File -Filter '*.md' | ForEach-Object { 'docs/gameplay/' + $_.Name })
 foreach ($doc in $packageDocs) {
     Copy-Item -LiteralPath (Join-Path $repo $doc) -Destination (Join-Path $out $doc)
 }

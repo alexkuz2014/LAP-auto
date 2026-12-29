@@ -1,0 +1,76 @@
+//! Built-in game screen recognition. No input sender in this surface.
+//! Separate snapshots are read only as the result of a deliberate user action.
+use crate::design::{self,Icon};
+use eframe::egui;
+use lap_field_guide::{Finding,reader::{default_provider,read_png,Language}};
+use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
+pub type Answer=Result<Option<Finding>,&'static str>;
+pub struct Guide{
+    pub lang:Language,
+    pub result:Option<Answer>,
+    path:String,
+    pub demo_message:Option<&'static str>,
+    job:Option<Receiver<Answer>>,
+}
+impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,result:None,demo_message:None,path:String::new(),job:None}}}
+impl Guide{
+    pub fn reset(&mut self){self.result=None;self.job=None;self.path.clear();self.demo_message=None;}
+    fn language(&mut self,ui:&mut egui::Ui){
+        ui.horizontal(|ui|{
+            design::muted(ui,"Язык игры");
+            if ui.selectable_value(&mut self.lang,Language::Russian,"RU").changed() {self.result=None;}
+            if ui.selectable_value(&mut self.lang,Language::English,"EN").changed() {self.result=None;}
+        });
+    }
+    fn poll(&mut self){
+        if let Some(rx)=&self.job {match rx.try_recv(){
+            Ok(a)=>{self.result=Some(a);self.job=None;},
+            Err(mpsc::TryRecvError::Disconnected)=>{self.result=Some(Err("Не удалось выполнить локальный разбор."));self.job=None;},
+            Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+    }
+    fn file(&mut self,ui:&mut egui::Ui){
+        design::muted(ui,"Перетащите игровой PNG в окно или укажите его путь. Изображение остаётся на компьютере.");
+        ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(ui.available_width()).hint_text("Путь к игровому PNG").char_limit(4096));
+        let dropped=ui.ctx().input(|i|i.raw.dropped_files.last().and_then(|f|f.path.clone()));
+        if let Some(path)=dropped{self.path=path.to_string_lossy().to_string();}
+        if design::action(ui,"Разобрать PNG",Icon::Search,false,!self.path.trim().is_empty()&&self.job.is_none()).clicked(){
+            self.start_file();
+        }
+    }
+    fn start_file(&mut self){
+        let path=PathBuf::from(self.path.trim().trim_matches('"'));let lang=self.lang;
+        let (tx,rx)=mpsc::channel();self.job=Some(rx);self.result=None;
+        thread::spawn(move||{let r=default_provider(lang).and_then(|p|read_png(&path,&p));let _=tx.send(r);});
+    }
+    pub fn panel(&mut self,ui:&mut egui::Ui,live:bool,busy:bool)->bool{
+        self.poll();
+        let mut scan=false;
+        design::card(ui,|ui|{
+            design::title(ui,Icon::Search,"Игровые сценарии");
+            design::muted(ui,"Найду доступный сбор или награду на знакомом экране. Ничего не нажму и не потрачу.");
+            let enabled=!busy&&self.job.is_none();
+            if design::action(ui,"Проверить сбор древесины",Icon::Planner,false,enabled).clicked(){
+                self.demo_message=Some(lap_field_guide::replay::run_demo().message);
+            }
+            if design::action(ui,"Проверить сбор награды",Icon::Planner,false,enabled).clicked(){
+                self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1);
+            }
+            if let Some(text)=self.demo_message{ui.strong("Результат на локальном стенде");design::muted(ui,text);}
+
+            ui.add_enabled_ui(enabled,|ui|self.language(ui));
+            if live{
+                if design::action(ui,"Распознать игровой экран",Icon::Search,true,enabled).clicked(){self.result=None;scan=true;}
+            }else{
+                ui.collapsing("Проверить по своему снимку (PNG)",|ui|self.file(ui));
+            }
+            if self.job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
+            if let Some(a)=self.result {match a {
+                Ok(Some(r))=>{ui.strong(r.scene);design::muted(ui,r.detail);if let Some(t)=r.target{ui.label(format!("{} · {}, {}",t.label,t.x,t.y));}},
+                Ok(None)=>design::muted(ui,"Экран не распознан. Ничего не нажато. Проверьте язык и откройте игровой раздел."),
+                Err(e)=>design::muted(ui,e),
+            }}
+        });
+        scan
+    }
+}

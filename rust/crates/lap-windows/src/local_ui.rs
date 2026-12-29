@@ -224,6 +224,21 @@ mod tests{
     }
 
     #[test]
+    fn native_device_tab_runs_built_in_timber_without_an_account_or_emulator(){
+        let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        let mut t=0.;
+        click(&mut app,&ctx,&mut t,"Экран");
+        assert!(app.guide.demo_message.is_none());
+        click(&mut app,&ctx,&mut t,"Проверить сбор древесины");
+        assert!(app.guide.demo_message.is_some());
+        let timber=app.guide.demo_message;
+        click(&mut app,&ctx,&mut t,"Проверить сбор награды");
+        assert!(app.guide.demo_message.is_some() && app.guide.demo_message!=timber);
+        assert!(app.runtime.is_none() && app.privacy.mode()==crate::IDLE && app.bot_state==crate::BotState::Stopped);
+        click(&mut app,&ctx,&mut t,"Обзор");
+        assert!(app.guide.demo_message.is_none());
+    }
+    #[test]
     fn native_lab_path_auto_runs_pauses_stops_and_requires_new_consent(){
         use lap_routines::{Stage,Status,Screen};
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);

@@ -121,12 +121,12 @@ impl TesseractProvider {
         }
         Ok(())
     }
-    fn command(&self)->Command{
+    fn command(&self,sparse:bool)->Command{
         let mut cmd=Command::new(&self.executable);
         // Fixed arguments: stdin and stdout only. No shell, arbitrary OCR
         // CLI flags, config filename, output file, external URL or process path.
         cmd.args(["stdin","stdout","--tessdata-dir"]).arg(&self.tessdata)
-            .args(["-l",self.language.code(),"--psm","6","--dpi","300",
+            .args(["-l",self.language.code(),"--psm",if sparse{"11"}else{"6"},"--dpi","300",
                 "-c","tessedit_create_tsv=1","-c","tessedit_create_txt=0"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .env_clear().env("OMP_THREAD_LIMIT","1").env("OMP_NUM_THREADS","1");
@@ -206,6 +206,13 @@ fn encode_crop(frame:&Frame<'_>,crop:Rect)->Result<Vec<u8>,OcrError>{
 /// Only the explicitly selected crop is encoded and sent to the trusted local
 /// provider. Text and pixels are never persisted by this crate.
 pub fn recognize(frame:&Frame<'_>,crop:Rect,provider:Option<&TesseractProvider>,approval:Approval)->Result<Observation,OcrError>{
+    recognize_layout(frame,crop,provider,approval,false)
+}
+/// Read a deliberately selected full or cropped game panel with scattered labels.
+pub fn recognize_sparse(frame:&Frame<'_>,crop:Rect,provider:Option<&TesseractProvider>,approval:Approval)->Result<Observation,OcrError>{
+    recognize_layout(frame,crop,provider,approval,true)
+}
+fn recognize_layout(frame:&Frame<'_>,crop:Rect,provider:Option<&TesseractProvider>,approval:Approval,sparse:bool)->Result<Observation,OcrError>{
     if approval!=Approval::ReadOneCrop{return Err(OcrError::ConsentRequired);}
     check_crop(frame,crop)?;
     let provider=provider.ok_or(OcrError::Unavailable)?;
@@ -213,7 +220,7 @@ pub fn recognize(frame:&Frame<'_>,crop:Rect,provider:Option<&TesseractProvider>,
     if tokio::runtime::Handle::try_current().is_ok(){return Err(OcrError::WorkerContext);}
     let bytes=encode_crop(frame,crop)?;
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|OcrError::WorkerContext)?;
-    let output=rt.block_on(capture(provider.command(),&bytes,DEADLINE))?;
+    let output=rt.block_on(capture(provider.command(sparse),&bytes,DEADLINE))?;
     parse_result(frame,crop,&output)
 }
 
@@ -314,6 +321,32 @@ fn parse_result(frame:&Frame<'_>,crop:Rect,bytes:&[u8])->Result<Observation,OcrE
         state:if lines.is_empty(){ReadState::NoText}else{ReadState::Text},lines})
 }
 
+fn synthetic_digits()->(u32,u32,Vec<u8>){
+        let patterns=[[4,12,4,4,4,4,14],[14,17,1,2,4,8,31],[30,1,1,14,1,1,30],
+            [2,6,10,18,31,2,2],[31,16,16,30,1,1,30]];
+        let scale=10usize;let width=5*6*scale+40;let height=7*scale+40;
+        let mut pixels=vec![255;width*height*3];
+        for (i,glyph) in patterns.iter().enumerate(){
+            for (row,pattern) in glyph.iter().enumerate(){for col in 0..5{
+                if pattern&(1<<(4-col))!=0{
+                    for dy in 0..scale{for dx in 0..scale{
+                        let x=20+(i*6+col)*scale+dx;let y=20+row*scale+dy;
+                        let p=(y*width+x)*3;pixels[p..p+3].fill(0);
+                    }}
+                }
+            }}
+        }
+        (width as u32,height as u32,pixels)
+    }
+
+/// Packaged readback: validate that the explicitly selected local model can recognize
+/// our own deterministic bitmap, without Android, network or filesystem capture.
+pub fn check_digits(provider:&TesseractProvider)->bool{
+    let (w,h,pixels)=synthetic_digits();
+    let Ok(f)=Frame::new(1,w,h,PixelFormat::Rgb8,&pixels)else{return false;};
+    recognize(&f,Rect{x:0,y:0,width:w,height:h},Some(provider),Approval::ReadOneCrop)
+      .is_ok_and(|r| r.lines.into_iter().flat_map(|l|l.words).map(|w|w.text).collect::<String>()=="12345")
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -392,23 +425,6 @@ mod tests{
             ("flood",Duration::from_secs(5),OcrError::OutputLimit),("error",Duration::from_secs(5),OcrError::ProviderFailed)]{
             assert_eq!(rt.block_on(capture(fixture_command(case),&[],deadline)).unwrap_err(),error);
         }
-    }
-    fn synthetic_digits()->(u32,u32,Vec<u8>){
-        let patterns=[[4,12,4,4,4,4,14],[14,17,1,2,4,8,31],[30,1,1,14,1,1,30],
-            [2,6,10,18,31,2,2],[31,16,16,30,1,1,30]];
-        let scale=10usize;let width=5*6*scale+40;let height=7*scale+40;
-        let mut pixels=vec![255;width*height*3];
-        for (i,glyph) in patterns.iter().enumerate(){
-            for (row,pattern) in glyph.iter().enumerate(){for col in 0..5{
-                if pattern&(1<<(4-col))!=0{
-                    for dy in 0..scale{for dx in 0..scale{
-                        let x=20+(i*6+col)*scale+dx;let y=20+row*scale+dy;
-                        let p=(y*width+x)*3;pixels[p..p+3].fill(0);
-                    }}
-                }
-            }}
-        }
-        (width as u32,height as u32,pixels)
     }
     // Not silently skipped: run this opt-in installed-provider test only when
     // both exact local paths are explicitly selected for the synthetic fixture.

@@ -28,7 +28,7 @@ jobs:
   package:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -107,7 +107,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test core, emulator, planner, Android, tracker, provisioning and local tools
-        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link -p lap-multi-config -p lap-routines -p lap-city-preset -p lap-screen-text --all-targets
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker -p lap-provision -p lap-reminders -p lap-local -p lap-session-registry -p lap-android-platform -p lap-android-control -p lap-link -p lap-multi-config -p lap-routines -p lap-city-preset -p lap-screen-text -p lap-field-guide --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-linux --all-targets
@@ -117,6 +117,10 @@ jobs:
       - name: Test Windows experimental multi UI (owned-process fixtures only)
         if: runner.os == 'Windows'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-windows --features multi-runtime --all-targets
+      - name: Build and verify portable local OCR (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/stage-field-ocr.ps1 -Build
       - name: Build release executable
         run: cargo +${{ env.RUST_VERSION }} build --locked --release --target ${{ matrix.rust_target }} -p ${{ matrix.crate }} ${{ matrix.extra_features }} --bin ${{ matrix.bin }}
       - name: Build offline multi-AVD checker
@@ -124,6 +128,19 @@ jobs:
       - name: Headless native smoke test and stage download
         shell: pwsh
         run: ./scripts/prepare-package.ps1 -Executable target/${{ matrix.rust_target }}/release/${{ matrix.file }} -OutputDirectory target/packages/${{ matrix.platform }} -MultiChecker target/${{ matrix.rust_target }}/release/${{ matrix.checker_file }}
+      - name: Stage and exercise verified OCR with both language models
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = (Resolve-Path 'target/packages/windows-x64').Path
+          ./scripts/stage-field-ocr.ps1 -OutputDirectory $out
+          $r = Start-Process -FilePath (Join-Path $out 'lap-auto.exe') -ArgumentList '--check-field-ocr' -Wait -PassThru
+          if ($r.ExitCode -ne 0) { throw 'Packaged local OCR fixture failed' }
+          $lines = @(Get-ChildItem -LiteralPath $out -Recurse -File | Where-Object Name -ne 'SHA256SUMS' | ForEach-Object {
+            $name = [IO.Path]::GetRelativePath($out,$_.FullName).Replace('\','/')
+            "$( (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $name"
+          } | Sort-Object)
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($lines -join "`n")+"`n"), [Text.UTF8Encoding]::new($false))
       - name: Upload downloadable ZIP
         id: uploaded-package
         uses: actions/upload-artifact@v7

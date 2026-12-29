@@ -1,0 +1,122 @@
+//! Bounded, explicitly initiated local screenshot analysis. Raw OCR is transient.
+use crate::{Finding, Frame, Word};
+use image::{imageops::{resize,FilterType},RgbaImage};
+use lap_screen_text as o;
+use std::path::{Path,PathBuf};
+pub use lap_screen_text::{Language,TesseractProvider};
+pub fn provider(exe:PathBuf,data:PathBuf,language:Language)->Result<TesseractProvider,&'static str>{
+    TesseractProvider::new(exe,data,language).map_err(|_|"Локальный OCR или выбранный язык не найден. Проверьте комплект OCR и язык игры.")
+}
+pub fn read(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider)->Result<Option<Finding>,&'static str>{
+    let band=u64::from(width)*u64::from(height);
+    if width<120||height<120||width>4096||height>4096||band>8*1024*1024||band*4!=pixels.len() as u64{
+        return Err("Размер кадра не поддерживается.")
+    }
+    if pixels.chunks_exact(4).any(|p|p[3]!=255){return Err("Прозрачный кадр не поддерживается.")}
+    let Some(img)=RgbaImage::from_raw(width,height,pixels.to_vec()) else{return Err("Повреждённый кадр.")};
+    // Effective 1x and enlarged up to 2x; never feed more than the OCR pixel budget.
+    // Tile-free downsampling preserves screen geometry. Results are mapped back
+    // to the original pixels used for independent colour/shape checks.
+    let fit=(o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(1.0);
+    let mut seen:Option<Finding>=None;
+    let mut target:Option<Finding>=None;
+    let mut conflict=false;
+    for (scale,sparse,green) in [(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
+        ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)] {
+        let w=(width as f64*scale).floor().max(1.0) as u32;
+        let h=(height as f64*scale).floor().max(1.0) as u32;
+        let mut sample=if w==width&&h==height { img.clone() } else {resize(&img,w,h,FilterType::Triangle)};
+        if green { for p in sample.pixels_mut(){let v=p[1];p.0=[v,v,v,255];} }
+        let src=o::Frame::new(1,w,h,o::PixelFormat::Rgba8,sample.as_raw()).map_err(|_|"Недопустимый кадр OCR.")?;
+        let region=o::Rect{x:0,y:0,width:w,height:h};
+        let r=(if sparse{o::recognize_sparse}else{o::recognize})(&src,region,Some(provider),o::Approval::ReadOneCrop)
+            .map_err(|_|"OCR не завершил чтение кадра. Проверьте язык и файлы из комплекта.")?;
+        let mut words=r.lines.into_iter().flat_map(|l|l.words).map(|p|{
+            let x=(u64::from(p.bounds.x)*u64::from(width)/u64::from(w))as u32;
+            let y=(u64::from(p.bounds.y)*u64::from(height)/u64::from(h))as u32;
+            let right=(u64::from(p.bounds.x+p.bounds.width)*u64::from(width)).div_ceil(u64::from(w))as u32;
+            let bottom=(u64::from(p.bounds.y+p.bounds.height)*u64::from(height)).div_ceil(u64::from(h))as u32;
+            Word{text:p.text,x,y,w:right-x,h:bottom-y,confidence:p.confidence}
+        }).collect::<Vec<_>>();
+        let f=Frame{width,height,rgba:pixels,words:&words};
+        if green {
+            if let Some(extra)=crate::city::prerequisite_words(&f,provider){words.extend(extra);}
+        }
+        let f=Frame{width,height,rgba:pixels,words:&words};
+        if let Some(result)=crate::inspect(&f) {
+            // The after-state has precedence over a partially visible underlying
+            // panel. Don't lose an explicit receipt behind a weaker earlier pass.
+            if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"){return Ok(Some(result));}
+            if let Some(t)=result.target{
+                if let Some(prev)=target{
+                    if prev.scene!=result.scene || prev.target.is_some_and(|p|p.label!=t.label ||
+                        p.x.abs_diff(t.x)>width/50+3 || p.y.abs_diff(t.y)>height/50+3){conflict=true;}
+                }else{target=Some(result);}
+            }
+            if seen.is_none(){seen=Some(Finding{target:None,..result});}
+        }
+    }
+    Ok(if conflict{None}else{target.or(seen)})
+}
+pub fn read_png(path:&Path,p:&TesseractProvider)->Result<Option<Finding>,&'static str>{
+    read_png_sized(path,p).map(|(_,res)|res)
+}
+/// Read two selected images independently; no device adapter or external effect.
+pub fn compare_pngs(before:&Path,after:&Path,p:&TesseractProvider)->Result<crate::replay::ReplayReport,&'static str>{
+    let (a_size,a)=read_png_sized(before,p)?;
+    let (b_size,b)=read_png_sized(after,p)?;
+    Ok(crate::replay::compare(a.as_slice(),b.as_slice(),a_size,b_size))
+}
+pub fn read_png_sized(path:&Path,p:&TesseractProvider)->Result<((u32,u32),Option<Finding>),&'static str>{
+    use std::io::{Read,Cursor};
+    #[cfg(not(unix))] use std::fs::File;
+    if !path.symlink_metadata().is_ok_and(|m|m.is_file()&&m.len()<=10*1024*1024){return Err("Нужен обычный локальный PNG до 10 МиБ.")}
+    #[cfg(unix)] let fd={
+        use std::{fs::OpenOptions,os::unix::fs::OpenOptionsExt};
+        OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_NOFOLLOW).open(path)
+    };
+    #[cfg(not(unix))] let fd=File::open(path);
+    let fd=fd.map_err(|_|"Не удалось открыть выбранный PNG.")?;
+    if !fd.metadata().is_ok_and(|m|m.is_file()&&m.len()<=10*1024*1024){return Err("Нужен обычный PNG до 10 МиБ.")}
+    let mut bytes=Vec::new();fd.take(10*1024*1024+1).read_to_end(&mut bytes).map_err(|_|"Не удалось прочитать PNG.")?;
+    if bytes.len()>10*1024*1024||bytes.len()<24||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"){return Err("Ожидается PNG.")}
+    let w=u32::from_be_bytes(bytes[16..20].try_into().unwrap());let h=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    if w<120||h<120||w>4096||h>4096||u64::from(w)*u64::from(h)>8*1024*1024{return Err("Размер PNG вне лимита.")}
+    let mut decoder=image::ImageReader::with_format(Cursor::new(&bytes),image::ImageFormat::Png);
+    let mut limits=image::Limits::default();limits.max_image_width=Some(4096);limits.max_image_height=Some(4096);limits.max_alloc=Some(80*1024*1024);decoder.limits(limits);
+    let img=decoder.decode().map_err(|_|"Не удалось декодировать PNG.")?.to_rgba8();
+    read(w,h,img.as_raw(),p).map(|finding|((w,h),finding))
+}
+/// System executable is chosen from a fixed location, never PATH. Windows
+/// accepts only the verified packaged distribution and fails closed if moved.
+pub fn default_provider(lang:Language)->Result<TesseractProvider,&'static str>{
+    #[cfg(windows)]
+    let (exe,data)=crate::portable::checked_paths().ok_or("Распакуйте весь Windows-архив: папка ocr отсутствует или не прошла проверку.")?;
+    #[cfg(not(windows))]
+    let (exe,data)=(PathBuf::from("/usr/bin/tesseract"),PathBuf::from("/usr/share/tesseract-ocr/5/tessdata"));
+    provider(exe,data,lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actual_sized_input_validation_keeps_files_offline() {
+        let out=std::env::temp_dir().join(format!("lap-no-file-{}",std::process::id()));
+        // Default paths never accept filename/PATH overrides from a command.
+        assert!(provider(out.clone(),out,Language::English).is_err());
+    }
+}
+
+/// Invoked by release readback on the shipped exe + guarded static OCR models.
+pub fn packaged_smoke()->bool {
+    // The test card is only "12345": a locally rendered calibration label,
+    // never a copied screenshot or a user's image. Both shipped models must
+    // actually execute through the packaged provider and agree with the label.
+    let Ok(img)=image::load_from_memory_with_format(include_bytes!("../fixtures/ocr-numerals.png"),image::ImageFormat::Png) else{return false;};
+    let img=img.to_rgb8();let (w,h)=img.dimensions();
+    let Ok(f)=o::Frame::new(1,w,h,o::PixelFormat::Rgb8,img.as_raw())else{return false;};
+    [Language::English,Language::Russian].into_iter().all(|l|default_provider(l).is_ok_and(|p|
+        o::recognize(&f,o::Rect{x:0,y:0,width:w,height:h},Some(&p),o::Approval::ReadOneCrop)
+            .is_ok_and(|r| r.lines.into_iter().flat_map(|l|l.words).map(|w|w.text).collect::<String>()=="12345")))
+}

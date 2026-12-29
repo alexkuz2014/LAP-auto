@@ -8,6 +8,7 @@ umask 077
 if [[ $# != 1 ]]; then echo "Usage: bash smoke-linux-download.sh EXTRACTED_PACKAGE" >&2; exit 2; fi
 package=$(realpath -e -- "$1")
 [[ -d $package ]] || exit 1
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -18,7 +19,12 @@ trap 'rm -rf -- "$scratch"' EXIT
     [[ -z $(find . ! -type d ! -type f -print -quit) ]]
     required=(SHA256SUMS lap-auto-linux lap-multi-check README.md
         docs/RUST-RUNTIME.md docs/SAAS-ARCHITECTURE.md docs/MULTI-RUNTIME.md
-        docs/AUTOMATION.md docs/RESOURCE-SOURCES.md)
+        docs/AUTOMATION.md docs/RESOURCE-SOURCES.md docs/GAMEPLAY.md)
+    # Exact expected reference files from the same commit, never from untrusted artifact paths.
+    for src in "$repo_root"/docs/gameplay/*.md; do
+        [[ -f $src ]] || exit 1
+        required+=("docs/gameplay/${src##*/}")
+    done
     printf '%s\n' "${required[@]}" | sort > "$scratch/required-names"
     find . -type f -printf '%P\n' | sort > "$scratch/actual-names"
     cmp --silent "$scratch/required-names" "$scratch/actual-names" || { echo 'Unexpected package file list' >&2; exit 1; }

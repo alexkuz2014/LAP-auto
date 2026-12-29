@@ -1656,6 +1656,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-field-guide"
+version = "0.2.0"
+dependencies = [
+ "image",
+ "lap-core",
+ "lap-screen-text",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "lap-link"
 version = "0.1.0"
 dependencies = [
@@ -1670,6 +1681,7 @@ dependencies = [
  "ctrlc",
  "lap-core",
  "lap-emulator",
+ "lap-field-guide",
  "lap-planner",
  "lap-reminders",
  "lap-tracker",
@@ -1770,6 +1782,7 @@ dependencies = [
  "image",
  "lap-core",
  "lap-emulator",
+ "lap-field-guide",
  "lap-link",
  "lap-local",
  "lap-multi-config",
