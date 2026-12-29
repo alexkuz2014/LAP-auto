@@ -118,7 +118,7 @@ fn private_discovery() -> Result<TempDir, ControlError> {
 
 fn sensitive_env_name(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM")
+    key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM") || key.contains("TRACKER_API_KEY")
         || key == "TG_TOKEN" || key == "TG_BOT_ID"
 }
 

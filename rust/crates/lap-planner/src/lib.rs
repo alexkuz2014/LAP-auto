@@ -1,6 +1,9 @@
 //! Offline, owner-scoped planning. No game API, credentials, or device actions.
-use lap_core::BotExtension;
+mod storage;
+
+use lap_core::{BotExtension, ControlError};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +13,11 @@ const MAX_AUDIT: usize = 50;
 const MAX_OWNERS: usize = 64;
 const MAX_RESOURCES: usize = 32;
 const MAX_RESOURCE_AMOUNT: u64 = 1_000_000_000_000;
-const HELP: &str = "Планировщик (локально, данные исчезают при остановке):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/today — задачи на ближайшие 24 часа\n/category <категория> — задачи категории\n/resources — ручной инвентарь\n/resource_set <имя> <число> — указать остаток\n/resource_adjust <имя> <+/-число> — изменить остаток\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/task_archive — убрать из активной истории завершённые/отменённые\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
+const MAX_OWNER_ID: i64 = 4_503_599_627_370_495;
+const MAX_NEXT_ID: u64 = 1_000_000_000_000;
+const MAX_TIME: i64 = 253_402_300_799; // last second of year 9999 UTC
+const MAX_LABEL: usize = 180;
+const HELP: &str = "Планировщик (локально, по умолчанию данные только в памяти; защищённое хранение включается отдельно. Не вводите пароли, токены и коды в названия/описания):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/today — задачи на ближайшие 24 часа\n/category <категория> — задачи категории\n/resources — ручной инвентарь\n/resource_set <имя> <число> — указать остаток\n/resource_adjust <имя> <+/-число> — изменить остаток\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/task_archive — убрать из активной истории завершённые/отменённые\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Category { Construction, Research, Resources, Troops, Heroes, Equipment, Alliance, Events, Caravans, Rewards, Shield, Reports }
@@ -32,29 +39,72 @@ impl Category {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskState { Open, Done, Cancelled }
+#[derive(Clone, PartialEq, Eq)]
 struct Task { id:u64, category:Category, due:i64, label:String, state:TaskState }
+#[derive(Clone, PartialEq, Eq)]
 struct Audit { at:i64, action:&'static str, task:Option<u64> }
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Profile { next_id:u64, tasks:Vec<Task>, audit:Vec<Audit>, resources:BTreeMap<String,u64> }
+#[derive(Clone, PartialEq, Eq)]
 struct Owner { selected:String, profiles:BTreeMap<String, Profile> }
 impl Default for Owner {
     fn default()->Self { Self { selected:"default".into(), profiles:BTreeMap::from([("default".into(),Profile::default())]) } }
 }
 #[derive(Default)]
-pub struct LocalPlanner { owners:Mutex<BTreeMap<i64,Owner>> }
+struct PlannerState {
+    owners: BTreeMap<i64, Owner>,
+    storage: Option<storage::Storage>,
+}
+#[derive(Default)]
+pub struct LocalPlanner { state: Mutex<PlannerState> }
 impl LocalPlanner {
+    /// Open an explicitly selected private local file. Existing invalid or
+    /// unsupported data is never overwritten or silently replaced by defaults.
+    /// The memory-only `Default` remains available on every platform.
+    pub fn open(path: &Path) -> Result<Self, ControlError> {
+        let (storage, owners) = storage::Storage::open(path)?;
+        Ok(Self { state: Mutex::new(PlannerState { owners, storage: Some(storage) }) })
+    }
+    pub fn is_persistent(&self) -> bool {
+        self.state.lock().map(|state| state.storage.is_some()).unwrap_or(false)
+    }
     // The local transport must verify user identity before invoking this extension.
     // Even then each key gets an independent owner/profile namespace.
     fn accepts_name(cmd:&str)->bool { matches!(cmd,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/today"|"/category"|"/resources"|"/resource_set"|"/resource_adjust"|"/task_done"|"/task_cancel"|"/task_archive"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train") || cmd.strip_prefix('/').and_then(Category::parse).is_some() }
     pub fn handle_at(&self, owner_id:i64, command:&str, now:i64)->Option<String> {
         let cmd=command.split_whitespace().next()?;
         if !Self::accepts_name(cmd) { return None; }
-        if owner_id<=0 || now<0 || command.len()>512 || command.chars().any(|c| c.is_control()) { return Some("Некорректная команда планировщика.".into()); }
-        if cmd=="/plan" { return Some(HELP.into()); }
+        if !(1..=MAX_OWNER_ID).contains(&owner_id) || !(0..=MAX_TIME).contains(&now) || command.len()>512 || command.chars().any(|c| c.is_control()) { return Some("Некорректная команда планировщика.".into()); }
+        if cmd=="/plan" { return Some(format!("{HELP}\n\nТекущий режим: {}.",if self.is_persistent(){"локальный файл (Unix, явно включён)"}else{"только память"})); }
         if cmd.starts_with("/calc_") { return Some(calculator(command)); }
-        let mut owners=match self.owners.lock(){Ok(v)=>v,Err(_)=>return Some("Планировщик недоступен.".into())};
-        if !owners.contains_key(&owner_id) && owners.len()>=MAX_OWNERS { return Some("Достигнут локальный лимит профилей владельцев.".into()); }
-        let owner=owners.entry(owner_id).or_default();
+        let mut state=match self.state.lock(){Ok(v)=>v,Err(_)=>return Some("Планировщик недоступен.".into())};
+        if state.storage.is_none() {
+            return apply_command(&mut state.owners, owner_id, command, cmd, now);
+        }
+        // Transactional mutation: never advertise success or replace in-memory
+        // state if the atomic file write fails. A read-only command doesn't write.
+        let mut candidate = state.owners.clone();
+        let reply = apply_command(&mut candidate, owner_id, command, cmd, now);
+        if candidate != state.owners {
+            let saved = state.storage.as_mut().expect("storage checked").save(&candidate);
+            if saved.is_err() {
+                return Some("Не удалось сохранить локальный файл. Изменения не применены; состояние этой сессии не изменено. Проверьте файл и его права локально.".into());
+            }
+            state.owners = candidate;
+        }
+        reply
+    }
+}
+fn apply_command(owners: &mut BTreeMap<i64, Owner>, owner_id:i64, command:&str, cmd:&str, now:i64)->Option<String> {
+    if let Some(owner) = owners.get_mut(&owner_id) { return apply_owner_command(owner, command, cmd, now); }
+    if owners.len()>=MAX_OWNERS { return Some("Достигнут локальный лимит профилей владельцев.".into()); }
+    // No persistent owner record is created by a read-only/invalid command.
+    let mut owner=Owner::default();
+    let reply=apply_owner_command(&mut owner,command,cmd,now);
+    if owner!=Owner::default() { owners.insert(owner_id,owner); }
+    reply
+}
+fn apply_owner_command(owner:&mut Owner, command:&str, cmd:&str, now:i64)->Option<String> {
         let args:Vec<&str>=command.split_whitespace().collect();
         if cmd=="/profiles" && args.len()==1 {
             let list=owner.profiles.keys().map(|name| if *name==owner.selected {format!("* {name}")}else{name.clone()}).collect::<Vec<_>>().join("\n");
@@ -90,7 +140,6 @@ impl LocalPlanner {
             _=>"Используйте /plan для списка команд.".into(),
         };
         Some(reply)
-    }
 }
 impl BotExtension for LocalPlanner {
     fn accepts(&self, command_name:&str)->bool { Self::accepts_name(command_name) }
@@ -100,6 +149,7 @@ impl BotExtension for LocalPlanner {
     }
     fn help(&self)->Option<&str> {Some(HELP)}
 }
+fn valid_label(value:&str)->bool { !value.is_empty() && value.len()<=MAX_LABEL && value.trim()==value && !value.chars().any(|c|c.is_control()) }
 fn valid_alias(value:&str)->bool { !value.is_empty() && value.len()<=24 && value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_') }
 fn positive(raw:&str,max:u64)->Option<u64> { if !raw.bytes().all(|b|b.is_ascii_digit())||raw.is_empty(){return None;} let x=raw.parse::<u64>().ok()?; (x>0&&x<=max).then_some(x) }
 fn nonnegative(raw:&str,max:u64)->Option<u64> {if !raw.bytes().all(|b|b.is_ascii_digit())||raw.is_empty(){return None;} let x=raw.parse::<u64>().ok()?;(x<=max).then_some(x)}
@@ -108,9 +158,11 @@ fn add_task(p:&mut Profile,args:&[&str],now:i64)->String {
     if args.len()<4 {return "Использование: /task_add <категория> <минуты 1–43200> <описание>".into();}
     let Some(category)=Category::parse(args[1]) else {return "Неизвестная категория, см. /plan.".into();};
     let Some(minutes)=positive(args[2],43_200) else {return "Минуты: целое 1–43200.".into();};
-    let label=args[3..].join(" ");if label.len()>180 {return "Описание слишком длинное (максимум 180 байт).".into();}
+    let label=args[3..].join(" ");if !valid_label(&label) {return "Описание должно содержать 1–180 байт без управляющих символов.".into();}
     if p.tasks.len()>=MAX_TASKS {return "Лимит 100 задач для локального профиля достигнут.".into();}
-    p.next_id+=1;let id=p.next_id;let due=now.saturating_add((minutes*60) as i64);
+    let Some(id)=p.next_id.checked_add(1).filter(|id|*id<=MAX_NEXT_ID) else {return "Исчерпан локальный диапазон номеров задач.".into();};
+    let Some(due)=now.checked_add((minutes*60) as i64).filter(|due|*due<=MAX_TIME) else {return "Срок задачи выходит за допустимый диапазон.".into();};
+    p.next_id=id;
     p.tasks.push(Task{id,category,due,label,state:TaskState::Open});audit(p,now,"task_created",Some(id));
     format!("Задача #{id} ({}) запланирована через {minutes} мин. Действия в игре не выполняются.",category.name())
 }

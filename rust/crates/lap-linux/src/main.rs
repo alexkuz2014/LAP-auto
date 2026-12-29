@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::{thread, time::Duration};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-use lap_core::{BotConfig, Control, run_bot_with_extension};
+use lap_core::{BotConfig, BotExtension, Control, ExtensionHub, run_bot_with_extension};
 use lap_emulator::{EmulatorConfig, ManagedEmulator};
 
 fn run() -> ExitCode {
@@ -56,6 +56,22 @@ fn run() -> ExitCode {
         eprintln!("Неверный формат BOT_TOKEN.");
         return ExitCode::from(2);
     }
+    let planner=match settings.planner_state.as_deref() {
+        Some(path)=>match lap_planner::LocalPlanner::open(path) {
+            Ok(value)=>value,
+            Err(_)=>{eprintln!("Не удалось безопасно открыть локальное хранилище планировщика. Данные не заменены; проверьте путь и права.");return ExitCode::from(2);}
+        },
+        None=>lap_planner::LocalPlanner::default(),
+    };
+    let tracker=match settings.tracker_key.take() {
+        Some(key)=>match lap_tracker::TrackerExtension::new(&key) {
+            Ok(value)=>value,
+            Err(_)=>{eprintln!("Не удалось настроить ключ стороннего трекера.");return ExitCode::from(2);}
+        },
+        None=>lap_tracker::TrackerExtension::disabled(),
+    };
+    let modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker)];
+    let extensions=Arc::new(ExtensionHub::new(modules));
     let cancelled = match install_cancellation() {
         Ok(cancelled) => cancelled,
         Err(exit) => return exit,
@@ -76,7 +92,7 @@ fn run() -> ExitCode {
     }
     println!("LAP-auto: запуск Telegram-бота. Для завершения используйте Ctrl+C.");
     let result = if cancelled.load(Ordering::SeqCst) { Ok(()) } else {
-        run_bot_with_extension(BotConfig { token, allowed_user_ids: settings.allowed_user_ids }, Arc::clone(&controller), Arc::clone(&cancelled), Arc::new(lap_planner::LocalPlanner::default()))
+        run_bot_with_extension(BotConfig { token, allowed_user_ids: settings.allowed_user_ids }, Arc::clone(&controller), Arc::clone(&cancelled), extensions)
     };
     // Only ManagedEmulator-owned children may be stopped; never target another process.
     // Its Drop implementation is an additional cleanup guard on normal unwind.

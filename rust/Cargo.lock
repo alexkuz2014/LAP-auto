@@ -1552,6 +1552,7 @@ dependencies = [
  "lap-core",
  "lap-emulator",
  "lap-planner",
+ "lap-tracker",
  "libc",
  "rpassword",
 ]
@@ -1561,6 +1562,20 @@ name = "lap-planner"
 version = "0.2.0"
 dependencies = [
  "lap-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "lap-tracker"
+version = "0.1.0"
+dependencies = [
+ "lap-core",
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

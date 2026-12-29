@@ -22,9 +22,9 @@ Telegram Bot API: ручные команды состояния, экрана, 
 
 ## Статус разработки
 
-Rust 0.2.0: код Windows GUI, Linux CLI, Telegram core, планировщик и локальный gRPC runtime собран в одном workspace. На Linux локально прошли 51 офлайн-тест платформенного ядра, планировщика, приватности, CLI и Android consent-guard. Включая gRPC обмен с локальным искусственным сервером (авторизация, screenshot, touch, wire-номера). Реальный Android Emulator/Google sign-in и игровой клиент ещё не запускались; готовые Rust Windows/Linux архивы проверяются отдельным [workflow упаковки](https://github.com/alexkuz2014/LAP-auto/actions/workflows/rust-package.yml). Берите только артефакт нужного успешного запуска, не старые сборки из истории.
+Rust 0.2.0: код Windows GUI, Linux CLI, Telegram core, планировщик и локальный gRPC runtime собран в одном workspace. На Linux локально прошли 75 офлайн-тестов платформенного ядра, планировщика, приватности, CLI и Android consent-guard. Включая gRPC обмен с локальным искусственным сервером (авторизация, screenshot, touch, wire-номера). Реальный Android Emulator/Google sign-in и игровой клиент ещё не запускались; готовые Rust Windows/Linux архивы проверяются отдельным [workflow упаковки](https://github.com/alexkuz2014/LAP-auto/actions/workflows/rust-package.yml). Берите только артефакт нужного успешного запуска, не старые сборки из истории.
 
-[Linux / Android / требования runtime](docs/RUST-RUNTIME.md). Android Emulator устанавливается из официального SDK с принятием лицензий пользователем; Google system images не входят в наш исходный код или архив.
+[Linux / Android / требования runtime](docs/RUST-RUNTIME.md). В Linux доступно явное опциональное локальное хранилище планировщика (с миграцией и изоляцией владельцев) и read-only сторонний трекер по отдельному ключу. Windows-планировщик пока хранит данные в памяти; интеграция трекера в новый GUI готовится. Android Emulator устанавливается из официального SDK с принятием лицензий пользователем; Google system images не входят в наш исходный код или архив.
 
 [Архитектура SaaS и матрица функций](docs/SAAS-ARCHITECTURE.md): реализованные возможности отделены от будущих.
 

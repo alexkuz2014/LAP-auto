@@ -61,8 +61,8 @@ jobs:
             cargo +${{ env.RUST_VERSION }} generate-lockfile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Test core, emulator, planner and Android library
-        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android --all-targets
+      - name: Test core, emulator, planner, Android and tracker
+        run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-core -p lap-emulator -p lap-planner -p lap-android -p lap-tracker --all-targets
       - name: Test Linux client
         if: runner.os == 'Linux'
         run: cargo +${{ env.RUST_VERSION }} test --locked --target ${{ matrix.rust_target }} -p lap-linux --all-targets

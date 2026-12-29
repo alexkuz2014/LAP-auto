@@ -15,9 +15,10 @@ pub const HELP: &str = "LAP-auto Linux (без ADB)\n\n\
   --visible               Отдельный локальный сеанс входа без Telegram (не с --start)\n\n\
 BOT_TOKEN: переменная окружения, защищённый конфиг или скрытый ввод в терминале.\n\
 Локальный --visible запускается без BOT_TOKEN и ALLOWED_USER_IDS; завершается при закрытии окна или Ctrl+C.\n\
-Не передавайте секрет в командной строке; флаг токена отсутствует.\n";
+Необязательно: TRACKER_API_KEY — ключ стороннего трекера (GET по запросу), PLANNER_STATE_PATH — абсолютный путь к локальному хранилищу.\n\
+Не передавайте секреты в командной строке; флаг токена отсутствует.\n";
 
-const FIELDS: [&str; 5] = ["BOT_TOKEN", "ALLOWED_USER_IDS", "EMULATOR_PATH", "AVD_NAME", "GRPC_PORT"];
+const FIELDS: [&str; 7] = ["BOT_TOKEN", "ALLOWED_USER_IDS", "EMULATOR_PATH", "AVD_NAME", "GRPC_PORT", "TRACKER_API_KEY", "PLANNER_STATE_PATH"];
 
 #[derive(Default)]
 pub struct Options {
@@ -36,6 +37,8 @@ pub struct Options {
 // Do not implement Debug for types containing secret values.
 pub struct Settings {
     pub token: Option<String>,
+    pub tracker_key: Option<String>,
+    pub planner_state: Option<PathBuf>,
     pub allowed_user_ids: BTreeSet<i64>,
     pub emulator_path: PathBuf,
     pub avd_name: String,
@@ -154,10 +157,23 @@ fn safe_avd(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+fn optional_extensions(values: &mut BTreeMap<String,String>, visible:bool) -> Result<(Option<String>,Option<PathBuf>),String> {
+    let key=values.remove("TRACKER_API_KEY").filter(|s|!s.is_empty());
+    let state=values.remove("PLANNER_STATE_PATH").filter(|s|!s.is_empty()).map(PathBuf::from);
+    if visible {return Ok((None,None));}
+    if key.as_deref().is_some_and(|s|lap_tracker::validate_api_key(s).is_err()) {
+        return Err("TRACKER_API_KEY: неверный формат локального ключа.".into());
+    }
+    if state.as_ref().is_some_and(|p|!p.is_absolute()) {
+        return Err("PLANNER_STATE_PATH: требуется абсолютный путь в приватной папке.".into());
+    }
+    Ok((key,state))
+}
+
 pub fn load_settings(opts: Options) -> Result<Settings, String> {
     let mut values = match opts.config { Some(path) => read_file(&path)?, None => BTreeMap::new() };
     for field in FIELDS {
-        if opts.visible && matches!(field, "BOT_TOKEN" | "ALLOWED_USER_IDS") { continue; }
+        if opts.visible && matches!(field, "BOT_TOKEN" | "ALLOWED_USER_IDS" | "TRACKER_API_KEY" | "PLANNER_STATE_PATH") { continue; }
         if let Some(value) = std::env::var_os(field) {
             let value = value.into_string().map_err(|_| format!("{field}: неверная кодировка."))?;
             values.insert(field.to_string(), value);
@@ -180,6 +196,7 @@ pub fn load_settings(opts: Options) -> Result<Settings, String> {
         }
         (token, allowed_user_ids)
     };
+    let (tracker_key, planner_state) = optional_extensions(&mut values, opts.visible)?;
     let emulator_path = opts.emulator_path.or_else(|| values.remove("EMULATOR_PATH"))
         .map(PathBuf::from).unwrap_or_else(|| {
             std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
@@ -195,7 +212,7 @@ pub fn load_settings(opts: Options) -> Result<Settings, String> {
     }
     let grpc_port = opts.grpc_port.or_else(|| values.remove("GRPC_PORT")).unwrap_or_else(|| "0".into())
         .parse::<u16>().map_err(|_| "GRPC_PORT: ожидается 0–65535 (0 — автообнаружение).".to_string())?;
-    Ok(Settings { token, allowed_user_ids, emulator_path, avd_name, grpc_port, headless: !opts.visible, start: opts.start })
+    Ok(Settings { token, tracker_key, planner_state, allowed_user_ids, emulator_path, avd_name, grpc_port, headless: !opts.visible, start: opts.start })
 }
 
 #[cfg(test)]
@@ -213,6 +230,17 @@ mod tests {
         assert!(!safe_avd("-bad"));
         let error = parse_args(["--token=SECRET".to_string()]).err().unwrap();
         assert!(!error.contains("SECRET"));
+    }
+
+    #[test]
+    fn optional_extensions_validate_without_network_or_secret_echo() {
+        let mut bad = BTreeMap::from([("TRACKER_API_KEY".into(),"invalid_secret_example".into())]);
+        let result=optional_extensions(&mut bad,false).unwrap_err();
+        assert!(!result.contains("invalid_secret_example"));
+        let mut relative=BTreeMap::from([("PLANNER_STATE_PATH".into(),"not_absolute.json".into())]);
+        assert!(optional_extensions(&mut relative,false).is_err());
+        let mut ignored=BTreeMap::from([("TRACKER_API_KEY".into(),"bad_private_value".into()),("PLANNER_STATE_PATH".into(),"bad".into())]);
+        assert_eq!(optional_extensions(&mut ignored,true).unwrap(),(None,None));
     }
 
     #[test]
