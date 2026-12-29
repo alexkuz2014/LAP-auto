@@ -53,9 +53,46 @@ fn green(rgb: [u8; 3]) -> bool {
     g >= 115 && g - r >= 28 && g - b >= 56
 }
 
+fn blocked(f: &Frame<'_>) -> bool {
+    f.words.iter().any(|w| {
+        if w.confidence < 52.0
+            || w.confidence > 100.0
+            || w.w == 0
+            || w.h == 0
+            || w.x.saturating_add(w.w) > f.width
+            || w.y.saturating_add(w.h) > f.height
+        {
+            return false;
+        }
+        let (x, y) = center(w);
+        (100..=900).contains(&(x * 1000 / f.width))
+            && (180..=840).contains(&(y * 1000 / f.height))
+            && matches!(
+                w.text
+                    .trim_matches(|c: char| !c.is_alphabetic())
+                    .to_lowercase()
+                    .as_str(),
+                "buy"
+                    | "purchase"
+                    | "confirm"
+                    | "cancel"
+                    | "password"
+                    | "login"
+                    | "advertisement"
+                    | "купить"
+                    | "покупка"
+                    | "подтвердить"
+                    | "отмена"
+                    | "пароль"
+            )
+    })
+}
 fn walls_target(f: &Frame<'_>) -> Option<Target> {
     // One exact, inspectable navigation only. No button-colour-only detection.
     // The known image has a red Walls Lv.3 row and separate green Obtain buttons.
+    if blocked(f) {
+        return None;
+    }
     let all_go = words(f, "go", ANY, 35.0);
     let [go] = all_go.as_slice() else { return None };
     if go.confidence < 88.0 || !has(f, "go", [630, 485, 940, 745]) {
@@ -251,7 +288,7 @@ mod tests {
     fn unknown_rows_disabled_colors_and_duplicate_go_never_propose_input() {
         let full = panel();
         let a = pixels();
-        for change in 0..7 {
+        for change in 0..8 {
             let mut ws = panel();
             match change {
                 0 => ws[10].text = "Obtain".into(),
@@ -260,7 +297,8 @@ mod tests {
                 3 => ws[9].text = "Lv.4".into(),
                 4 => ws.push(word("Go", 77, 81, 18, 11)),
                 5 => ws[8].confidence = f32::NAN,
-                _ => ws[11].text = "Instant".into(),
+                6 => ws[11].text = "Instant".into(),
+                _ => ws.push(word("Purchase?", 120, 320, 75, 17)),
             }
             assert!(
                 check(&ws, &a).unwrap().target.is_none(),
@@ -321,4 +359,123 @@ mod tests {
         ws[0].x = u32::MAX;
         assert!(check(&ws, &a).is_none());
     }
+}
+
+/// Optional, tightly scoped second look at white lettering *within the identified
+/// prerequisite row*. Called only inside the locally requested screenshot scan.
+/// No game image, glyph template, coordinates or OCR result are persisted.
+pub(crate) fn prerequisite_words(
+    f: &Frame<'_>,
+    p: &lap_screen_text::TesseractProvider,
+) -> Option<[Word; 2]> {
+    use image::{
+        imageops::{replace, resize, FilterType},
+        GrayImage, Luma,
+    };
+    use lap_screen_text as o;
+    if !f.valid()
+        || !stats(f)
+        || !has(f, "sanctuary", [255, 65, 815, 290])
+        || !has(f, "antitoxin", [220, 130, 760, 335])
+        || blocked(f)
+        || !words(f, "go", ANY, 35.0).is_empty()
+    {
+        return None;
+    }
+    let wa = words(f, "walls", [60, 485, 490, 745], 85.0);
+    let le = words(f, "lv.3", [60, 485, 560, 745], 85.0);
+    let ([walls], [level]) = (wa.as_slice(), le.as_slice()) else {
+        return None;
+    };
+    if !row(walls, level)
+        || walls.x + walls.w > level.x
+        || level.x - (walls.x + walls.w) > f.width / 12
+        || !(6..=60).contains(&walls.h)
+    {
+        return None;
+    }
+    let x0 = f.width * 65 / 100;
+    let x1 = f.width * 97 / 100;
+    let cy = center(walls).1;
+    let radius = walls.h * 3 / 2 + 2;
+    let y0 = cy.checked_sub(radius)?;
+    let y1 = cy.checked_add(walls.h * 8)?.checked_add(2)?;
+    let (w, h) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+    let (scale, pad) = ((650_u32 / w.max(1)).clamp(1, 4), 15u32);
+    let (mw, mh) = (w * scale + pad * 2, h * scale + pad * 2);
+    if y1 > f.height || mw > 1536 || mh > 768 || mw * mh > 512 * 1024 {
+        return None;
+    }
+    let mut mask = GrayImage::from_pixel(w, h, Luma([255]));
+    for yy in 0..h {
+        for xx in 0..w {
+            let c = f.pixel(x0 + xx, y0 + yy)?;
+            let lo = *c.iter().min()?;
+            let hi = *c.iter().max()?;
+            if lo > 205 && hi - lo < 55 {
+                mask.put_pixel(xx, yy, Luma([0]));
+            }
+        }
+    }
+    let larger = resize(&mask, w * scale, h * scale, FilterType::Triangle);
+    let mut padded = GrayImage::from_pixel(mw, mh, Luma([255]));
+    replace(&mut padded, &larger, i64::from(pad), i64::from(pad));
+    let rgb = image::DynamicImage::ImageLuma8(padded).to_rgb8();
+    let sample = o::Frame::new(1, mw, mh, o::PixelFormat::Rgb8, rgb.as_raw()).ok()?;
+    let result = o::recognize(
+        &sample,
+        o::Rect {
+            x: 0,
+            y: 0,
+            width: mw,
+            height: mh,
+        },
+        Some(p),
+        o::Approval::ReadOneCrop,
+    )
+    .ok()?;
+    let mut rec: Vec<_> = result.lines.into_iter().flat_map(|l| l.words).collect();
+    if rec.len() < 2 || rec.len() > 8 {
+        return None;
+    }
+    rec.sort_by_key(|i| i.bounds.y + i.bounds.height / 2);
+    // Require the first control to say exactly Go and the following control to
+    // say exactly Obtain. A paid label, a second Go, or an earlier obstruction
+    // makes the narrow read unusable; we do not fuzzy-match either label.
+    if !rec[0].text.eq_ignore_ascii_case("go")
+        || !rec[1].text.eq_ignore_ascii_case("obtain")
+        || rec
+            .iter()
+            .skip(1)
+            .any(|w| w.text.eq_ignore_ascii_case("go"))
+        || !(88.0..=100.0).contains(&rec[0].confidence)
+        || !(80.0..=100.0).contains(&rec[1].confidence)
+    {
+        return None;
+    }
+    let convert = |i: &o::Word, name: &str| {
+        let b = i.bounds;
+        if b.x < pad || b.y < pad || b.x + b.width > mw - pad || b.y + b.height > mh - pad {
+            return None;
+        }
+        Some(Word {
+            text: name.to_owned(),
+            x: x0 + (b.x - pad) / scale,
+            y: y0 + (b.y - pad) / scale,
+            w: b.width.div_ceil(scale),
+            h: b.height.div_ceil(scale),
+            confidence: i.confidence,
+        })
+    };
+    let pair = [convert(&rec[0], "Go")?, convert(&rec[1], "Obtain")?];
+    let mut augmented = f.words.to_vec();
+    augmented.extend_from_slice(&pair);
+    let check = Frame {
+        width: f.width,
+        height: f.height,
+        rgba: f.rgba,
+        words: &augmented,
+    };
+    walls_target(&check)?;
+    Some(pair)
 }
