@@ -1667,6 +1667,8 @@ dependencies = [
  "lap-core",
  "lap-emulator",
  "lap-planner",
+ "lap-provision",
+ "lap-tracker",
 ]
 
 [[package]]

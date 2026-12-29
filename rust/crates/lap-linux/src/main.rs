@@ -39,6 +39,7 @@ fn run() -> ExitCode {
             avd_name: settings.avd_name,
             grpc_port: settings.grpc_port,
             headless: false,
+            avd_root: None,
         }, cancelled);
     }
     let token = match settings.token.take() {
@@ -81,6 +82,7 @@ fn run() -> ExitCode {
         avd_name: settings.avd_name,
         grpc_port: settings.grpc_port,
         headless: true,
+        avd_root: None,
     }) {
         Ok(emulator) => Arc::new(emulator),
         Err(_) => { eprintln!("Не удалось создать контроллер Android Emulator."); return ExitCode::from(1); }

@@ -47,6 +47,9 @@ const MAX_AVD_COUNT: usize = 1024;
 pub struct EmulatorConfig {
     pub emulator_path: PathBuf,
     pub avd_name: String,
+    /// An explicitly selected persistent AVD directory, e.g. the app-owned
+    /// LocalAppData/LAP-auto/avd. None uses the SDK's normal default location.
+    pub avd_root: Option<PathBuf>,
     /// Expected discovered gRPC port, or zero to accept the private auto port.
     /// This does NOT control the host listener or enable an unauthenticated port.
     pub grpc_port: u16,
@@ -169,13 +172,51 @@ fn remove_sensitive_env(command: &mut Command) {
     }
 }
 
-fn avd_list_command(executable: &Path) -> Command {
+fn ordinary_metadata(path: &Path) -> Option<fs::Metadata> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() { return None; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 { return None; } // reparse points, incl. junctions
+    }
+    Some(md)
+}
+
+fn resolve_avd_root(root: Option<&Path>) -> Result<Option<PathBuf>, ControlError> {
+    root.map(|root| {
+        if !root.is_absolute() || !ordinary_metadata(root).is_some_and(|md| md.is_dir()) {
+            return Err(err("An existing absolute AVD directory is required."));
+        }
+        fs::canonicalize(root).map_err(|_| err("Could not resolve the selected AVD directory."))
+    }).transpose()
+}
+
+fn avd_in_root(root: &Path, name: &str) -> bool {
+    if !valid_avd(name) { return false; }
+    let registration = root.join(format!("{name}.ini"));
+    if !ordinary_metadata(&registration).is_some_and(|md| md.is_file() && md.len() <= MAX_REGISTRATION) { return false; }
+    let Ok(file) = fs::File::open(registration) else { return false };
+    let mut text = String::new();
+    if file.take(MAX_REGISTRATION + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MAX_REGISTRATION { return false; }
+    let mut paths = text.lines().filter_map(|line| line.split_once('='))
+        .filter(|(key,_)| key.trim() == "path").map(|(_,value)| PathBuf::from(value.trim()));
+    let Some(path) = paths.next() else { return false };
+    if paths.next().is_some() || !path.is_absolute() || !ordinary_metadata(&path).is_some_and(|md| md.is_dir()) { return false; }
+    let Ok(path) = fs::canonicalize(path) else { return false };
+    // Refuse the SDK's fallback to an unrelated default AVD with the same
+    // name if our explicit directory is absent, incomplete or redirects.
+    path != root && path.starts_with(root) && ordinary_metadata(&path.join("config.ini")).is_some_and(|md| md.is_file())
+}
+
+fn avd_list_command(executable: &Path, avd_root: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
     // Official SDK read-only listing, which does not boot any AVD:
     // https://developer.android.com/studio/run/emulator-commandline
     command.arg("-list-avds")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     remove_sensitive_env(&mut command);
+    if let Some(root) = avd_root { command.env("ANDROID_AVD_HOME", root); }
     command
 }
 
@@ -197,14 +238,21 @@ fn parse_avd_list(bytes: &[u8]) -> Result<Vec<String>, ControlError> {
 /// synchronous, bounded local operation; no network, ADB, or guest data.
 /// Run it off the GUI thread to keep the interface responsive.
 pub fn list_avds(emulator_path: &Path) -> Result<Vec<String>, ControlError> {
+    list_avds_in(emulator_path, None)
+}
+
+/// Listing restricted to an explicitly selected persistent AVD directory.
+/// The environment override is child-only; no process-global changes.
+pub fn list_avds_in(emulator_path: &Path, avd_root: Option<&Path>) -> Result<Vec<String>, ControlError> {
     let executable = resolve_executable(emulator_path)?;
+    let avd_root = resolve_avd_root(avd_root)?;
     // A separate runtime also permits calls from an existing Tokio runtime.
     thread::Builder::new().name("lap-avd-list".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_| err("Could not create the SDK listing worker."))?;
         runtime.block_on(async move {
             use tokio::io::AsyncReadExt;
-            let mut command = tokio::process::Command::from(avd_list_command(&executable));
+            let mut command = tokio::process::Command::from(avd_list_command(&executable, avd_root.as_deref()));
             command.kill_on_drop(true);
             let mut child = command.spawn().map_err(|_| err("Could not start SDK AVD listing."))?;
             let mut stdout = child.stdout.take().ok_or_else(|| err("Could not read SDK AVD listing."))?
@@ -217,14 +265,16 @@ pub fn list_avds(emulator_path: &Path) -> Result<Vec<String>, ControlError> {
                 if bytes.len() > MAX_AVD_LIST { return Err(err("SDK AVD list exceeded the output limit.")); }
                 let status = child.wait().await.map_err(|_| err("Could not check SDK AVD listing."))?;
                 if !status.success() { return Err(err("SDK AVD listing failed.")); }
-                parse_avd_list(&bytes)
+                let mut names = parse_avd_list(&bytes)?;
+                if let Some(root) = avd_root.as_deref() { names.retain(|name| avd_in_root(root, name)); }
+                Ok(names)
             }).await.map_err(|_| err("SDK AVD listing timed out."))?
         })
     }).map_err(|_| err("Could not start the SDK listing worker."))?
         .join().map_err(|_| err("The SDK listing worker failed."))?
 }
 
-fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path) -> Command {
+fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path, avd_root: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
     command.args(["-avd", config.avd_name.as_str(), "-grpc-use-token", "-grpc-use-jwt"]);
     // Do NOT pass -grpc: AOSP qemu-setup.cpp switches to [::] if specified.
@@ -235,6 +285,7 @@ fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path
     command.env("ANDROID_EMULATOR_DISCOVERY_DIR", discovery)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     remove_sensitive_env(&mut command);
+    if let Some(root) = avd_root { command.env("ANDROID_AVD_HOME", root); }
     command
 }
 
@@ -490,7 +541,8 @@ impl Drop for Owned {
 
 impl ManagedEmulator {
     pub fn new(config: EmulatorConfig) -> Result<Self, ControlError> {
-        if config.emulator_path.as_os_str().is_empty() || !valid_avd(&config.avd_name) {
+        if config.emulator_path.as_os_str().is_empty() || !valid_avd(&config.avd_name)
+            || config.avd_root.as_ref().is_some_and(|root| !root.is_absolute()) {
             return Err(err("An existing SDK emulator path and valid AVD name are required."));
         }
         // Construction does not inspect the host or execute the emulator.
@@ -528,9 +580,13 @@ impl Control for ManagedEmulator {
             *state = None;
         }
         let executable = resolve_executable(&self.config.emulator_path)?;
+        let avd_root = resolve_avd_root(self.config.avd_root.as_deref())?;
+        if avd_root.as_deref().is_some_and(|root| !avd_in_root(root, &self.config.avd_name)) {
+            return Err(err("The selected AVD is not registered in the configured AVD directory."));
+        }
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
-        let mut command = emulator_command(&self.config, &executable, &root);
+        let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
         // command-group 5.0.1 exposes this builder flag for Windows job
         // objects. Unix uses a fresh process group; Owned::drop handles it.
         #[cfg(windows)]
@@ -599,7 +655,7 @@ impl Control for ManagedEmulator {
 mod tests {
     use super::*;
 
-    fn config() -> EmulatorConfig { EmulatorConfig { emulator_path: PathBuf::from("unused"), avd_name: "Pixel_8".into(), grpc_port: 0, headless: true } }
+    fn config() -> EmulatorConfig { EmulatorConfig { emulator_path: PathBuf::from("unused"), avd_name: "Pixel_8".into(), avd_root: None, grpc_port: 0, headless: true } }
     fn registration(root: &Path) -> String {
         format!("avd.id=Pixel_8\ngrpc.port=8554\ngrpc.jwks={}\ngrpc.token=FAKE_ONLY_0123456789012345\n", root.join("jwks").display())
     }
@@ -614,7 +670,7 @@ mod tests {
 
     #[test]
     fn avd_listing_uses_only_official_flag_and_validates_output() {
-        let command = avd_list_command(Path::new("sdk-emulator"));
+        let command = avd_list_command(Path::new("sdk-emulator"), None);
         assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("-list-avds")]);
         assert_eq!(parse_avd_list(b"Pixel_8\r\nPixel-9.API35\n").unwrap(), ["Pixel_8", "Pixel-9.API35"]);
         assert!(parse_avd_list(b"").unwrap().is_empty());
@@ -656,6 +712,28 @@ mod tests {
     }
 
     #[test]
+    fn explicit_avd_root_is_child_only_and_cannot_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = resolve_avd_root(Some(temp.path())).unwrap().unwrap();
+        let mut c = config(); c.avd_root = Some(root.clone());
+        assert!(!avd_in_root(&root, &c.avd_name));
+        let dir = root.join("Pixel_8.avd"); fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.ini"), "fixture=only\n").unwrap();
+        fs::write(root.join("Pixel_8.ini"), format!("path={}\n",dir.display())).unwrap();
+        assert!(avd_in_root(&root, &c.avd_name));
+        let launch = emulator_command(&c, Path::new("emulator"), Path::new("private"), Some(&root));
+        let listing = avd_list_command(Path::new("emulator"), Some(&root));
+        for command in [launch, listing] {
+            assert_eq!(command.get_envs().find(|(k,_)| *k == "ANDROID_AVD_HOME").and_then(|(_,v)| v), Some(root.as_os_str()));
+        }
+        fs::write(root.join("Pixel_8.ini"), format!("path={}\npath={}\n",dir.display(),dir.display())).unwrap();
+        assert!(!avd_in_root(&root, &c.avd_name));
+        fs::write(root.join("Pixel_8.ini"), format!("path={}\n",root.display())).unwrap();
+        assert!(!avd_in_root(&root, &c.avd_name));
+        assert!(resolve_avd_root(Some(Path::new("relative"))).is_err());
+    }
+
+    #[test]
     fn configuration_does_not_run_external_program() {
         let service = ManagedEmulator::new(config()).unwrap();
         assert_eq!(service.status().unwrap(), "stopped");
@@ -669,7 +747,7 @@ mod tests {
     #[test]
     fn command_never_binds_explicit_grpc_or_wipes_avd() {
         let c = config();
-        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"));
+        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"), None);
         let args: Vec<_> = cmd.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-avd","Pixel_8","-grpc-use-token","-grpc-use-jwt","-no-window"]);
         assert!(!args.iter().any(|v| v == "-grpc" || v == "-wipe-data"));
@@ -678,7 +756,7 @@ mod tests {
         assert!(sensitive_env_name(OsStr::new("ALLOWED_USER_IDS")));
         assert!(!sensitive_env_name(OsStr::new("ANDROID_HOME")));
         let mut c = c; c.headless = false;
-        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"));
+        let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"), None);
         assert!(!cmd.get_args().any(|v| v == "-no-window"));
     }
 

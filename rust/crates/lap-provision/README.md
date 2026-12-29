@@ -4,7 +4,7 @@ Provisioning is implemented as a blocking Rust worker, not a bundled Android
 emulator or system image. `detect` is read-only and reuses an eligible existing
 SDK with a uniquely identified Google Play AVD, without starting it. `provision`
 installs only into `%LOCALAPPDATA%/LAP-auto` when the user explicitly chooses
-setup and reviews the applicable terms. The desktop wizard integration follows.
+setup and reviews the applicable terms. The portrait desktop wizard now calls this worker.
 
 - Google official command-line tools build 15859902, pinned archive SHA-256
   `90ae805d20434428bffcb699c290860f19bb5f66a67e6b330067e3de801fb04a` (official

@@ -2,10 +2,15 @@
 //! emulator work run off the UI thread; there is no automatic screen capture.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod design;
+
+use design::{Icon, Tab};
 use eframe::egui;
-use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, Control, ControlError, ControlKey, Frame};
-use lap_emulator::{list_avds, EmulatorConfig, ManagedEmulator};
+use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
 use lap_planner::LocalPlanner;
+use lap_provision::{detect, provision, ProvisionConfig, ProvisionEvent, ProvisionPlan, ProvisionedRuntime};
+use lap_tracker::TrackerExtension;
 use std::{
     path::PathBuf,
     sync::{
@@ -86,12 +91,13 @@ struct LaunchSettings {
     avd: String,
     grpc_port: u16,
     headless: bool,
+    avd_root: Option<PathBuf>,
 }
 impl LaunchSettings {
     fn config(&self) -> EmulatorConfig {
         EmulatorConfig {
             emulator_path: self.path.clone(), avd_name: self.avd.clone(),
-            grpc_port: self.grpc_port, headless: self.headless,
+            grpc_port: self.grpc_port, headless: self.headless, avd_root: self.avd_root.clone(),
         }
     }
 }
@@ -131,7 +137,9 @@ impl PreviewPixels {
 
 enum Work {
     Reconfigure(LaunchSettings),
-    ListAvds(PathBuf),
+    ListAvds(PathBuf, Option<PathBuf>),
+    DetectSetup,
+    Provision { approved: bool, stop: Arc<AtomicBool> },
     Stop,
     Status,
     Barrier(u64),
@@ -146,7 +154,10 @@ enum PairingOutcome { Found(i64), NoMatch, Failed }
 
 enum Event {
     Runtime(Option<RuntimeInfo>, bool),
-    Avds(PathBuf, Result<Vec<String>, ControlError>),
+    Avds(PathBuf, Option<PathBuf>, Result<Vec<String>, ControlError>),
+    SetupDetected(Result<ProvisionPlan, ()>),
+    ProvisionProgress(ProvisionEvent),
+    ProvisionFinished(Result<ProvisionedRuntime, ()>),
     Status(String),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
@@ -175,13 +186,28 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>)
     let mut runtime: Option<RuntimeInfo> = None;
     while let Ok(work) = rx.recv() {
         match work {
-            Work::ListAvds(path) => {
+            Work::DetectSetup => {
+                let result = if runtime.is_none() && privacy.mode() == IDLE {
+                    ProvisionConfig::managed().and_then(|cfg| detect(&cfg)).map_err(|_| ())
+                } else { Err(()) };
+                let _ = tx.send(Event::SetupDetected(result));
+            }
+            Work::Provision { approved, stop } => {
+                let result = if approved && runtime.is_none() && privacy.mode() == IDLE && !stop.load(Ordering::Acquire) {
+                    ProvisionConfig::managed().and_then(|mut cfg| {
+                        cfg.review_licenses = true;
+                        provision(&cfg, stop.as_ref(), |event| { let _ = tx.send(Event::ProvisionProgress(event)); })
+                    }).map_err(|_| ())
+                } else { Err(()) };
+                let _ = tx.send(Event::ProvisionFinished(result));
+            }
+            Work::ListAvds(path, root) => {
                 // The explicit local probe never touches a running Android
                 // session or starts Telegram.
                 let result = if runtime.is_none() && privacy.mode() == IDLE {
-                    list_avds(&path)
+                    list_avds_in(&path, root.as_deref())
                 } else { Err(ControlError::new("Stop the runtime before AVD discovery.")) };
-                let _ = tx.send(Event::Avds(path, result));
+                let _ = tx.send(Event::Avds(path, root, result));
             }
             Work::Reconfigure(settings) => {
                 // Frontend only sends this after the Telegram worker exits. A
@@ -266,18 +292,31 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupState { Unknown, Checking, NeedInstall, Installing, Ready, Failed }
+
 #[derive(PartialEq, Eq)]
 enum BotState { Stopped, Running, Stopping }
 enum Pending { Configure(LaunchSettings), Stop, Preview }
 struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 
 struct LapApp {
+    tab: Tab,
+    setup: SetupState,
+    setup_message: String,
+    setup_stage: String,
+    java_found: bool,
+    license_review: bool,
+    provision_stop: Option<Arc<AtomicBool>>,
+    avd_root: Option<PathBuf>,
     emulator_path: String,
     avd_name: String,
     avd_choices: Vec<String>,
     grpc_port: String,
     token: String,
     allowed: String,
+    tracker_enabled: bool,
+    tracker_key: String,
     runtime: Option<RuntimeInfo>,
     privacy: Arc<Privacy>,
     worker: Sender<Work>,
@@ -315,8 +354,12 @@ impl LapApp {
         let worker_privacy = Arc::clone(&privacy);
         let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy));
         Self {
+            tab: Tab::Overview, setup: SetupState::Unknown,
+            setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
+            setup_stage: String::new(), java_found: false, license_review: false,
+            provision_stop: None, avd_root: None,
             emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
-            token: String::new(), allowed: String::new(), runtime: None, privacy, worker,
+            token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
             pairing_stop: None, pairing_command: None, pairing_id: None,
             planner: Arc::new(LocalPlanner::default()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
@@ -346,7 +389,43 @@ impl LapApp {
         self.avd_choices.clear();
         self.busy = true;
         self.status = "Получаем список AVD из выбранного SDK…".into();
-        self.post(Work::ListAvds(path));
+        self.post(Work::ListAvds(path,self.avd_root.clone()));
+    }
+    fn detect_setup(&mut self) {
+        if self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE { return; }
+        self.setup = SetupState::Checking;
+        self.setup_message = "Проверяем имеющийся SDK, AVD и Java на компьютере…".into();
+        self.busy = true;
+        if !self.post(Work::DetectSetup) { self.setup = SetupState::Failed; }
+    }
+    fn start_provision(&mut self) {
+        if !self.license_review || self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE
+            || self.provision_stop.is_some() || !matches!(self.setup, SetupState::NeedInstall | SetupState::Failed) { return; }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.provision_stop = Some(stop.clone());
+        self.setup = SetupState::Installing;
+        self.setup_stage = "Подготовка".into();
+        self.setup_message = "Запускаем подготовку официального Android SDK. При запросе лицензий проверьте и подтвердите их в официальной консоли.".into();
+        self.busy = true;
+        if !self.post(Work::Provision { approved: true, stop }) {
+            self.provision_stop = None; self.setup = SetupState::Failed;
+        }
+    }
+    fn cancel_provision(&mut self) {
+        if let Some(stop)=&self.provision_stop {
+            stop.store(true, Ordering::SeqCst);
+            self.setup_message = "Отмена запрошена; ждём завершения операции SDK…".into();
+        }
+    }
+    fn accept_provisioned_runtime(&mut self, runtime: ProvisionedRuntime) {
+        self.emulator_path = runtime.emulator_path.to_string_lossy().into_owned();
+        self.avd_name = runtime.avd_name;
+        self.avd_root = runtime.avd_root;
+        self.avd_choices.clear();
+        self.grpc_port = "0".into();
+        self.setup = SetupState::Ready;
+        self.setup_message = "Android SDK и существующий AVD найдены. Готово к отдельному ручному запуску.".into();
+        self.license_review = false;
     }
     fn launch_settings(&self, headless: bool) -> Option<LaunchSettings> {
         if let Some(runtime) = &self.runtime {
@@ -358,7 +437,7 @@ impl LapApp {
         let avd = self.avd_name.trim();
         let grpc_port = self.grpc_port.trim().parse::<u16>().ok()?;
         if path.is_empty() || avd.is_empty() { return None; }
-        Some(LaunchSettings { path: PathBuf::from(path), avd: avd.into(), grpc_port, headless })
+        Some(LaunchSettings { path: PathBuf::from(path), avd: avd.into(), grpc_port, headless, avd_root: self.avd_root.clone() })
     }
     fn transition(&mut self, pending: Pending) {
         self.privacy.set(TRANSITION);
@@ -398,6 +477,12 @@ impl LapApp {
             self.status = "Укажите разрешённые числовые Telegram ID.".into(); return;
         };
         if ids.is_empty() { self.status = "Список разрешённых ID не может быть пуст.".into(); return; }
+        let tracker = if self.tracker_enabled {
+            match TrackerExtension::new(self.tracker_key.trim()) {
+                Ok(tracker) => tracker,
+                Err(_) => { self.status = "Неверная локальная настройка ключа стороннего Tracker. Отключите его или исправьте ключ.".into(); return; }
+            }
+        } else { TrackerExtension::disabled() };
         let config = BotConfig { token: self.token.trim().into(), allowed_user_ids: ids };
         let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: Arc::clone(&runtime.control), privacy: Arc::clone(&self.privacy) });
         let stop = Arc::new(AtomicBool::new(false));
@@ -406,9 +491,10 @@ impl LapApp {
         self.privacy.set(REMOTE);
         self.status = "Запущен поток Telegram; фактическое соединение проверяется фоновым опросом.".into();
         let tx = self.tx.clone();
-        let planner = self.planner.clone();
+        let modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), Arc::new(tracker)];
+        let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
-            let ok = run_bot_with_extension(config, control, stop, planner).is_ok();
+            let ok = run_bot_with_extension(config, control, stop, extensions).is_ok();
             let _ = tx.send(Event::BotStopped(ok));
         });
     }
@@ -467,9 +553,49 @@ impl LapApp {
                         "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
                     } else { "Эмулятор остановлен." }.into();
                 }
-                Event::Avds(path, result) => {
+                Event::SetupDetected(result) => {
                     self.busy = false;
-                    if path != PathBuf::from(self.emulator_path.trim()) {
+                    match result {
+                        Ok(plan) => {
+                            self.java_found = plan.java_home.is_some();
+                            if let Some(runtime) = plan.existing_runtime { self.accept_provisioned_runtime(runtime); }
+                            else {
+                                self.setup = SetupState::NeedInstall;
+                                self.setup_message = if self.java_found { "Готовый AVD не найден. Можно подготовить управляемую среду Android." }
+                                    else { "Готовый AVD и Java 17+ не найдены. Установщик подготовит приложение с официальным Corretto OpenJDK 17 локально при необходимости." }.into();
+                            }
+                        }
+                        Err(()) => {
+                            self.setup = SetupState::Failed;
+                            self.setup_message = "Автоматическая проверка не завершилась. Повторите поиск или откройте ручные настройки SDK.".into();
+                        }
+                    }
+                }
+                Event::ProvisionProgress(event) => {
+                    if self.provision_stop.as_ref().is_some_and(|stop| !stop.load(Ordering::Acquire)) {
+                        self.setup_stage = safe_status(event.stage.to_owned());
+                        self.setup_message = safe_status(event.message);
+                    }
+                }
+                Event::ProvisionFinished(result) => {
+                    let cancelled = self.provision_stop.take().is_some_and(|stop| stop.load(Ordering::Acquire));
+                    self.busy = false;
+                    if cancelled {
+                        self.setup = SetupState::Unknown;
+                        self.setup_message = "Установка остановлена или достигла завершения до отмены. Повторите проверку, чтобы узнать фактическое состояние.".into();
+                    } else {
+                        match result {
+                            Ok(runtime) => self.accept_provisioned_runtime(runtime),
+                            Err(()) => {
+                                self.setup = SetupState::Failed;
+                                self.setup_message = "Подготовка Android не подтверждена. Проверьте свободное место, виртуализацию, интернет и официальные лицензии; затем повторите.".into();
+                            }
+                        }
+                    }
+                }
+                Event::Avds(path, root, result) => {
+                    self.busy = false;
+                    if path != PathBuf::from(self.emulator_path.trim()) || root != self.avd_root {
                         self.avd_choices.clear();
                         self.status = "Путь SDK изменён. Обновите список AVD.".into();
                         continue;
@@ -568,8 +694,8 @@ impl LapApp {
 impl Drop for LapApp {
     fn drop(&mut self) {
         self.privacy.set(IDLE); self.stop_bot_flag();
-        self.cancel_pairing();
-        self.clear_preview(); self.token.clear();
+        self.cancel_pairing(); self.cancel_provision();
+        self.clear_preview(); self.token.clear(); self.tracker_key.clear();
         let _ = self.worker.send(Work::Shutdown);
         if let Some(join) = self.worker_join.take() { let _ = join.join(); }
     }
@@ -581,145 +707,314 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
     (x,y)
 }
 
-impl eframe::App for LapApp {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.drain_events(ctx);
-        ctx.request_repaint_after(Duration::from_millis(150));
-        egui::TopBottomPanel::top("title").show(ctx, |ui| {
-            ui.heading("LAP-auto · Android / Telegram");
-            ui.label(&self.status);
-        });
-        egui::SidePanel::left("settings").resizable(true).default_width(345.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Android Emulator");
-                ui.add_enabled_ui(self.runtime.is_none() && !self.busy, |ui| {
-                    ui.label("Путь к emulator.exe из Android SDK");
-                    if ui.text_edit_singleline(&mut self.emulator_path).changed() { self.avd_choices.clear(); }
-                    if ui.add_enabled(!self.emulator_path.trim().is_empty(), egui::Button::new("Найти AVD через Android SDK")).clicked() {
-                        self.discover_avds();
-                    }
-                    ui.label("Имя существующего AVD");
-                    if !self.avd_choices.is_empty() {
-                        egui::ComboBox::from_id_salt("avd-choice")
-                            .selected_text(if self.avd_name.is_empty() { "Выберите AVD" } else { self.avd_name.as_str() })
-                            .show_ui(ui, |ui| {
-                                for name in &self.avd_choices {
-                                    ui.selectable_value(&mut self.avd_name, name.clone(), name.as_str());
-                                }
-                            });
-                    }
-                    ui.text_edit_singleline(&mut self.avd_name);
-                    ui.label("Если список пуст, создайте AVD в Android Studio → Device Manager. Для Google-входа выберите официальный Google Play system image.");
-                    ui.hyperlink_to("Официальная инструкция по AVD", "https://developer.android.com/studio/run/managing-avds");
-                    ui.label("Ожидаемый локальный gRPC-порт (0 — авто)");
-                    ui.text_edit_singleline(&mut self.grpc_port);
-                });
-                let visible = self.runtime.as_ref().is_some_and(|r| !r.settings.headless);
-                if ui.add_enabled(!self.busy && (self.runtime.is_none() || visible), egui::Button::new(
-                    if visible { "Вход завершён — закрыть видимое окно и запустить скрыто" } else { "Запустить скрытый эмулятор" }
-                )).clicked() {
-                    if let Some(settings) = self.launch_settings(true) { self.transition(Pending::Configure(settings)); }
-                    else { self.status = "Заполните путь, AVD и порт (0–65535).".into(); }
-                }
-                if ui.add_enabled(!self.busy && !visible, egui::Button::new("Вход Google · видимое окно Android")).clicked() {
-                    if let Some(settings) = self.launch_settings(false) { self.transition(Pending::Configure(settings)); }
-                    else { self.status = "Заполните путь, AVD и порт (0–65535).".into(); }
-                }
-                ui.label("Вводите логин/пароль/коды только в официальном видимом Android UI. В режиме входа кадры отключены. Смена режима перезапускает тот же AVD без очистки данных.");
-                if ui.add_enabled(!self.busy && self.runtime.is_some(), egui::Button::new("Остановить эмулятор")).clicked() { self.transition(Pending::Stop); }
-                if ui.add_enabled(!self.busy, egui::Button::new("Проверить состояние")).clicked() { self.post(Work::Status); }
-                ui.separator();
-                ui.heading("Telegram");
-                ui.add_enabled_ui(self.bot_state == BotState::Stopped && !self.busy, |ui| {
-                    ui.label("Токен отдельного бота (не сохраняется на диск)");
-                    if ui.add(egui::TextEdit::singleline(&mut self.token).password(true)).changed() {
-                        self.pairing_id = None;
-                    }
-                    ui.label("Разрешённые числовые user ID через запятую");
-                    ui.text_edit_singleline(&mut self.allowed);
-                });
-                let can_pair = !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
-                    && self.pairing_stop.is_none();
-                if ui.add_enabled(can_pair, egui::Button::new("Узнать свой Telegram ID локально")).clicked() {
-                    self.start_pairing();
-                }
-                if let Some(command) = &self.pairing_command {
-                    ui.label("В личном чате с ботом отправьте точную одноразовую команду:");
-                    ui.monospace(command.as_str());
-                    if ui.button("Копировать команду").clicked() { ui.ctx().copy_text(command.clone()); }
-                }
-                if let Some(stop) = &self.pairing_stop {
-                    if ui.add_enabled(!stop.load(Ordering::SeqCst), egui::Button::new("Отменить проверку ID")).clicked() {
-                        self.cancel_pairing();
-                    }
-                }
-                if let Some(id) = self.pairing_id {
-                    ui.monospace(format!("{id}"));
-                    ui.label("Проверьте ID и вставьте вручную в поле разрешённых ID. Доступ пока не выдан.");
-                    if ui.button("Копировать только ID").clicked() { ui.ctx().copy_text(id.to_string()); }
-                    if ui.button("Скрыть ID").clicked() { self.pairing_id = None; }
-                }
-                ui.label(match self.bot_state { BotState::Stopped => "Статус: остановлен", BotState::Running => "Статус: поток запущен", BotState::Stopping => "Статус: останавливается…" });
-                let can_start = !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
-                    && self.runtime.as_ref().is_some_and(|r| r.settings.headless && r.ready);
-                if ui.add_enabled(can_start, egui::Button::new("Запустить Telegram-бота")).clicked() { self.start_bot(); }
-                if ui.add_enabled(self.bot_state == BotState::Running, egui::Button::new("Остановить Telegram-бота")).clicked() {
-                    self.privacy.set(IDLE); self.stop_bot_flag(); self.status = "Останавливаем Telegram…".into();
-                }
-                ui.label("Только ручные команды от разрешённых ID в личном чате. Локальный вход и просмотр требуют остановки Telegram. Планировщик: /plan; данные только в памяти текущего запуска.");
+impl LapApp {
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.tab == Tab::Device && tab != Tab::Device && self.privacy.mode() == PREVIEW { self.close_preview(); }
+        self.tab = tab;
+    }
+    fn can_start_bot(&self) -> bool {
+        !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
+            && self.runtime.as_ref().is_some_and(|r| r.settings.headless && r.ready)
+    }
+    fn request_launch(&mut self, headless: bool) {
+        if self.busy { return; }
+        if let Some(settings) = self.launch_settings(headless) { self.transition(Pending::Configure(settings)); }
+        else { self.status = "Укажите путь SDK, имя AVD и порт (0–65535).".into(); }
+    }
+    fn header(&self, ui:&mut egui::Ui) {
+        ui.horizontal(|ui| {
+            design::logo(ui);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("LAP-auto").size(21.0).strong().color(design::TEXT));
+                ui.label(egui::RichText::new("ANDROID CONTROL").size(10.5).strong().color(design::MUTED));
             });
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Локальный экран");
-            if self.privacy.mode() == LOGIN {
-                ui.label("Режим входа: снимки отключены. Используйте родное окно Android; закройте экраны учётной записи перед скрытым запуском.");
-                return;
-            }
-            if self.privacy.mode() != PREVIEW {
-                let allowed = !self.busy && self.runtime.as_ref().is_some_and(|r| r.ready && r.settings.headless);
-                if ui.add_enabled(allowed, egui::Button::new("Открыть локальный просмотр (остановит Telegram)")).clicked() {
-                    self.transition(Pending::Preview);
-                }
-                ui.label("Кадры не запрашиваются автоматически и не отправляются из локального просмотра.");
-                return;
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Закрыть просмотр").clicked() { self.close_preview(); }
-                if ui.add_enabled(!self.preview_busy, egui::Button::new("Обновить кадр")).clicked() { self.request_frame(); }
-                let epoch = self.privacy.epoch();
-                if ui.add_enabled(!self.preview_busy, egui::Button::new("Назад")).clicked() { self.local_action(Work::Key(epoch, ControlKey::Back)); }
-                if ui.add_enabled(!self.preview_busy, egui::Button::new("Домой")).clicked() { self.local_action(Work::Key(epoch, ControlKey::Home)); }
-            });
-            if let Some(frame) = self.display.as_ref() {
-                let (width,height,texture) = (frame.width, frame.height, frame.texture.clone());
-                ui.label(format!("{} × {} px · клик = tap, перетаскивание = один swipe", width,height));
-                let available = ui.available_size();
-                let scale = (available.x / width as f32).min(available.y / height as f32).min(1.0).max(0.01);
-                let display_size = egui::vec2(width as f32 * scale, height as f32 * scale);
-                let response = ui.add(egui::Image::new((texture.id(), display_size)).sense(egui::Sense::click_and_drag()));
-                let epoch = self.privacy.epoch();
-                if response.drag_started() {
-                    self.drag_start = ui.input(|input| input.pointer.press_origin())
-                        .or_else(|| response.interact_pointer_pos())
-                        .filter(|pos| response.rect.contains(*pos))
-                        .map(|pos| pixel_at(response.rect, pos,width,height));
-                }
-                if response.drag_stopped() {
-                    let start = self.drag_start.take();
-                    let end = response.interact_pointer_pos().or_else(|| ui.input(|input| input.pointer.latest_pos()))
-                        .map(|pos| pixel_at(response.rect, pos,width,height));
-                    if let (Some((x1,y1)), Some((x2,y2))) = (start,end) {
-                        if (x1,y1) != (x2,y2) { self.local_action(Work::Swipe(epoch,x1,y1,x2,y2)); }
-                    }
-                } else if response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos().filter(|p| response.rect.contains(*p)) {
-                        let (x,y) = pixel_at(response.rect,pos,width,height);
-                        self.local_action(Work::Tap(epoch,x,y));
-                    }
-                }
-            } else { ui.label("Кадр не загружен. Снимок будет сделан только по вашему запросу."); }
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            let (device,color)=match self.runtime.as_ref() {
+                Some(r) if !r.ready => ("AVD · проверить",design::WARN),
+                Some(r) if !r.settings.headless => ("AVD · вход",design::WARN),
+                Some(_) => ("AVD · скрытый",design::ACCENT),
+                None => ("AVD · нет сеанса",design::MUTED),
+            };
+            design::badge(ui,device,color);
+            let (bot,color)=match self.bot_state {
+                BotState::Running=>("TG · поток",design::ACCENT),
+                BotState::Stopping=>("TG · остановка",design::WARN),
+                BotState::Stopped=>("TG · выкл",design::MUTED),
+            };
+            design::badge(ui,bot,color);
         });
     }
+    fn status_card(&self,ui:&mut egui::Ui) {
+        design::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.busy || self.preview_busy || self.bot_state==BotState::Stopping { ui.spinner(); }
+                ui.label(egui::RichText::new("Состояние").size(12.0).strong().color(design::MUTED));
+            });
+            ui.label(egui::RichText::new(&self.status).size(12.5).color(design::TEXT));
+        });
+    }
+    fn manual_sdk(&mut self, ui:&mut egui::Ui) {
+        let editable=self.runtime.is_none()&&!self.busy;
+        ui.add_enabled_ui(editable, |ui| {
+            design::muted(ui,"Путь к emulator.exe из Android SDK");
+            if ui.add(egui::TextEdit::singleline(&mut self.emulator_path).desired_width(ui.available_width()).hint_text("Путь Android SDK")).changed() {
+                self.avd_choices.clear(); self.avd_root=None; self.setup=SetupState::Unknown;
+            }
+            if self.avd_root.is_some() {
+                design::muted(ui,"Выбрана локальная управляемая папка AVD. Поиск выполняется именно в ней.");
+                if design::action(ui,"Стандартная папка AVD",Icon::Close,false,true).clicked() {
+                    self.avd_root=None;self.avd_choices.clear();self.setup=SetupState::Unknown;
+                }
+            }
+            if design::action(ui,"Найти AVD",Icon::Search,false,!self.emulator_path.trim().is_empty()).clicked() { self.discover_avds(); }
+            design::muted(ui,"Имя существующего AVD");
+            if !self.avd_choices.is_empty() {
+                egui::ComboBox::from_id_salt("portrait-avd-choice").width(ui.available_width())
+                    .selected_text(if self.avd_name.is_empty(){"Выберите AVD"}else{self.avd_name.as_str()})
+                    .show_ui(ui, |ui| {
+                        for name in &self.avd_choices {
+                            if ui.selectable_value(&mut self.avd_name,name.clone(),name.as_str()).changed() { self.setup=SetupState::Unknown; }
+                        }
+                    });
+            }
+            if ui.add(egui::TextEdit::singleline(&mut self.avd_name).desired_width(ui.available_width()).hint_text("Имя AVD")).changed() {
+                self.setup=SetupState::Unknown;
+            }
+            design::muted(ui,"Ожидаемый локальный gRPC-порт · 0 = авто");
+            ui.add(egui::TextEdit::singleline(&mut self.grpc_port).desired_width(ui.available_width()));
+            ui.hyperlink_to("Документация Android Studio / AVD","https://developer.android.com/studio/run/managing-avds");
+        });
+        if self.runtime.is_none() {
+            let ready=self.launch_settings(true).is_some()&&!self.busy;
+            if design::action(ui,"Запустить выбранный AVD",Icon::Play,false,ready).clicked() {self.request_launch(true);}
+            if design::action(ui,"Видимый Google-вход",Icon::Shield,false,ready).clicked(){self.request_launch(false);}
+        }
+    }
+    fn overview_view(&mut self,ui:&mut egui::Ui) {
+        design::section(ui,"Управление Android","Подготовка, локальный экран и Telegram в одном окне.");
+        design::card(ui, |ui| {
+            design::title(ui,Icon::Download,"01 · Среда Android");
+            match self.setup {
+                SetupState::Unknown => {
+                    ui.label(egui::RichText::new("Начните с проверки SDK").size(18.0).strong());
+                    design::muted(ui,&self.setup_message);
+                    if design::action(ui,"Проверить окружение",Icon::Search,true,!self.busy&&self.runtime.is_none()).clicked(){ self.detect_setup(); }
+                }
+                SetupState::Checking => {
+                    ui.horizontal(|ui| {ui.spinner();ui.label("Проверка компьютера");});
+                    design::muted(ui,&self.setup_message);
+                }
+                SetupState::NeedInstall | SetupState::Failed => {
+                    ui.label(egui::RichText::new(if self.setup==SetupState::Failed{"Нужна проверка"}else{"Подготовить Android"}).size(18.0).strong());
+                    design::muted(ui,&self.setup_message);
+                    design::badge(ui,if self.java_found{"Java 17+ обнаружена"}else{"Java 17+ не подтверждена"},if self.java_found{design::ACCENT}else{design::WARN});
+                    if !self.java_found { design::muted(ui,"При необходимости будет загружен проверенный официальный Amazon Corretto OpenJDK 17 в папку LAP-auto (без глобальной установки)."); }
+                    ui.hyperlink_to("Условия лицензии Android SDK","https://developer.android.com/studio/#command-tools");
+                    if !self.java_found { ui.hyperlink_to("Об официальном Amazon Corretto OpenJDK","https://aws.amazon.com/corretto/"); }
+                    ui.add_enabled_ui(!self.busy,|ui| {
+                        ui.checkbox(&mut self.license_review,"Я прочитал и принимаю условия Android SDK, согласен на локальные загрузки. Дополнительные лицензии проверю в официальной консоли.");
+                    });
+                    design::muted(ui,"Возможны значительные загрузки SDK, образа Android и Corretto (~200 МБ). Может потребоваться включённая виртуализация; лицензии подтверждаются вручную.");
+                    if design::action(ui,"Установить Android SDK",Icon::Download,true,!self.busy&&self.license_review&&self.runtime.is_none()).clicked(){self.start_provision();}
+                    if design::action(ui,"Повторить проверку",Icon::Refresh,false,!self.busy&&self.runtime.is_none()).clicked(){self.detect_setup();}
+                }
+                SetupState::Installing => {
+                    ui.horizontal(|ui|{ui.spinner();ui.label(egui::RichText::new("SDK · установка").size(17.0).strong());});
+                    if !self.setup_stage.is_empty(){ui.label(egui::RichText::new(&self.setup_stage).color(design::ACCENT).size(13.0));}
+                    design::muted(ui,&self.setup_message);
+                    design::muted(ui,"Процент не показывается: ждём фактические этапы официального установщика.");
+                    let can_cancel=self.provision_stop.as_ref().is_some_and(|stop|!stop.load(Ordering::Acquire));
+                    if design::action(ui,"Отменить установку",Icon::Close,false,can_cancel).clicked(){self.cancel_provision();}
+                }
+                SetupState::Ready => {
+                    ui.horizontal(|ui| {design::badge(ui,"AVD найден",design::ACCENT);});
+                    ui.label(egui::RichText::new(if self.avd_name.is_empty(){"Android SDK"}else{self.avd_name.as_str()}).size(18.0).strong());
+                    design::muted(ui,&self.setup_message);
+                    if self.runtime.is_none() {
+                        if design::action(ui,"Запустить Android",Icon::Play,true,!self.busy&&self.launch_settings(true).is_some()).clicked(){self.request_launch(true);}
+                        if design::action(ui,"Войти в Google",Icon::Shield,false,!self.busy&&self.launch_settings(false).is_some()).clicked(){self.request_launch(false);}
+                    } else {
+                        if design::action(ui,"Перейти к экрану",Icon::Device,true,!self.busy).clicked(){self.switch_tab(Tab::Device);}
+                    }
+                }
+            }
+            ui.collapsing("Ручная настройка SDK",|ui|self.manual_sdk(ui));
+        });
+        if let Some(runtime)=self.runtime.as_ref() {
+            let visible=!runtime.settings.headless;
+            design::card(ui, |ui| {
+                design::title(ui,Icon::Shield,if visible{"Режим входа"}else{"02 · Сеанс Android"});
+                design::muted(ui,if visible{"Вводите логин и коды в официальном видимом Android. Снимки и Telegram отключены."}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
+                if visible {
+                    if design::action(ui,"Вход завершён · скрыть",Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
+                } else {
+                    if design::action(ui,"Открыть Google-вход",Icon::Shield,false,!self.busy).clicked(){self.request_launch(false);}
+                }
+                ui.horizontal(|ui| {
+                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(Work::Status);}
+                    if design::icon_button(ui,Icon::Stop,"Остановить эмулятор",!self.busy).clicked(){self.transition(Pending::Stop);}
+                    design::muted(ui,"Проверить / остановить");
+                });
+            });
+        }
+        design::card(ui, |ui| {
+            design::title(ui,Icon::Bot,"03 · Telegram");
+            design::muted(ui,"Отдельный бот, разрешённые user ID, ручные команды. Ключи остаются только в памяти.");
+            if design::action(ui,"Настроить Telegram",Icon::Arrow,true,true).clicked(){self.switch_tab(Tab::Settings);}
+        });
+        self.status_card(ui);
+    }
+    fn device_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
+        design::section(ui,"Локальный экран","Ручной просмотр · без автоматических снимков.");
+        if self.privacy.mode()==LOGIN {
+            design::card(ui, |ui| {
+                design::placeholder(ui,Icon::Shield,"Защищённый режим","Используйте официальное видимое окно Android для входа. Снимки и Telegram отключены.");
+                if design::action(ui,"Вход завершён · скрыть",Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
+                if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy&&self.runtime.is_some()).clicked(){self.transition(Pending::Stop);}
+            });
+            self.status_card(ui);return;
+        }
+        if self.privacy.mode()!=PREVIEW {
+            let ready=!self.busy&&self.runtime.as_ref().is_some_and(|r|r.ready&&r.settings.headless);
+            design::card(ui,|ui| {
+                design::placeholder(ui,Icon::Device,"Экран скрыт","Кадр появится только после ручного запроса. Для просмотра Telegram полностью остановится.");
+                if design::action(ui,"Открыть локальный экран",Icon::Eye,true,ready).clicked(){self.transition(Pending::Preview);}
+                if self.runtime.is_none() && design::action(ui,"Подготовить Android",Icon::Arrow,false,!self.busy).clicked(){self.switch_tab(Tab::Overview);}
+            });
+            if self.runtime.is_some(){design::card(ui,|ui|{
+                design::title(ui,Icon::Device,"Сеанс Android");
+                if design::action(ui,"Проверить состояние",Icon::Refresh,false,!self.busy).clicked(){self.post(Work::Status);}
+                if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy).clicked(){self.transition(Pending::Stop);}
+            });}
+            self.status_card(ui);return;
+        }
+        design::card(ui,|ui| {
+            ui.horizontal(|ui| {
+                design::badge(ui,"Приватный просмотр",design::ACCENT);
+                if self.preview_busy{ui.spinner();}
+            });
+            ui.horizontal(|ui| {
+                if design::icon_button(ui,Icon::Close,"Закрыть просмотр",true).clicked(){self.close_preview();}
+                if design::icon_button(ui,Icon::Refresh,"Обновить кадр",!self.preview_busy).clicked(){self.request_frame();}
+                let epoch=self.privacy.epoch();
+                if design::icon_button(ui,Icon::Back,"Назад",!self.preview_busy).clicked(){self.local_action(Work::Key(epoch,ControlKey::Back));}
+                if design::icon_button(ui,Icon::Home,"Домой",!self.preview_busy).clicked(){self.local_action(Work::Key(epoch,ControlKey::Home));}
+            });
+            design::muted(ui,"Скрыть · обновить · назад · домой");
+            if let Some(frame)=self.display.as_ref() {
+                let (width,height,texture)=(frame.width,frame.height,frame.texture.clone());
+                design::muted(ui,format!("{} × {} px · клик или свайп",width,height));
+                ui.vertical_centered(|ui| {
+                    let max_height=(ctx.screen_rect().height()-320.0).clamp(230.0,500.0);
+                    let scale=(ui.available_width()/width as f32).min(max_height/height as f32).min(1.0).max(0.01);
+                    let size=egui::vec2(width as f32*scale,height as f32*scale);
+                    let response=ui.add(egui::Image::new((texture.id(),size)).sense(egui::Sense::click_and_drag()));
+                    let epoch=self.privacy.epoch();
+                    if response.drag_started() {
+                        self.drag_start=ui.input(|input|input.pointer.press_origin()).or_else(||response.interact_pointer_pos())
+                            .filter(|pos|response.rect.contains(*pos)).map(|pos|pixel_at(response.rect,pos,width,height));
+                    }
+                    if response.drag_stopped() {
+                        let start=self.drag_start.take();
+                        let end=response.interact_pointer_pos().or_else(||ui.input(|input|input.pointer.latest_pos())).map(|pos|pixel_at(response.rect,pos,width,height));
+                        if let(Some((x1,y1)),Some((x2,y2)))=(start,end){if(x1,y1)!=(x2,y2){self.local_action(Work::Swipe(epoch,x1,y1,x2,y2));}}
+                    }else if response.clicked(){
+                        if let Some(pos)=response.interact_pointer_pos().filter(|pos|response.rect.contains(*pos)){
+                            let(x,y)=pixel_at(response.rect,pos,width,height);self.local_action(Work::Tap(epoch,x,y));
+                        }
+                    }
+                });
+                design::muted(ui,"Кадр статический: после действия обновите его вручную.");
+            }else if self.privacy.mode()==PREVIEW {
+                design::placeholder(ui,Icon::Eye,"Кадр не загружен","Обновление делает один локальный снимок, не передавая его в Telegram.");
+                if design::action(ui,"Обновить кадр",Icon::Refresh,true,!self.preview_busy).clicked(){self.request_frame();}
+            }
+        });
+        self.status_card(ui);
+    }
+    fn settings_view(&mut self,ui:&mut egui::Ui) {
+        design::section(ui,"Настройки","Управляйте доступом локально. Всё чувствительное остаётся в памяти.");
+        design::card(ui,|ui| {
+            design::title(ui,Icon::Bot,"Telegram-бот");
+            design::muted(ui,"Создайте отдельного бота через @BotFather. Не отправляйте токен в чат.");
+            ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
+                design::muted(ui,"Токен бота");
+                if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;}
+                design::muted(ui,"Разрешённые ID через запятую");
+                ui.add(egui::TextEdit::singleline(&mut self.allowed).hint_text("Числовые user ID").desired_width(ui.available_width()));
+            });
+            let can_pair=!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
+            if design::action(ui,"Узнать свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
+            if let Some(command)=&self.pairing_command {
+                design::muted(ui,"Отправьте одноразовую команду своему боту в личном чате:");
+                ui.label(egui::RichText::new(command.as_str()).monospace().size(11.5).color(design::ACCENT));
+                if design::action(ui,"Копировать команду",Icon::Copy,false,true).clicked(){ui.ctx().copy_text(command.clone());}
+            }
+            if let Some(stop)=&self.pairing_stop {
+                if design::action(ui,"Отменить проверку ID",Icon::Close,false,!stop.load(Ordering::SeqCst)).clicked(){self.cancel_pairing();}
+            }
+            if let Some(id)=self.pairing_id {
+                ui.label(egui::RichText::new(id.to_string()).monospace().size(20.0).color(design::ACCENT));
+                design::muted(ui,"Проверьте ID и вставьте вручную в поле разрешённых. Доступ не выдан автоматически.");
+                if design::action(ui,"Копировать ID",Icon::Copy,false,true).clicked(){ui.ctx().copy_text(id.to_string());}
+                if design::action(ui,"Скрыть ID",Icon::Close,false,true).clicked(){self.pairing_id=None;}
+            }
+            if self.bot_state==BotState::Running {
+                if design::action(ui,"Остановить Telegram",Icon::Stop,true,true).clicked(){self.privacy.set(IDLE);self.stop_bot_flag();self.status="Останавливаем Telegram…".into();}
+            } else {
+                if design::action(ui,"Запустить Telegram",Icon::Play,true,self.can_start_bot()).clicked(){self.start_bot();}
+                if self.bot_state==BotState::Stopping{design::muted(ui,"Дождитесь завершения фонового опроса.");}
+                else if !self.can_start_bot(){design::muted(ui,"Нужен готовый скрытый AVD, без просмотра или Google-входа.");}
+            }
+            design::muted(ui,"Команды только из личного чата разрешённых пользователей. Планировщик: /plan; данные в памяти текущего запуска.");
+        });
+        design::card(ui,|ui| {
+            design::title(ui,Icon::Link,"Tracker · дополнительно");
+            ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
+                if ui.checkbox(&mut self.tracker_enabled,"Разрешить read-only Tracker").changed()&&!self.tracker_enabled{self.tracker_key.clear();}
+                if self.tracker_enabled {
+                    design::muted(ui,"Локальный API-ключ стороннего сервиса");
+                    ui.add(egui::TextEdit::singleline(&mut self.tracker_key).password(true).hint_text("API-ключ").desired_width(ui.available_width()));
+                }
+            });
+            design::muted(ui,"По умолчанию выключено. При включении запросы /tracker используют стороннего поставщика и локальные ограничения частоты; данные могут запаздывать.");
+        });
+        design::card(ui,|ui| {
+            design::title(ui,Icon::Settings,"Android SDK / AVD");
+            ui.collapsing("Дополнительные параметры",|ui|self.manual_sdk(ui));
+            design::muted(ui,"Путь и токены не сохраняются на диск приложением. Управляемый SDK и AVD остаются в локальной директории пользователя.");
+        });
+        self.status_card(ui);
+        ui.vertical_centered(|ui| {design::muted(ui,format!("LAP-auto · v{} · Local first",env!("CARGO_PKG_VERSION")));});
+    }
+}
+
+impl LapApp {
+    fn render(&mut self,ctx:&egui::Context)->(f32,f32){
+        self.drain_events(ctx);
+        ctx.request_repaint_after(Duration::from_millis(150));
+        egui::TopBottomPanel::top("portrait-header").frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(14,11))).show(ctx,|ui|self.header(ui));
+        egui::TopBottomPanel::bottom("portrait-nav").exact_height(68.0)
+            .frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(10,6)))
+            .show(ctx,|ui|{
+                let width=((ui.available_width()-2.0*ui.spacing().item_spacing.x)/3.0).max(60.0);
+                ui.horizontal(|ui|{for tab in[Tab::Overview,Tab::Device,Tab::Settings]{
+                    if design::tab_item(ui,tab,self.tab,width).clicked(){self.switch_tab(tab);}
+                }});
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin::symmetric(14,12)))
+            .show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
+                let available=ui.available_width();
+                ui.set_min_width(available);
+                match self.tab {Tab::Overview=>self.overview_view(ui),Tab::Device=>self.device_view(ui,ctx),Tab::Settings=>self.settings_view(ui)};
+                (available,ui.min_rect().width())
+            }).inner}).inner
+    }
+}
+impl eframe::App for LapApp {
+    fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){let _=self.render(ctx);}
 }
 
 fn main() -> std::process::ExitCode {
@@ -741,10 +1036,10 @@ fn main() -> std::process::ExitCode {
         _ => { eprintln!("Unsupported command-line option."); return std::process::ExitCode::from(2); }
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 800.0]).with_min_inner_size([750.0, 570.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([414.0, 860.0]).with_min_inner_size([360.0, 620.0]).with_icon(Arc::new(design::app_icon())),
         ..Default::default()
     };
-    match eframe::run_native("LAP-auto", options, Box::new(|_| Ok(Box::new(LapApp::new())))) {
+    match eframe::run_native("LAP-auto", options, Box::new(|cc| { design::configure(&cc.egui_ctx); let mut app=LapApp::new(); app.detect_setup(); Ok(Box::new(app)) })) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => { eprintln!("Could not open the LAP-auto window."); std::process::ExitCode::FAILURE }
     }
@@ -766,15 +1061,30 @@ mod tests {
         fn stop(&self)->Result<(),ControlError>{ self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
     }
     #[test]
+    fn narrow_portrait_views_have_bounded_layout_without_device_or_network() {
+        let mut app=LapApp::new();
+        let ctx=egui::Context::default();design::configure(&ctx);
+        app.setup=SetupState::NeedInstall;
+        app.setup_message="Synthetic setup status".into();
+        for width in [360.0,414.0] { for tab in [Tab::Overview,Tab::Device,Tab::Settings] {
+            app.tab=tab;
+            let mut used=(0.0,0.0);
+            let output=ctx.run(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::pos2(0.0,0.0),egui::vec2(width,800.0))), ..Default::default()},|ctx| {used=app.render(ctx);});
+            assert!(!output.shapes.is_empty());
+            assert!(used.0.is_finite()&&used.1.is_finite());
+            assert!(used.1 <= used.0+4.0,"portrait content overflows: available {}, used {}",used.0,used.1);
+        } }
+    }
+    #[test]
     fn avd_discovery_does_not_apply_results_for_another_path() {
         let mut app = LapApp::new();
         app.emulator_path = "current-sdk".into();
         app.busy = true;
-        assert!(app.tx.send(Event::Avds(PathBuf::from("old-sdk"), Ok(vec!["Old_AVD".into()]))).is_ok());
+        assert!(app.tx.send(Event::Avds(PathBuf::from("old-sdk"),None, Ok(vec!["Old_AVD".into()]))).is_ok());
         app.drain_events(&egui::Context::default());
         assert!(app.avd_choices.is_empty());
         assert!(app.avd_name.is_empty());
-        assert!(app.tx.send(Event::Avds(PathBuf::from("current-sdk"), Ok(vec!["Current_AVD".into()]))).is_ok());
+        assert!(app.tx.send(Event::Avds(PathBuf::from("current-sdk"),None, Ok(vec!["Current_AVD".into()]))).is_ok());
         app.drain_events(&egui::Context::default());
         assert_eq!(app.avd_choices, vec![String::from("Current_AVD")]);
         assert_eq!(app.avd_name, "Current_AVD");
