@@ -3,18 +3,43 @@
 //! dimensions, coordinates, account names and system errors never leave this module.
 use crate::{
     reader::{self, Language},
-    Finding,
+    Finding, Focus,
 };
 use lap_core::{BotExtension, Frame as Capture};
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-const HELP:&str="/inspectgame [en|ru] — один раз распознать экран скрытого Android. В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
+const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|iron] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
 const UNKNOWN: &str = "Игровой экран не распознан. Ничего не нажато.";
 const FAILED: &str =
     "Распознавание недоступно. Проверьте скрытый Android и комплект OCR на компьютере.";
 const DEADLINE: Duration = Duration::from_secs(35);
+
+/// Uses only caller-supplied quantities or the private local simulator.
+/// Never retains state or obtains a frame, account data, control handle or token.
+pub struct ResourceTools;
+impl BotExtension for ResourceTools {
+    fn accepts(&self,name:&str)->bool{matches!(name,"/worldplan"|"/citydemo")}
+    fn help(&self)->Option<&str>{Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — только локальный стенд. /worldplan — рассчитать один поход, без отправки.")}
+    fn handle(&self,owner:i64,command:&str)->Option<String>{
+        if owner<=0 || command.len()>512{return None;}
+        let (cmd,args)=command.split_ascii_whitespace().collect::<Vec<_>>().split_first().map(|(h,t)|(*h,t.to_vec()))?;
+        match cmd{
+            "/worldplan"=>Some(crate::world_command::run(&args).unwrap_or_else(str::to_owned)),
+            "/citydemo"=>{use crate::city_stock_sim as stock;
+                let reports=match args.as_slice(){
+                    ["all"]=>stock::run_all(),
+                    ["workshops"]=>stock::run_workshops(),
+                    [key] if stock::Resource::from_id(key).is_some()=>vec![stock::run_demo(stock::Resource::from_id(key).unwrap())],
+                    _=>return Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — стенд, без игрового аккаунта.".to_owned()),
+                };
+                Some(reports.iter().map(|r|r.summary_ru()).collect::<Vec<_>>().join("\n"))
+            }
+            _=>None,
+        }
+    }
+}
 
 /// Capture and delivery must pin the same owned hidden session. `current`
 /// is checked before starting work, then again before AND inside `lease`.
@@ -46,7 +71,7 @@ impl InspectGame {
         owner: i64,
         command: &str,
         deliver: &mut dyn FnMut(&str),
-        analyze: impl FnOnce(Capture, Language) -> String,
+        analyze: impl FnOnce(Capture, Language, Focus) -> String,
     ) -> bool {
         if command.split_ascii_whitespace().next() != Some("/inspectgame") {
             return false;
@@ -55,21 +80,23 @@ impl InspectGame {
             return true;
         }
         let started = Instant::now();
-        let reply = match command {
-            "/inspectgame" | "/inspectgame en" | "/inspectgame ru" => {
-                let lang = if command == "/inspectgame ru" {
-                    Language::Russian
-                } else {
-                    Language::English
-                };
-                match (self.capture)() {
-                    Some(f) if (self.current)() && started.elapsed() < DEADLINE => analyze(f, lang),
-                    Some(_) => return true,
-                    None => FAILED.into(),
-                }
+        let words:Vec<&str>=command.split_ascii_whitespace().collect();
+        let selection=match words.as_slice(){
+            ["/inspectgame"]=>Some((Language::English,Focus::Any)),
+            ["/inspectgame",l,tail @ ..]=> {
+                let lang=match *l{"en"=>Some(Language::English),"ru"=>Some(Language::Russian),_=>None};
+                let focus=match *tail{[]=>Some(Focus::Any),[id]=>Focus::from_id(id),_=>None};
+                lang.zip(focus)
             }
-            _ => HELP.into(), // no capture and never echo untrusted args
+            _=>None,
         };
+        let reply=if let Some((lang,focus))=selection{
+            match (self.capture)(){
+                Some(f) if (self.current)() && started.elapsed()<DEADLINE=>analyze(f,lang,focus),
+                Some(_)=>return true,
+                None=>FAILED.into(),
+            }
+        }else{HELP.into()}; // invalid arguments are never echoed or captured
         if !(self.current)() || started.elapsed() >= DEADLINE {
             return true;
         }
@@ -98,14 +125,14 @@ impl BotExtension for InspectGame {
         self.dispatch(owner, command, deliver, analyze)
     }
 }
-fn analyze(frame: Capture, lang: Language) -> String {
+fn analyze(frame: Capture, lang: Language,focus:Focus) -> String {
     let Some(img) = decode(frame) else {
         return FAILED.into();
     };
     let Ok(provider) = reader::default_provider(lang) else {
         return FAILED.into();
     };
-    match reader::read(img.width(), img.height(), img.as_raw(), &provider) {
+    match reader::read_focused_while(img.width(), img.height(), img.as_raw(), &provider,focus,||true) {
         Ok(finding) => safe_label(finding),
         Err(_) => FAILED.into(),
     }
@@ -144,6 +171,11 @@ fn safe_label(finding: Option<Finding>) -> String {
     // accidentally carrying user/OCR data can't send it in scene, detail, label.
     let scene = match f.scene {
         "Ежедневные задания" => "Ежедневные задания",
+        "Ледниковая эпоха: железная руда в мастерских" => "Сезонные железные мастерские",
+        "Город · зерно" => "Зерно на ферме",
+        "Город · противоядие" => "Противоядие в мастерской",
+        "Цветник · производство травы" => "Производство трав в цветнике",
+        "Город: несколько видов продукции" => "Город: несколько видов продукции",
         "Город · древесина" => "Древесина в городе",
         "Возможные запасы древесины" => "Возможные запасы древесины",
         "Улучшение святилища" => "Улучшение святилища",
@@ -185,6 +217,15 @@ mod tests {
         }
     }
     #[test]
+    fn published_resource_tools_are_local_include_all_stocks_and_never_echo_errors(){
+        let tools=ResourceTools;
+        let s=tools.handle(1,"/citydemo all").unwrap();
+        for r in ["Зерно","Древесина","Травы"]{assert!(s.contains(r));}
+        assert!(tools.handle(1,"/worldplan herb 100 200 60 50 free idle").unwrap().contains("50"));
+        assert!(!tools.handle(1,"/worldplan PRIVATE").unwrap().contains("PRIVATE"));
+        assert!(tools.handle(0,"/citydemo all").is_none());
+    }
+    #[test]
     fn exactly_one_positive_owner_and_no_passthrough() {
         for ids in [
             BTreeSet::new(),
@@ -212,6 +253,17 @@ mod tests {
         assert!(!m.with_reply(3, "/tap 1 1", &mut |_| panic!()));
     }
     #[test]
+    fn exact_owner_resource_filter_and_no_capture_on_invalid_request(){
+        let m=InspectGame::new(&BTreeSet::from([11]),||Some(frame()),||true,|cb|cb()).unwrap();
+        let mut reply=String::new();
+        assert!(m.dispatch(11,"/inspectgame ru herb",&mut |s|reply=s.to_owned(),|_,l,k|{
+            assert_eq!(l,Language::Russian);assert_eq!(k,Focus::Herb);"ok".into()
+        }));
+        assert_eq!(reply,"ok");
+        let m=InspectGame::new(&BTreeSet::from([11]),||panic!("invalid request captured"),||true,|cb|cb()).unwrap();
+        assert!(m.with_reply(11,"/inspectgame ru anything",&mut |s|assert_eq!(s,HELP)));
+    }
+    #[test]
     fn revoked_during_capture_or_analysis_is_silent() {
         let flag = Arc::new(AtomicBool::new(true));
         let active = flag.clone();
@@ -226,7 +278,7 @@ mod tests {
             |_| panic!(),
         )
         .unwrap();
-        assert!(m.dispatch(3, "/inspectgame", &mut |_| panic!(), |_, _| panic!()));
+        assert!(m.dispatch(3, "/inspectgame", &mut |_| panic!(), |_, _, _| panic!()));
         flag.store(true, Ordering::SeqCst);
         let active = flag.clone();
         let m = InspectGame::new(
@@ -236,7 +288,7 @@ mod tests {
             |_| panic!(),
         )
         .unwrap();
-        assert!(m.dispatch(3, "/inspectgame", &mut |_| panic!(), |_, _| {
+        assert!(m.dispatch(3, "/inspectgame", &mut |_| panic!(), |_, _, _| {
             flag.store(false, Ordering::SeqCst);
             "discard".into()
         }));
@@ -266,7 +318,8 @@ mod tests {
                 assert_eq!(s, "ok");
                 count += 1
             },
-            |_, l| {
+            |_, l, focus| {
+                assert_eq!(focus,Focus::Any);
                 assert!(matches!(l, Language::Russian));
                 "ok".into()
             }

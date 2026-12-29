@@ -1,15 +1,20 @@
 //! An independent, read-only command. This path does not load bot settings,
 //! create an emulator/controller, or submit clicks for the suggested target.
-use lap_field_guide::reader::{default_provider, read_png, Language};
+use lap_field_guide::reader::{default_provider, read_png_focused, Language};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru";
+const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|iron]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
-    let [path, lang] = args else {
+    let [path, lang, tail @ ..] = args else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
+    };
+    let focus=match tail{
+        []=>lap_field_guide::Focus::Any,
+        [id]=>match lap_field_guide::Focus::from_id(id){Some(f)=>f,None=>{eprintln!("{USAGE}");return ExitCode::from(2)}},
+        _=>{eprintln!("{USAGE}");return ExitCode::from(2)},
     };
     if path.is_empty() || path.starts_with("--") {
         eprintln!("{USAGE}");
@@ -35,7 +40,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    let result = default_provider(language).and_then(|provider| read_png(path, &provider));
+    let result = default_provider(language).and_then(|provider| read_png_focused(path, &provider, focus));
     match result {
         Ok(Some(f)) => {
             println!("Экран: {}\n{}", f.scene, f.detail);

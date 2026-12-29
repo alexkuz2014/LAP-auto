@@ -92,7 +92,7 @@ fn badges(f: &Frame<'_>) -> Vec<Badge> {
 pub(crate) fn blocking_modal(f: &Frame<'_>) -> bool {
     detect_plate(f, true)
 }
-fn detect_plate(f: &Frame<'_>, dark_only: bool) -> bool {
+pub(crate) fn detect_plate(f: &Frame<'_>, dark_only: bool) -> bool {
     let (w, h) = (f.width, f.height);
     if w < 240 || h < 320 || w > 4096 || h > 8192 {
         return false;

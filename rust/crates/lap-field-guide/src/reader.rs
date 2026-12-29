@@ -1,5 +1,5 @@
 //! Bounded, explicitly initiated local screenshot analysis. Raw OCR is transient.
-use crate::{Finding, Frame, Word};
+use crate::{Finding, Focus, Frame, Word};
 use image::{imageops::{resize,FilterType},RgbaImage};
 use lap_screen_text as o;
 use std::path::{Path,PathBuf};
@@ -11,6 +11,9 @@ pub fn read(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider)->Resu
     read_while(width,height,pixels,provider,||true)
 }
 pub fn read_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,allowed:impl Fn()->bool)->Result<Option<Finding>,&'static str>{
+    read_focused_while(width,height,pixels,provider,Focus::Any,allowed)
+}
+pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,focus:Focus,allowed:impl Fn()->bool)->Result<Option<Finding>,&'static str>{
     let started=std::time::Instant::now();
     let active=||allowed()&&started.elapsed()<std::time::Duration::from_secs(30);
     if !active(){return Err("Разбор отменён.");}
@@ -28,8 +31,12 @@ pub fn read_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,
     let mut seen:Option<Finding>=None;
     let mut target:Option<Finding>=None;
     let mut conflict=false;
-    for (scale,sparse,green) in [(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
-        ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)] {
+    let mut passes=vec![(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
+        ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)];
+    // Native-size dense OCR preserves the original type on the production card;
+    // enlargement can otherwise lose the positive hourly-rate digits.
+    if matches!(focus,Focus::Herb|Focus::Any){passes.push((fit,false,false));}
+    for (scale,sparse,green) in passes {
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let w=(width as f64*scale).floor().max(1.0) as u32;
         let h=(height as f64*scale).floor().max(1.0) as u32;
@@ -56,10 +63,10 @@ pub fn read_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,
         }
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let f=Frame{width,height,rgba:pixels,words:&words};
-        if let Some(result)=crate::inspect(&f) {
+        if let Some(result)=crate::inspect_focused(&f,focus) {
             // The after-state has precedence over a partially visible underlying
             // panel. Don't lose an explicit receipt behind a weaker earlier pass.
-            if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"){return Ok(Some(result));}
+            if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"|"Город: несколько видов продукции"){return Ok(Some(result));}
             if let Some(t)=result.target{
                 if let Some(prev)=target{
                     if prev.scene!=result.scene || prev.target.is_some_and(|p|p.label!=t.label ||
@@ -72,15 +79,24 @@ pub fn read_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractProvider,
     Ok(if conflict{None}else{target.or(seen)})
 }
 pub fn read_png(path:&Path,p:&TesseractProvider)->Result<Option<Finding>,&'static str>{
-    read_png_sized(path,p).map(|(_,res)|res)
+    read_png_focused(path,p,Focus::Any)
+}
+pub fn read_png_focused(path:&Path,p:&TesseractProvider,focus:Focus)->Result<Option<Finding>,&'static str>{
+    read_png_sized_focused(path,p,focus).map(|(_,res)|res)
 }
 /// Read two selected images independently; no device adapter or external effect.
 pub fn compare_pngs(before:&Path,after:&Path,p:&TesseractProvider)->Result<crate::replay::ReplayReport,&'static str>{
-    let (a_size,a)=read_png_sized(before,p)?;
-    let (b_size,b)=read_png_sized(after,p)?;
+    compare_pngs_focused(before,after,p,Focus::Any)
+}
+pub fn compare_pngs_focused(before:&Path,after:&Path,p:&TesseractProvider,focus:Focus)->Result<crate::replay::ReplayReport,&'static str>{
+    let (a_size,a)=read_png_sized_focused(before,p,focus)?;
+    let (b_size,b)=read_png_sized_focused(after,p,focus)?;
     Ok(crate::replay::compare(a.as_slice(),b.as_slice(),a_size,b_size))
 }
 pub fn read_png_sized(path:&Path,p:&TesseractProvider)->Result<((u32,u32),Option<Finding>),&'static str>{
+    read_png_sized_focused(path,p,Focus::Any)
+}
+fn read_png_sized_focused(path:&Path,p:&TesseractProvider,focus:Focus)->Result<((u32,u32),Option<Finding>),&'static str>{
     use std::io::{Read,Cursor};
     #[cfg(not(unix))] use std::fs::File;
     #[cfg(windows)]
@@ -108,7 +124,7 @@ pub fn read_png_sized(path:&Path,p:&TesseractProvider)->Result<((u32,u32),Option
     let mut decoder=image::ImageReader::with_format(Cursor::new(&bytes),image::ImageFormat::Png);
     let mut limits=image::Limits::default();limits.max_image_width=Some(4096);limits.max_image_height=Some(4096);limits.max_alloc=Some(80*1024*1024);decoder.limits(limits);
     let img=decoder.decode().map_err(|_|"Не удалось декодировать PNG.")?.to_rgba8();
-    read(w,h,img.as_raw(),p).map(|finding|((w,h),finding))
+    read_focused_while(w,h,img.as_raw(),p,focus,||true).map(|finding|((w,h),finding))
 }
 /// System executable is chosen from a fixed location, never PATH. Windows
 /// accepts only the verified packaged distribution and fails closed if moved.
@@ -133,13 +149,17 @@ mod tests {
 
 /// Invoked by release readback on the shipped exe + guarded static OCR models.
 pub fn packaged_smoke()->bool {
-    // The test card is only "12345": a locally rendered calibration label,
-    // never a copied screenshot or a user's image. Both shipped models must
-    // actually execute through the packaged provider and agree with the label.
-    let Ok(img)=image::load_from_memory_with_format(include_bytes!("../fixtures/ocr-numerals.png"),image::ImageFormat::Png) else{return false;};
-    let img=img.to_rgb8();let (w,h)=img.dimensions();
-    let Ok(f)=o::Frame::new(1,w,h,o::PixelFormat::Rgb8,img.as_raw())else{return false;};
-    [Language::English,Language::Russian].into_iter().all(|l|default_provider(l).is_ok_and(|p|
-        o::recognize(&f,o::Rect{x:0,y:0,width:w,height:h},Some(&p),o::Approval::ReadOneCrop)
-            .is_ok_and(|r| r.lines.into_iter().flat_map(|l|l.words).map(|w|w.text).collect::<String>()=="12345")))
+    // Two original, locale-specific word cards. Neither is a game screen.
+    // Success requires exact text from the correct model AND no game finding.
+    [(Language::English, include_bytes!("../fixtures/ocr-latin.png").as_slice(), "HARVEST"),
+     (Language::Russian, include_bytes!("../fixtures/ocr-cyrillic.png").as_slice(), "УРОЖАЙ")]
+        .into_iter().all(|(lang,bytes,expected)|{
+            let Ok(p)=default_provider(lang)else{return false;};
+            let Ok(img)=image::load_from_memory_with_format(bytes,image::ImageFormat::Png)else{return false;};
+            let img=img.to_rgba8();let (w,h)=img.dimensions();
+            let Ok(f)=o::Frame::new(1,w,h,o::PixelFormat::Rgba8,img.as_raw())else{return false;};
+            let exact=o::recognize(&f,o::Rect{x:0,y:0,width:w,height:h},Some(&p),o::Approval::ReadOneCrop)
+                .is_ok_and(|r|r.lines.into_iter().flat_map(|l|l.words).map(|w|w.text).collect::<String>()==expected);
+            exact&&read(w,h,img.as_raw(),&p).is_ok_and(|r|r.is_none())
+        })
 }

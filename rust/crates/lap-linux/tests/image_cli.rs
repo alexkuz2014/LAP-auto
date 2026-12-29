@@ -99,3 +99,17 @@ fn real_png_without_game_ui_is_unknown_and_never_prompts() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("Касаний не было."));
     assert!(o.stderr.is_empty());
 }
+
+#[test]
+fn three_distinct_city_stocks_run_offline_through_shipping_cli(){
+    let out=cli().args(["--demo-city-stock","all"]).output().unwrap();
+    assert!(out.status.success());
+    let text=String::from_utf8_lossy(&out.stdout);
+    for marker in ["Только автономный стенд","Зерно","620 → 800","Древесина","1200 → 1575","Травы","90 → 138"]{assert!(text.contains(marker),"{marker}");}
+    let separate=cli().args(["--demo-city-stock","workshops"]).output().unwrap();
+    let w=String::from_utf8_lossy(&separate.stdout);
+    assert!(separate.status.success() && w.contains("Противоядие") && w.contains("Ткань") && w.contains("Камни снаряжения") && !w.contains("Зерно"));
+    let plan=cli().args(["--world-plan","herb","100","200","60","50","free","idle"]).output().unwrap();
+    assert!(plan.status.success() && String::from_utf8_lossy(&plan.stdout).contains("не более 50 ед."));
+    assert_eq!(cli().args(["--demo-city-stock","gold"]).status().unwrap().code(),Some(2));
+}

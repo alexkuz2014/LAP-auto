@@ -16,6 +16,25 @@ fn run() -> ExitCode {
     if args.first().is_some_and(|s| s == "--inspect-game-image") {
         return image_inspect::run(&args[1..]);
     }
+    if args.first().is_some_and(|s|s=="--world-plan"){
+        let args:Vec<&str>=args[1..].iter().map(String::as_str).collect();
+        return match lap_field_guide::world_command::run(&args){
+            Ok(result)=>{println!("{result}");ExitCode::SUCCESS}
+            Err(help)=>{eprintln!("{help}");ExitCode::from(2)}
+        };
+    }
+    if args.first().is_some_and(|s|s=="--demo-city-stock"){
+        use lap_field_guide::city_stock_sim as stock;
+        let reports=match args.get(1).map(String::as_str){
+            Some("all") if args.len()==2=>stock::run_all(),
+            Some("workshops") if args.len()==2=>stock::run_workshops(),
+            Some(r) if args.len()==2 && stock::Resource::from_id(r).is_some()=>vec![stock::run_demo(stock::Resource::from_id(r).unwrap())],
+            _=>{eprintln!("--demo-city-stock all|workshops|grain|timber|herb|antitoxin|cloth|gearstone");return ExitCode::from(2);}
+        };
+        println!("Только автономный стенд, без игрового аккаунта.");
+        for r in &reports{println!("{}",r.summary_ru());}
+        return if !reports.is_empty() && reports.iter().all(|r|r.verified()){ExitCode::SUCCESS}else{ExitCode::FAILURE};
+    }
     let opts = match config::parse_args(args) {
         Ok(opts) => opts,
         Err(error) => { eprintln!("{error}"); return ExitCode::from(2); }
@@ -75,7 +94,7 @@ fn run() -> ExitCode {
         },
         None=>lap_tracker::TrackerExtension::disabled(),
     };
-    let mut modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker),Arc::new(lap_reminders::LocalReminders::default())];
+    let mut modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(lap_field_guide::telegram::ResourceTools),Arc::new(planner),Arc::new(tracker),Arc::new(lap_reminders::LocalReminders::default())];
     let (cancelled, delivery_gate) = match install_cancellation() {
         Ok(cancelled) => cancelled,
         Err(exit) => return exit,

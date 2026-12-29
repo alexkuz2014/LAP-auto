@@ -224,16 +224,26 @@ mod tests{
     }
 
     #[test]
-    fn native_device_tab_runs_built_in_timber_without_an_account_or_emulator(){
+    fn native_device_tab_runs_three_city_stocks_without_an_account_or_emulator(){
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         let mut t=0.;
         click(&mut app,&ctx,&mut t,"Экран");
         assert!(app.guide.demo_message.is_none());
-        click(&mut app,&ctx,&mut t,"Проверить сбор древесины");
+        click(&mut app,&ctx,&mut t,"Стенд: собрать три ресурса");
         assert!(app.guide.demo_message.is_some());
-        let timber=app.guide.demo_message;
-        click(&mut app,&ctx,&mut t,"Проверить сбор награды");
-        assert!(app.guide.demo_message.is_some() && app.guide.demo_message!=timber);
+        let resources=app.guide.demo_message.clone().unwrap();
+        for r in ["Зерно","Древесина","Травы"]{assert!(resources.contains(r),"{r}");}
+        click(&mut app,&ctx,&mut t,"Стенд: продукция мастерских");
+        let workshop=app.guide.demo_message.as_deref().unwrap();
+        for r in ["Противоядие","Ткань","Камни снаряжения"]{assert!(workshop.contains(r),"{r}");}
+        // A shorter or longer receipt can anchor the scroll pane at the new
+        // result. A user scrolls back to the action row on a phone-sized screen.
+        t+=0.1;
+        app_frame(&mut app,&ctx,t,vec![egui::Event::PointerMoved(egui::pos2(185.,500.)),
+            egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,420.),modifiers:Default::default()}]);
+        for _ in 0..6{t+=0.08;app_frame(&mut app,&ctx,t,vec![]);}
+        click(&mut app,&ctx,&mut t,"Стенд: получить награду");
+        assert!(app.guide.demo_message.is_some() && app.guide.demo_message.as_deref()!=Some(resources.as_str()));
         assert!(app.runtime.is_none() && app.privacy.mode()==crate::IDLE && app.bot_state==crate::BotState::Stopped);
         click(&mut app,&ctx,&mut t,"Обзор");
         assert!(app.guide.demo_message.is_none());

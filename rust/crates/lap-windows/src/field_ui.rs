@@ -2,28 +2,43 @@
 //! Separate snapshots are read only as the result of a deliberate user action.
 use crate::design::{self,Icon};
 use eframe::egui;
-use lap_field_guide::{Finding,reader::{default_provider,read_png,Language}};
+use lap_field_guide::{Finding,Focus,city_stock_sim as stock,reader::{default_provider,read_png_focused,Language}};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
 pub type Answer=Result<Option<Finding>,&'static str>;
 enum FileAnswer{Single(Answer),Pair(Result<&'static str,&'static str>)}
 pub struct Guide{
     pub lang:Language,
+    pub focus:Focus,
+    world_plan:crate::world_plan_ui::WorldPlanUi,
     pub result:Option<Answer>,
     path:String,
     after:String,
     pair_message:Option<&'static str>,
-    pub demo_message:Option<&'static str>,
+    pub demo_message:Option<String>,
     job:Option<Receiver<FileAnswer>>,
 }
-impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,result:None,demo_message:None,path:String::new(),after:String::new(),pair_message:None,job:None}}}
+/// Keep the result short enough for the phone-sized viewport; full ledger is
+/// available through the CLI / Telegram. Never invent a delta if either read failed.
+fn model_receipts(reports:Vec<stock::CollectionReport>)->String{
+    reports.into_iter().map(|r|match (r.verified(),r.before,r.after){
+        (true,Some(b),Some(a))=>format!("{}: +{} · {} → {}",r.resource.name_ru(),b.ready,b.stored,a.stored),
+        _=>format!("{}: не подтверждено",r.resource.name_ru())
+    }).collect::<Vec<_>>().join("\n")
+}
+impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,focus:Focus::Any,world_plan:Default::default(),result:None,demo_message:None,path:String::new(),after:String::new(),pair_message:None,job:None}}}
 impl Guide{
-    pub fn reset(&mut self){self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
+    pub fn reset(&mut self){self.world_plan=Default::default();self.focus=Focus::Any;self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
     fn language(&mut self,ui:&mut egui::Ui){
+        let before=(self.focus,self.lang);
+        egui::ComboBox::from_id_salt("inspect-resource").selected_text(self.focus.label()).show_ui(ui,|ui|{
+            for item in Focus::ALL{ui.selectable_value(&mut self.focus,item,item.label());}
+        });
         ui.horizontal(|ui|{
             design::muted(ui,"Язык игры");
             if ui.selectable_value(&mut self.lang,Language::Russian,"RU").changed() {self.result=None;}
             if ui.selectable_value(&mut self.lang,Language::English,"EN").changed() {self.result=None;}
         });
+        if before!=(self.focus,self.lang){self.result=None;self.pair_message=None;}
     }
     fn poll(&mut self){
         if let Some(rx)=&self.job {match rx.try_recv(){
@@ -46,13 +61,13 @@ impl Guide{
         }
     }
     fn start_file(&mut self){
-        let path=PathBuf::from(self.path.trim().trim_matches('"'));let lang=self.lang;
+        let path=PathBuf::from(self.path.trim().trim_matches('"'));let lang=self.lang;let focus=self.focus;
         let after=self.after.trim().trim_matches('"').to_owned();
         let (tx,rx)=mpsc::channel();self.job=Some(rx);self.result=None;self.pair_message=None;
         thread::spawn(move||{let r=if after.is_empty(){
-            FileAnswer::Single(default_provider(lang).and_then(|p|read_png(&path,&p)))
+            FileAnswer::Single(default_provider(lang).and_then(|p|read_png_focused(&path,&p,focus)))
         }else{
-            FileAnswer::Pair(default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs(&path,std::path::Path::new(&after),&p)).map(|r|r.message))
+            FileAnswer::Pair(default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs_focused(&path,std::path::Path::new(&after),&p,focus)).map(|r|r.message))
         };let _=tx.send(r);});
     }
     pub fn panel(&mut self,ui:&mut egui::Ui,live:bool,busy:bool)->bool{
@@ -62,14 +77,18 @@ impl Guide{
             design::title(ui,Icon::Search,"Игровые сценарии");
             design::muted(ui,"Найду доступный сбор или награду на знакомом экране. Ничего не нажму и не потрачу.");
             let enabled=!busy&&self.job.is_none();
-            if design::action(ui,"Проверить сбор древесины",Icon::Planner,false,enabled).clicked(){
-                self.demo_message=Some(lap_field_guide::replay::run_demo().message);
+            if design::action(ui,"Стенд: собрать три ресурса",Icon::Planner,false,enabled).clicked(){
+                self.demo_message=Some(model_receipts(stock::run_all()));
             }
-            if design::action(ui,"Проверить сбор награды",Icon::Planner,false,enabled).clicked(){
-                self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1);
+            if design::action(ui,"Стенд: продукция мастерских",Icon::Planner,false,enabled).clicked(){
+                self.demo_message=Some(model_receipts(stock::run_workshops()));
             }
-            if let Some(text)=self.demo_message{ui.strong("Результат на локальном стенде");design::muted(ui,text);}
-
+            if design::action(ui,"Стенд: получить награду",Icon::Planner,false,enabled).clicked(){
+                self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1.to_owned());
+            }
+            if let Some(text)=&self.demo_message{ui.strong("Только локальный стенд");design::muted(ui,text.as_str());}
+            self.world_plan.show(ui);
+            design::muted(ui,"Распознавание игры: выберите ресурс или оставьте все сценарии.");
             ui.add_enabled_ui(enabled,|ui|self.language(ui));
             if live{
                 if design::action(ui,"Распознать игровой экран",Icon::Search,true,enabled).clicked(){self.result=None;scan=true;}

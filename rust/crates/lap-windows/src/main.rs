@@ -4,6 +4,7 @@
 
 mod design;
 mod field_ui;
+mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
 mod dev_log;
 mod support_ui;
@@ -162,7 +163,7 @@ enum Work {
     Status,
     Barrier(u64),
     Refresh(u64),
-    InspectGame(u64, GameLanguage),
+    InspectGame(u64, GameLanguage, lap_field_guide::Focus),
     Tap(u64, u32, u32),
     Swipe(u64, u32, u32, u32, u32),
     Key(u64, ControlKey),
@@ -363,11 +364,11 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                     .and_then(PreviewPixels::decode);
                 if privacy.preview(epoch) { let _ = tx.send(Event::Frame(epoch, result)); }
             }
-            Work::InspectGame(epoch,lang) => {
+            Work::InspectGame(epoch,lang,focus) => {
                 let result = local_call(&runtime,&privacy,epoch,|c|c.screenshot()).and_then(PreviewPixels::decode)
                     .map(|px| {
                         let found=if privacy.preview(epoch) {lap_field_guide::reader::default_provider(lang)
-                            .and_then(|p|lap_field_guide::reader::read_while(px.width,px.height,&px.rgba,&p,||privacy.preview(epoch)))}
+                            .and_then(|p|lap_field_guide::reader::read_focused_while(px.width,px.height,&px.rgba,&p,focus,||privacy.preview(epoch)))}
                             else{Err("Локальная сессия закрыта.")};
                         (px,found)
                     });
@@ -650,7 +651,7 @@ impl LapApp {
         let epoch=self.privacy.set(REMOTE);
         self.status = "Запущен поток Telegram; фактическое соединение проверяется фоновым опросом.".into();
         let tx = self.tx.clone();
-        let mut modules: Vec<Arc<dyn BotExtension>> = vec![self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
+        let mut modules: Vec<Arc<dyn BotExtension>> = vec![Arc::new(lap_field_guide::telegram::ResourceTools),self.planner.clone(), self.remote_reminders.clone(), Arc::new(tracker)];
         let capture=control.clone();
         let p1=self.privacy.clone();let p2=p1.clone();let stop1=stop.clone();let stop2=stop.clone();
         if let Some(module)=lap_field_guide::telegram::InspectGame::new(&config.allowed_user_ids,
@@ -1250,7 +1251,7 @@ impl LapApp {
             let lang=self.guide.lang;
             self.clear_preview();self.preview_busy=true;
             self.status="Распознаём один свежий кадр только на компьютере…".into();
-            self.post(Work::InspectGame(self.privacy.epoch(),lang));
+            self.post(Work::InspectGame(self.privacy.epoch(),lang,self.guide.focus));
         }
         design::card(ui,|ui| {
             ui.horizontal(|ui| {
@@ -1437,7 +1438,7 @@ fn main() -> std::process::ExitCode {
         }
         [arg] if arg=="--check-game-routine"=>{
             let r=lap_field_guide::replay::run_demo();
-            return if r.state==lap_field_guide::replay::ReplayState::ModeledCollectionVerified && lap_field_guide::daily_sim::run_demo().0{std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
+            return if lap_field_guide::city_stock_sim::run_all().iter().chain(&lap_field_guide::city_stock_sim::run_workshops()).all(|r|r.verified()) && r.state==lap_field_guide::replay::ReplayState::ModeledCollectionVerified && lap_field_guide::daily_sim::run_demo().0{std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
         }
         [arg,before,after,lang] if arg=="--replay-game"=>{
             let lang=if lang=="en"{GameLanguage::English}else if lang=="ru"{GameLanguage::Russian}else{return std::process::ExitCode::from(2);};

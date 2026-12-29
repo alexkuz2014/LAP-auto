@@ -408,7 +408,7 @@ fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
     // Parameterized operations appear with syntax in help, not as misleading
     // one-touch actions. Every button is an exact supported command.
     if let Some(ext) = extension {
-        for names in [["/inspectgame"].as_slice(), ["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice(), ["/reminders", "/reminders_due"].as_slice(), ["/reminders_on", "/reminders_off"].as_slice(), ["/linked", "/linked_tasks", "/linked_resources"].as_slice(), ["/linked_today", "/linked_report", "/linked_audit"].as_slice()] {
+        for names in [["/inspectgame"].as_slice(), ["/citydemo","/worldplan"].as_slice(), ["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice(), ["/reminders", "/reminders_due"].as_slice(), ["/reminders_on", "/reminders_off"].as_slice(), ["/linked", "/linked_tasks", "/linked_resources"].as_slice(), ["/linked_today", "/linked_report", "/linked_audit"].as_slice()] {
             let row = names.iter().copied().filter(|name| ext.accepts(name)).collect::<Vec<_>>();
             if !row.is_empty() { rows.push(row); }
         }
