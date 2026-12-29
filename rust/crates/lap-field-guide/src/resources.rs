@@ -352,6 +352,10 @@ mod tests {
     #[test]
     fn unreadable_foreign_modal_blocks_even_a_fully_visible_badge_and_hud() {
         let mut pixels = vec![0; (W * H * 4) as usize];
+        // Emulator captures are opaque; transparent pixels are intentionally not read.
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&[62, 70, 55, 255]);
+        }
         // Underlying game and label still visible above the overlay.
         badge(&mut pixels, 250, 280);
         let words = vec![
@@ -382,6 +386,9 @@ mod tests {
     #[test]
     fn generic_dark_dialog_filter_does_not_reject_regular_light_task_cards() {
         let mut pixels = vec![0; (W * H * 4) as usize];
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&[60, 65, 56, 255]);
+        }
         for (start, end) in [(288, 383), (420, 514), (560, 645)] {
             for y in start..end {
                 for x in 126..460 {
