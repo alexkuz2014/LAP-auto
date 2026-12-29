@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub const HELP: &str = "LAP-auto Linux (без ADB)\n\n\
 Использование: lap-auto-linux [параметры]\n\
   --help                  Показать справку без доступа к устройству или сети\n\
+  --inspect-game-image FILE.png en|ru   Распознать один локальный игровой кадр без касаний, Android или Telegram\n\
   --version               Версия приложения\n\
   --check-config          Офлайн-проверка синтаксиса (без токена, сети и эмулятора)\n\
   --config FILE           Явно выбранный локальный конфиг, файл владельца с режимом 0600\n\

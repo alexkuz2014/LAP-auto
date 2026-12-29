@@ -1,9 +1,10 @@
 mod config;
+mod image_inspect;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::{thread, time::Duration};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use lap_core::{BotConfig, BotExtension, Control, ExtensionHub, run_bot_with_extension};
 use lap_emulator::{EmulatorConfig, ManagedEmulator};
 
@@ -12,6 +13,9 @@ fn run() -> ExitCode {
         Ok(args) => args,
         Err(_) => { eprintln!("Неверная кодировка параметров. Используйте --help."); return ExitCode::from(2); }
     };
+    if args.first().is_some_and(|s| s == "--inspect-game-image") {
+        return image_inspect::run(&args[1..]);
+    }
     let opts = match config::parse_args(args) {
         Ok(opts) => opts,
         Err(error) => { eprintln!("{error}"); return ExitCode::from(2); }
@@ -30,7 +34,7 @@ fn run() -> ExitCode {
     // A visible session is exclusively local. This branch cannot prompt for a
     // Telegram token, instantiate a planner, launch polling, or expose input/capture.
     if !settings.headless {
-        let cancelled = match install_cancellation() {
+        let (cancelled, _delivery_gate) = match install_cancellation() {
             Ok(cancelled) => cancelled,
             Err(exit) => return exit,
         };
@@ -71,9 +75,8 @@ fn run() -> ExitCode {
         },
         None=>lap_tracker::TrackerExtension::disabled(),
     };
-    let modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker),Arc::new(lap_reminders::LocalReminders::default())];
-    let extensions=Arc::new(ExtensionHub::new(modules));
-    let cancelled = match install_cancellation() {
+    let mut modules:Vec<Arc<dyn BotExtension>>=vec![Arc::new(planner),Arc::new(tracker),Arc::new(lap_reminders::LocalReminders::default())];
+    let (cancelled, delivery_gate) = match install_cancellation() {
         Ok(cancelled) => cancelled,
         Err(exit) => return exit,
     };
@@ -92,6 +95,21 @@ fn run() -> ExitCode {
         let _ = controller.stop();
         return ExitCode::from(1);
     }
+    // The visible/login branch returned earlier. This controller and owner set
+    // are immutable for this hidden process, and the polling loop serializes
+    // all device and extension operations (no start/stop during OCR).
+    let frame_ctl = Arc::clone(&controller);
+    let valid = Arc::clone(&cancelled);
+    let leased = Arc::clone(&cancelled);
+    if let Some(inspector) = lap_field_guide::telegram::InspectGame::new(
+        &settings.allowed_user_ids,
+        move || frame_ctl.screenshot().ok(),
+        move || !valid.load(Ordering::Acquire),
+        move |send: &mut dyn FnMut()| with_delivery_lease(&delivery_gate, &leased, send),
+    ) {
+        modules.push(Arc::new(inspector));
+    }
+    let extensions=Arc::new(ExtensionHub::new(modules));
     println!("LAP-auto: запуск Telegram-бота. Для завершения используйте Ctrl+C.");
     let result = if cancelled.load(Ordering::SeqCst) { Ok(()) } else {
         run_bot_with_extension(BotConfig { token, allowed_user_ids: settings.allowed_user_ids }, Arc::clone(&controller), Arc::clone(&cancelled), extensions)
@@ -110,14 +128,27 @@ fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn install_cancellation() -> Result<Arc<AtomicBool>, ExitCode> {
+fn with_delivery_lease(gate: &Mutex<()>, stop: &AtomicBool, send: &mut dyn FnMut()) {
+    if let Ok(_lock) = gate.lock() {
+        if !stop.load(Ordering::Acquire) { send(); }
+    }
+}
+
+fn install_cancellation() -> Result<(Arc<AtomicBool>, Arc<Mutex<()>>), ExitCode> {
     let cancelled = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Mutex::new(()));
     let signal = Arc::clone(&cancelled);
-    if ctrlc::set_handler(move || { signal.store(true, Ordering::SeqCst); }).is_err() {
+    let close_gate = Arc::clone(&gate);
+    // ctrlc runs its closure on a dedicated thread, not in an OS signal
+    // handler. Prevent new sends, and drain any send that was already leased.
+    if ctrlc::set_handler(move || {
+        signal.store(true, Ordering::Release);
+        drop(close_gate.lock());
+    }).is_err() {
         eprintln!("Не удалось настроить обработку сигнала остановки.");
         return Err(ExitCode::from(1));
     }
-    Ok(cancelled)
+    Ok((cancelled, gate))
 }
 
 /// Local official emulator window for manual login. No Telegram bot exists in
@@ -162,3 +193,21 @@ fn run_visible(config: EmulatorConfig, cancelled: Arc<AtomicBool>) -> ExitCode {
 }
 
 fn main() -> ExitCode { run() }
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[test]
+    fn stopped_or_poisoned_scope_cannot_send_screen_info() {
+        let gate = Mutex::new(());
+        let stopped = AtomicBool::new(false);
+        let mut calls = 0;
+        with_delivery_lease(&gate, &stopped, &mut || calls+=1);
+        stopped.store(true, Ordering::Release);
+        with_delivery_lease(&gate, &stopped, &mut || calls+=1);
+        assert_eq!(calls, 1);
+        let _ = std::panic::catch_unwind(|| { let _guard = gate.lock().unwrap(); panic!("test"); });
+        with_delivery_lease(&gate, &AtomicBool::new(false), &mut || calls+=1);
+        assert_eq!(calls, 1);
+    }
+}
