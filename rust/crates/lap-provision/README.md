@@ -1,0 +1,35 @@
+# lap-provision — managed SDK bootstrap (Windows x64)
+
+Provisioning is implemented as a blocking Rust worker, not a bundled Android
+emulator or system image. `detect` is read-only and reuses an eligible existing
+SDK with a uniquely identified Google Play AVD, without starting it. `provision`
+installs only into `%LOCALAPPDATA%/LAP-auto` when the user explicitly chooses
+setup and reviews the applicable terms. The desktop wizard integration follows.
+
+- Google official command-line tools build 15859902, pinned archive SHA-256
+  `90ae805d20434428bffcb699c290860f19bb5f66a67e6b330067e3de801fb04a` (official
+  [Android Studio downloads](https://developer.android.com/studio)).
+- Reuse an existing compatible Java 17+ JDK, or install official Amazon Corretto
+  17.0.21.1.2 in the app-owned directory. Pinned ZIP SHA-256
+  `2c8f079d861a42574718085186dccd0a15376dd6922f6abd395b4be436d780c2`
+  ([vendor release](https://github.com/corretto/corretto-17/releases/tag/17.0.21.1.2),
+  [Corretto downloads](https://docs.aws.amazon.com/corretto/latest/corretto-17-ug/downloads-list.html)).
+- Fixed HTTPS URLs, no arbitrary redirects, archive size bounds, SHA-256 before
+  extraction, path/entry validation and staging directories. Downloads can be
+  cancelled; verified tools and existing AVDs are reused, not wiped. Retrying
+  an incomplete download starts that archive again; no partial-resume promise.
+- Additional Android SDK licenses appear in the official tool's console for
+  the user to read and choose. No scripted acceptance. The official SDK manager
+  obtains emulator and Android 15 Google Play x86_64 image; AVD manager creates
+  a dedicated `LAP_Auto` profile. Hardware acceleration is checked before use.
+- Nothing changes global PATH or installs a system JDK. Several gigabytes of free
+  storage and working internet may be required. BIOS virtualization, Windows
+  Hypervisor Platform or a restart can still require the owner. Google sign-in
+  and app installation are not automated. The installation cannot guarantee the
+  game will run on this emulator; do not bypass platform protections.
+
+Five offline unit tests on Linux exercise pins, Java metadata, synthetic SDK/AVD
+read-only discovery, Windows-safe path validation, archive extraction and cancel.
+Windows implementation will be compiled/tested by the Windows CI job. The actual
+vendor download, official installer, acceleration check and Android boot have not
+been tested on Windows. The source does not include Google or Corretto binaries.
