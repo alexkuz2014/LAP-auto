@@ -9,7 +9,7 @@ command-group = "5.0.1"
 prost = "0.13"
 # Only for the official local EmulatorController gRPC service.
 tonic = { version = "0.12", features = ["transport"] }
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "net", "time", "process", "io-util"] }
 tempfile = "3"
 
 [build-dependencies]

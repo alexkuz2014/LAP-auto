@@ -38,6 +38,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REGISTRATION: u64 = 65536;
+const AVD_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AVD_LIST: usize = 64 * 1024;
+const MAX_AVD_COUNT: usize = 1024;
 
 /// Existing, separately installed SDK emulator and persistent AVD.
 #[derive(Clone, Debug)]
@@ -119,6 +122,108 @@ fn sensitive_env_name(key: &OsStr) -> bool {
         || key == "TG_TOKEN" || key == "TG_BOT_ID"
 }
 
+/// Resolve an explicit SDK executable, or a bare basename through absolute
+/// PATH directories only. Never invoke a shell or implicitly search the cwd.
+fn validated_executable(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidate = match path.extension() {
+        None => path.with_extension("exe"),
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => path.to_path_buf(),
+        _ => return None, // Never invoke .bat/.cmd through a shell.
+    };
+    #[cfg(not(windows))]
+    let candidate = path.to_path_buf();
+    let resolved = fs::canonicalize(candidate).ok()?;
+    let metadata = fs::metadata(&resolved).ok()?;
+    if !resolved.is_absolute() || !metadata.is_file() { return None; }
+    #[cfg(windows)]
+    if !resolved.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) { return None; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 { return None; }
+    }
+    Some(resolved)
+}
+
+fn resolve_executable_with_path(path: &Path, search_path: Option<&OsStr>) -> Result<PathBuf, ControlError> {
+    let found = if path.file_name().is_some_and(|name| path.as_os_str() == name) {
+        search_path.into_iter().flat_map(std::env::split_paths)
+            .filter(|directory| directory.is_absolute() && directory.is_dir())
+            .find_map(|directory| validated_executable(&directory.join(path)))
+    } else {
+        // A path containing directory components is explicit, never PATH lookup.
+        validated_executable(path)
+    };
+    found.ok_or_else(|| err("Existing SDK emulator executable was not found. Configure its path or add its SDK directory to PATH."))
+}
+
+fn resolve_executable(path: &Path) -> Result<PathBuf, ControlError> {
+    let search_path = std::env::var_os("PATH");
+    resolve_executable_with_path(path, search_path.as_deref())
+}
+
+fn remove_sensitive_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if sensitive_env_name(&key) { command.env_remove(key); }
+    }
+}
+
+fn avd_list_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    // Official SDK read-only listing, which does not boot any AVD:
+    // https://developer.android.com/studio/run/emulator-commandline
+    command.arg("-list-avds")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    remove_sensitive_env(&mut command);
+    command
+}
+
+fn parse_avd_list(bytes: &[u8]) -> Result<Vec<String>, ControlError> {
+    if bytes.len() > MAX_AVD_LIST { return Err(err("SDK AVD list exceeded the output limit.")); }
+    let output = std::str::from_utf8(bytes).map_err(|_| err("SDK returned an invalid AVD list."))?;
+    let mut names = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in output.lines() {
+        if !valid_avd(name) || !seen.insert(name) || names.len() >= MAX_AVD_COUNT {
+            return Err(err("SDK returned an invalid or ambiguous AVD list."));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// List existing SDK AVD names without starting an emulator. This is a
+/// synchronous, bounded local operation; no network, ADB, or guest data.
+/// Run it off the GUI thread to keep the interface responsive.
+pub fn list_avds(emulator_path: &Path) -> Result<Vec<String>, ControlError> {
+    let executable = resolve_executable(emulator_path)?;
+    // A separate runtime also permits calls from an existing Tokio runtime.
+    thread::Builder::new().name("lap-avd-list".into()).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|_| err("Could not create the SDK listing worker."))?;
+        runtime.block_on(async move {
+            use tokio::io::AsyncReadExt;
+            let mut command = tokio::process::Command::from(avd_list_command(&executable));
+            command.kill_on_drop(true);
+            let mut child = command.spawn().map_err(|_| err("Could not start SDK AVD listing."))?;
+            let mut stdout = child.stdout.take().ok_or_else(|| err("Could not read SDK AVD listing."))?
+                .take((MAX_AVD_LIST + 1) as u64);
+            // Bound reading and process exit together. A timed-out or malformed
+            // result drops (and kills) only this command's owned child.
+            tokio::time::timeout(AVD_LIST_TIMEOUT, async {
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).await.map_err(|_| err("Could not read SDK AVD listing."))?;
+                if bytes.len() > MAX_AVD_LIST { return Err(err("SDK AVD list exceeded the output limit.")); }
+                let status = child.wait().await.map_err(|_| err("Could not check SDK AVD listing."))?;
+                if !status.success() { return Err(err("SDK AVD listing failed.")); }
+                parse_avd_list(&bytes)
+            }).await.map_err(|_| err("SDK AVD listing timed out."))?
+        })
+    }).map_err(|_| err("Could not start the SDK listing worker."))?
+        .join().map_err(|_| err("The SDK listing worker failed."))?
+}
+
 fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path) -> Command {
     let mut command = Command::new(executable);
     command.args(["-avd", config.avd_name.as_str(), "-grpc-use-token", "-grpc-use-jwt"]);
@@ -129,9 +234,7 @@ fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path
     }
     command.env("ANDROID_EMULATOR_DISCOVERY_DIR", discovery)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    for (key, _) in std::env::vars_os() {
-        if sensitive_env_name(&key) { command.env_remove(key); }
-    }
+    remove_sensitive_env(&mut command);
     command
 }
 
@@ -401,8 +504,7 @@ impl Control for ManagedEmulator {
             if !owned.has_exited()? { owned.close()?; }
             *state = None;
         }
-        let executable = fs::canonicalize(&self.config.emulator_path).map_err(|_| err("Existing SDK emulator executable was not found."))?;
-        if !executable.is_file() { return Err(err("Existing SDK emulator executable was not found.")); }
+        let executable = resolve_executable(&self.config.emulator_path)?;
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
         let mut command = emulator_command(&self.config, &executable, &root);
@@ -506,6 +608,49 @@ mod tests {
     }
     fn image(rotation: Option<i32>) -> Image {
         Image { image: png(480,854), format: Some(ImageFormat { format:0, width:480, height:854, rotation:rotation.map(|rotation| proto::Rotation { rotation }), ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    fn avd_listing_uses_only_official_flag_and_validates_output() {
+        let command = avd_list_command(Path::new("sdk-emulator"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("-list-avds")]);
+        assert_eq!(parse_avd_list(b"Pixel_8\r\nPixel-9.API35\n").unwrap(), ["Pixel_8", "Pixel-9.API35"]);
+        assert!(parse_avd_list(b"").unwrap().is_empty());
+        for bad in [b"-grpc\n".as_slice(), b"Pixel_8\nPixel_8\n", b"Pixel 8\n", b"Pixel_8\n\n", b"\xff", b"PRIVATE SDK ERROR: token=private\n"] {
+            let error = parse_avd_list(bad).unwrap_err();
+            assert!(!error.to_string().contains("private"));
+        }
+        assert!(parse_avd_list(&vec![b'a'; MAX_AVD_LIST + 1]).is_err());
+        let many = (0..=MAX_AVD_COUNT).map(|i| format!("avd_{i}\n")).collect::<String>();
+        assert!(parse_avd_list(many.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn bare_sdk_resolution_searches_only_absolute_path_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = fs::canonicalize(directory.path()).unwrap();
+        #[cfg(windows)]
+        let file = directory.join("emulator.exe");
+        #[cfg(not(windows))]
+        let file = directory.join("emulator");
+        fs::write(&file, b"fixture, not an executable program").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let search = std::env::join_paths([Path::new(""), Path::new("relative"), &directory]).unwrap();
+        assert_eq!(resolve_executable_with_path(Path::new("emulator"), Some(&search)).unwrap(), fs::canonicalize(&file).unwrap());
+        let unsafe_search = std::env::join_paths([Path::new(""), Path::new(".")]).unwrap();
+        assert!(resolve_executable_with_path(Path::new("emulator"), Some(&unsafe_search)).is_err());
+        assert!(resolve_executable_with_path(Path::new("emulator"), None).is_err());
+        assert_eq!(resolve_executable_with_path(&file, None).unwrap(), fs::canonicalize(&file).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(resolve_executable_with_path(&file, None).is_err());
+        }
     }
 
     #[test]

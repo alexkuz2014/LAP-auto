@@ -104,7 +104,7 @@ fn runner_discards_backlog_and_duplicates_serially() {
     run_loop(&transport, &BTreeSet::from([17]), &control, &stop, None).unwrap();
     assert_eq!(*transport.polls.lock().unwrap(), vec![(Some(-1),0),(Some(51),POLL_TIMEOUT),(Some(55),POLL_TIMEOUT)]);
     assert_eq!(*control.0.lock().unwrap(), vec!["tap 3 4", "screen"]);
-    assert_eq!(*transport.replies.lock().unwrap(), vec![(17,"Done".into()),(17,"PNG".into())]);
+    assert_eq!(*transport.replies.lock().unwrap(), vec![(17,"Готово".into()),(17,"PNG".into())]);
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn status_is_limited_without_splitting_unicode() {
     let s = limited_status(&"😀".repeat(3_000));
     assert!(s.encode_utf16().count() <= 4_096);
     assert!(s.ends_with('…'));
-    assert_eq!(limited_status(" "), "No status available");
+    assert_eq!(limited_status(" "), "Состояние недоступно");
 }
 
 #[test]
@@ -140,4 +140,68 @@ fn extensions_only_receive_authorized_unreserved_slash_commands() {
     assert_eq!(replies.len(), 5);
     assert_eq!(replies[1].1, "plan available");
     assert!(replies[2].1.contains("/plan — offline plan"));
+}
+
+#[test]
+fn menu_exposes_only_installed_features() {
+    assert!(!menu_rows(None).iter().flatten().any(|x| *x == "/plan"));
+    struct Planner;
+    impl BotExtension for Planner {
+        fn handle(&self, _: i64, _: &str) -> Option<String> { None }
+    }
+    let rows = menu_rows(Some(&Planner));
+    for required in ["/status", "/screen", "/start", "/stop", "/back", "/home", "/plan", "/profiles", "/profile", "/tasks", "/report", "/audit", "/calc", "/help", "/menu"] {
+        assert!(rows.iter().flatten().any(|x| *x == required), "missing {required}");
+    }
+    assert!(!rows.iter().flatten().any(|x| *x == "/tap" || *x == "/task_add"));
+    assert!(help_text(Some(&Planner)).contains("Управление устройством"));
+    let calculators = calculator_help(Some(&Planner));
+    assert!(calculators.contains("/calc_time") && calculators.contains("/calc_resources") && calculators.contains("/calc_train"));
+    assert_eq!(calculator_help(None), "Калькуляторы не подключены.");
+}
+
+#[test]
+fn discovery_drains_backlog_and_only_accepts_exact_direct_private_message() {
+    let code = "abcdef0123456789abcdef0123456789";
+    let exact = format!("/id {code}");
+    let now = unix_now() + 2;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut forwarded = msg(6,66,66,"private",now,&exact);
+    forwarded.message.as_mut().unwrap()["forward_origin"] = json!({"type":"user"});
+    let transport = FakeTransport {
+        batches: Mutex::new(VecDeque::from([
+            vec![msg(1,11,11,"private",now,&exact)],
+            vec![msg(2,22,22,"group",now,&exact), msg(3,33,34,"private",now,&exact),
+                 msg(4,44,44,"private",now-600,&exact), msg(5,55,55,"private",now,"/id wrong"), forwarded,
+                 msg(7,77,77,"private",now,&format!("{exact} ")), msg(8,88,88,"private",now,&exact)],
+        ])),
+        polls: Mutex::new(vec![]), replies: Mutex::new(vec![]), stop: stop.clone(),
+    };
+    let mut ready = false;
+    let result = discover_with(&transport, &stop, |challenge| {
+        assert_eq!(challenge, code);
+        assert_eq!(*transport.polls.lock().unwrap(), vec![(Some(-1),0)]);
+        ready = true;
+    }, || Ok(code.into())).unwrap();
+    assert!(ready);
+    assert_eq!(result, Some(88));
+    assert!(transport.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn discovery_cancels_without_issuing_challenge() {
+    let stop = Arc::new(AtomicBool::new(true));
+    let transport = FakeTransport { batches: Mutex::new(VecDeque::new()), polls: Mutex::new(vec![]), replies: Mutex::new(vec![]), stop: stop.clone() };
+    let result = discover_with(&transport, &stop, |_| panic!("should not display"), || panic!("should not generate")).unwrap();
+    assert_eq!(result, None);
+    assert!(transport.polls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn random_challenges_are_hex_and_distinct() {
+    let first = random_challenge().unwrap();
+    let second = random_challenge().unwrap();
+    assert_eq!(first.len(), 32);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(first, second);
 }

@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Read;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const API: &str = "https://api.telegram.org";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
@@ -18,7 +18,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const POLL_TIMEOUT: u32 = 25;
 const MAX_COMMAND_AGE_SECS: i64 = 120;
 const MAX_COORDINATE: u32 = 16_384;
-const HELP: &str = "Manual controls:\n/menu — show command keyboard\n/status — status\n/screen — screenshot\n/tap X Y\n/swipe X1 Y1 X2 Y2 [MS]\n/back\n/home\n/start — start runtime\n/stop — stop runtime\nNo login/password entry via the bot.";
+const DISCOVERY_WINDOW: Duration = Duration::from_secs(120);
+const HELP: &str = "Управление устройством (вручную):\n/menu — открыть клавиатуру команд\n/status — состояние\n/screen — снимок экрана с размерами\n/tap X Y — касание, например /tap 120 300\n/swipe X1 Y1 X2 Y2 [МС] — свайп, например /swipe 50 400 50 100 350\n/back — назад\n/home — домой\n/start — запустить среду\n/stop — остановить среду\n/help — список команд\nРаботает только в личном чате разрешённого пользователя. Вход в аккаунт выполняется локально: не присылайте логины, пароли и коды в бот.";
 
 /// Explicit configuration. No implicit user registration or discovered chat IDs.
 #[derive(Clone)]
@@ -36,7 +37,7 @@ pub trait BotExtension: Send + Sync {
     /// Existing planner command names. Override explicitly to introduce other
     /// command names; unknown messages are not delivered to extensions.
     fn accepts(&self, command_name: &str) -> bool {
-        matches!(command_name, "/plan" | "/profile" | "/task_add" | "/tasks" | "/task_done" | "/calc_time")
+        matches!(command_name, "/plan" | "/profile" | "/profiles" | "/task_add" | "/tasks" | "/task_done" | "/task_cancel" | "/report" | "/audit" | "/calc_time" | "/calc_resources" | "/calc_train")
     }
 
     fn help(&self) -> Option<&str> { None }
@@ -187,7 +188,7 @@ trait Transport {
     fn updates(&self, offset: Option<i64>, timeout: u32) -> TransportResult<Vec<Update>>;
     fn message(&self, chat: i64, text: &str) -> TransportResult<()>;
     fn photo(&self, chat: i64, frame: Frame) -> TransportResult<()>;
-    fn menu(&self, chat: i64, text: &str) -> TransportResult<()> { self.message(chat, text) }
+    fn menu(&self, chat: i64, text: &str, _rows: &[Vec<&str>]) -> TransportResult<()> { self.message(chat, text) }
 }
 
 struct TelegramApi {
@@ -237,7 +238,7 @@ impl Transport for TelegramApi {
     fn updates(&self, offset: Option<i64>, timeout: u32) -> TransportResult<Vec<Update>> {
         let mut body = json!({"timeout": timeout, "allowed_updates": ["message"]});
         if let Some(id) = offset { body["offset"] = json!(id); }
-        let result = Self::send(self.request("getUpdates").json(&body))?;
+        let result = Self::send(self.request("getUpdates").timeout(Duration::from_secs(u64::from(timeout) + 8)).json(&body))?;
         let array = result.as_array().ok_or_else(TelegramFailure::transient)?;
         // Invalid individual records are not treated as commands.
         Ok(array.iter().filter_map(|v| serde_json::from_value::<Update>(v.clone()).ok()).collect())
@@ -249,12 +250,10 @@ impl Transport for TelegramApi {
         Ok(())
     }
 
-    fn menu(&self, chat: i64, text: &str) -> TransportResult<()> {
+    fn menu(&self, chat: i64, text: &str, rows: &[Vec<&str>]) -> TransportResult<()> {
+        let keyboard: Vec<Vec<Value>> = rows.iter().map(|row| row.iter().map(|text| json!({"text": text})).collect()).collect();
         let markup = json!({
-            "keyboard": [[{"text":"/status"},{"text":"/screen"}],
-                         [{"text":"/back"},{"text":"/home"}],
-                         [{"text":"/start"},{"text":"/stop"}],
-                         [{"text":"/help"}]],
+            "keyboard": keyboard,
             "resize_keyboard": true,
             "is_persistent": true,
         });
@@ -288,6 +287,7 @@ enum Command {
     Stop,
     Help,
     Menu,
+    CalculatorHelp,
     Extension(String),
 }
 
@@ -318,6 +318,7 @@ fn command(text: &str) -> Option<Command> {
         ["/stop"] => Some(Command::Stop),
         ["/help"] => Some(Command::Help),
         ["/menu"] => Some(Command::Menu),
+        ["/calc"] => Some(Command::CalculatorHelp),
         _ => None,
     }
 }
@@ -326,10 +327,10 @@ fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
 }
 
-fn accepted(update: Update, allowed: &BTreeSet<i64>, started: i64, now: i64) -> Option<(i64, Command)> {
+fn direct_private(update: Update, started: i64, now: i64) -> Option<(i64, String)> {
     let message: Message = serde_json::from_value(update.message?).ok()?;
     let sender = message.from?;
-    if sender.is_bot || sender.id <= 0 || !allowed.contains(&sender.id)
+    if sender.is_bot || sender.id <= 0
         || message.chat.kind != "private" || message.chat.id != sender.id
         || message.forward_origin.is_some() || message.forward_date.is_some() || message.is_automatic_forward
         || message.via_bot.is_some() || message.sender_chat.is_some()
@@ -338,20 +339,25 @@ fn accepted(update: Update, allowed: &BTreeSet<i64>, started: i64, now: i64) -> 
     {
         return None;
     }
-    let text = message.text?;
+    Some((message.chat.id, message.text?))
+}
+
+fn accepted(update: Update, allowed: &BTreeSet<i64>, started: i64, now: i64) -> Option<(i64, Command)> {
+    let (chat, text) = direct_private(update, started, now)?;
+    if !allowed.contains(&chat) { return None; }
     // Ignore arbitrary text, including passwords/OTPs. Only command-like input can
     // receive help; never echo even a malformed command or unknown argument.
     if !text.trim_start().starts_with('/') { return None; }
     let intent = command(&text).unwrap_or_else(|| {
         // Invalid arguments to built-in commands are never forwarded to extensions.
         let head = text.split_ascii_whitespace().next().unwrap_or_default();
-        if text.len() <= 512 && !matches!(head, "/status" | "/screen" | "/tap" | "/swipe" | "/home" | "/back" | "/start" | "/stop" | "/help" | "/menu") {
+        if text.len() <= 512 && !matches!(head, "/status" | "/screen" | "/tap" | "/swipe" | "/home" | "/back" | "/start" | "/stop" | "/help" | "/menu" | "/calc") {
             Command::Extension(text.clone())
         } else {
             Command::Help
         }
     });
-    Some((message.chat.id, intent))
+    Some((chat, intent))
 }
 
 fn limited_status(text: &str) -> String {
@@ -364,11 +370,41 @@ fn limited_status(text: &str) -> String {
         units += n;
         output.push(ch);
     }
-    if output.trim().is_empty() { "No status available".into() } else { output }
+    if output.trim().is_empty() { "Состояние недоступно".into() } else { output }
+}
+
+const CALCULATORS: [(&str, &str); 3] = [
+    ("/calc_time", "/calc_time <мин> <бонус%> — время с бонусом скорости"),
+    ("/calc_resources", "/calc_resources <цель> <запас> <в_час> — время накопления ресурсов"),
+    ("/calc_train", "/calc_train <количество> <сек/ед> <очередей> — время обучения"),
+];
+
+fn calculator_help(extension: Option<&dyn BotExtension>) -> String {
+    let mut lines = vec!["Калькуляторы (значения задаёте вы; это оценки, без доступа к реальным игровым данным):"];
+    for (name, description) in CALCULATORS {
+        if extension.is_some_and(|e| e.accepts(name)) { lines.push(description); }
+    }
+    if lines.len() == 1 { "Калькуляторы не подключены.".into() } else { lines.join("\n") }
+}
+
+fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
+    let mut rows = vec![vec!["/status", "/screen"], vec!["/start", "/stop"], vec!["/back", "/home"]];
+    // Parameterized operations appear with syntax in help, not as misleading
+    // one-touch actions. Every button is an exact supported command.
+    if let Some(ext) = extension {
+        for names in [["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/report", "/audit"].as_slice()] {
+            let row = names.iter().copied().filter(|name| ext.accepts(name)).collect::<Vec<_>>();
+            if !row.is_empty() { rows.push(row); }
+        }
+        if CALCULATORS.iter().any(|(name, _)| ext.accepts(name)) { rows.push(vec!["/calc"]); }
+    }
+    rows.push(vec!["/help", "/menu"]);
+    rows
 }
 
 fn help_text(extension: Option<&dyn BotExtension>) -> String {
     let mut text = HELP.to_owned();
+    if extension.is_some_and(|e| CALCULATORS.iter().any(|(name, _)| e.accepts(name))) { text.push_str("\n/calc — справка по калькуляторам"); }
     if let Some(extra) = extension.and_then(|e| e.help()) {
         text.push_str("\n\n");
         text.push_str(extra);
@@ -378,15 +414,16 @@ fn help_text(extension: Option<&dyn BotExtension>) -> String {
 
 fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: Command, extension: Option<&dyn BotExtension>) -> TransportResult<()> {
     // Never return raw adapter errors through Telegram.
-    const FAILED: &str = "Control operation failed. Inspect local status; do not retry blindly.";
+    const FAILED: &str = "Не удалось выполнить команду. Проверьте локальное состояние перед повтором.";
     match action {
         Command::Help => transport.message(chat, &help_text(extension)),
-        Command::Menu => transport.menu(chat, &help_text(extension)),
+        Command::Menu => transport.menu(chat, &help_text(extension), &menu_rows(extension)),
+        Command::CalculatorHelp => transport.message(chat, &calculator_help(extension)),
         Command::Extension(text) => {
             let head = text.split_ascii_whitespace().next().unwrap_or_default();
             // Authentication and arbitrary input commands are not an extension
             // route, even if a future adapter claims those names.
-            let response = extension.filter(|e| !matches!(head, "/login" | "/password" | "/otp" | "/code" | "/type" | "/shell" | "/exec") && e.accepts(head)).and_then(|e| e.handle(chat, &text));
+            let response = extension.filter(|e| !matches!(head, "/id" | "/login" | "/signin" | "/sign_in" | "/auth" | "/password" | "/token" | "/secret" | "/otp" | "/code" | "/verify" | "/pin" | "/email" | "/pair" | "/type" | "/shell" | "/exec") && e.accepts(head)).and_then(|e| e.handle(chat, &text));
             transport.message(chat, &response.as_deref().map(limited_status).unwrap_or_else(|| help_text(extension)))
         },
         Command::Status => match control.status() {
@@ -406,7 +443,7 @@ fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: 
                 Command::Stop => control.stop(),
                 _ => unreachable!(),
             };
-            transport.message(chat, if result.is_ok() { "Done" } else { FAILED })
+            transport.message(chat, if result.is_ok() { "Готово" } else { FAILED })
         }
     }
 }
@@ -465,6 +502,74 @@ fn run_loop(transport: &dyn Transport, allowed: &BTreeSet<i64>, control: &dyn Co
         }
     }
     Ok(())
+}
+
+fn random_challenge() -> Result<String, ControlError> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| ControlError::new("Не удалось создать случайный код проверки"))?;
+    let hex = b"0123456789abcdef";
+    let mut challenge = String::with_capacity(32);
+    for value in random {
+        challenge.push(hex[usize::from(value >> 4)] as char);
+        challenge.push(hex[usize::from(value & 15)] as char);
+    }
+    Ok(challenge)
+}
+
+fn discover_with<F, G>(transport: &dyn Transport, stop: &AtomicBool, on_ready: F, generate: G) -> Result<Option<i64>, ControlError>
+where F: FnOnce(&str), G: FnOnce() -> Result<String, ControlError> {
+    if stop.load(Ordering::Acquire) { return Ok(None); }
+    // Pairing is deliberately exclusive with ordinary long polling. Discard old
+    // commands BEFORE generating/displaying the challenge to prevent racing a quick reply.
+    let old = transport.updates(Some(-1), 0).map_err(|e| e.into_control_error("getUpdates"))?;
+    if stop.load(Ordering::Acquire) { return Ok(None); }
+    let mut offset = old.into_iter().map(|u| u.update_id).filter(|id| *id >= 0).max()
+        .map(|id| id.checked_add(1).ok_or_else(|| ControlError::new("Telegram update ID overflow"))).transpose()?;
+    let challenge = generate()?;
+    let expected = format!("/id {challenge}");
+    let started = unix_now();
+    let deadline = Instant::now() + DISCOVERY_WINDOW;
+    on_ready(&challenge);
+    let mut backoff = Duration::from_secs(1);
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut batch = match transport.updates(offset, remaining.as_secs().clamp(1, 5) as u32) {
+            Ok(updates) => { backoff = Duration::from_secs(1); updates }
+            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_control_error("getUpdates")),
+            Err(error) => {
+                wait_or_stop(stop, error.delay(backoff).min(deadline.saturating_duration_since(Instant::now())));
+                backoff = (backoff * 2).min(Duration::from_secs(20));
+                continue;
+            }
+        };
+        batch.sort_by_key(|u| u.update_id);
+        for update in batch {
+            if stop.load(Ordering::Acquire) || Instant::now() >= deadline { return Ok(None); }
+            if update.update_id < 0 || offset.is_some_and(|id| update.update_id < id) { continue; }
+            offset = Some(update.update_id.checked_add(1).ok_or_else(|| ControlError::new("Telegram update ID overflow"))?);
+            if let Some((id, text)) = direct_private(update, started, unix_now()) {
+                if text == expected {
+                    // Return only the ID to the local UI. No reply or authorization.
+                    // A subsequent ordinary bot startup discards its backlog again.
+                    return Ok(Some(id));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One-time, local-only Telegram ID discovery. Stop ordinary polling first. After
+/// old updates are discarded, a cryptographically random 32-character challenge
+/// is delivered via `on_ready`; display `/id <challenge>` locally and return
+/// quickly from the callback. A fresh exact direct-private command yields its
+/// sender ID. No Telegram reply, device action, or allowlist mutation occurs.
+/// The 120-second window excludes setup and may finish after an in-flight poll.
+/// `Ok(None)` means cancelled or expired; `Ok(Some(id))` is not authorization.
+pub fn discover_user_id<F>(token: &str, stop: Arc<AtomicBool>, on_ready: F) -> Result<Option<i64>, ControlError>
+where F: FnOnce(&str) {
+    let api = TelegramApi::new(token.to_owned())?;
+    discover_with(&api, stop.as_ref(), on_ready, random_challenge)
 }
 
 /// Run manual control until the stop flag is set. Long-poll requests are bounded

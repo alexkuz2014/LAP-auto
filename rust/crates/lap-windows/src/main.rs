@@ -3,8 +3,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use eframe::egui;
-use lap_core::{parse_allowlist, run_bot_with_extension, validate_token, BotConfig, Control, ControlError, ControlKey, Frame};
-use lap_emulator::{EmulatorConfig, ManagedEmulator};
+use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, Control, ControlError, ControlKey, Frame};
+use lap_emulator::{list_avds, EmulatorConfig, ManagedEmulator};
 use lap_planner::LocalPlanner;
 use std::{
     path::PathBuf,
@@ -131,6 +131,7 @@ impl PreviewPixels {
 
 enum Work {
     Reconfigure(LaunchSettings),
+    ListAvds(PathBuf),
     Stop,
     Status,
     Barrier(u64),
@@ -141,13 +142,18 @@ enum Work {
     Shutdown,
 }
 
+enum PairingOutcome { Found(i64), NoMatch, Failed }
+
 enum Event {
     Runtime(Option<RuntimeInfo>, bool),
+    Avds(PathBuf, Result<Vec<String>, ControlError>),
     Status(String),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     LocalAction(u64, bool),
     BotStopped(bool),
+    PairingReady(String),
+    PairingFinished(PairingOutcome),
 }
 
 fn safe_status(status: String) -> String {
@@ -169,6 +175,14 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>)
     let mut runtime: Option<RuntimeInfo> = None;
     while let Ok(work) = rx.recv() {
         match work {
+            Work::ListAvds(path) => {
+                // The explicit local probe never touches a running Android
+                // session or starts Telegram.
+                let result = if runtime.is_none() && privacy.mode() == IDLE {
+                    list_avds(&path)
+                } else { Err(ControlError::new("Stop the runtime before AVD discovery.")) };
+                let _ = tx.send(Event::Avds(path, result));
+            }
             Work::Reconfigure(settings) => {
                 // Frontend only sends this after the Telegram worker exits. A
                 // failed stop never starts another child against the same AVD.
@@ -260,6 +274,7 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 struct LapApp {
     emulator_path: String,
     avd_name: String,
+    avd_choices: Vec<String>,
     grpc_port: String,
     token: String,
     allowed: String,
@@ -271,6 +286,9 @@ struct LapApp {
     tx: Sender<Event>,
     bot_state: BotState,
     bot_stop: Option<Arc<AtomicBool>>,
+    pairing_stop: Option<Arc<AtomicBool>>,
+    pairing_command: Option<String>,
+    pairing_id: Option<i64>,
     planner: Arc<LocalPlanner>,
     pending: Option<Pending>,
     busy: bool,
@@ -297,9 +315,10 @@ impl LapApp {
         let worker_privacy = Arc::clone(&privacy);
         let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy));
         Self {
-            emulator_path: default_emulator_path(), avd_name: String::new(), grpc_port: "0".into(),
+            emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
             token: String::new(), allowed: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
+            pairing_stop: None, pairing_command: None, pairing_id: None,
             planner: Arc::new(LocalPlanner::default()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
             status: "Настройте существующий AVD Android Studio. Запуск ничего не устанавливает.".into(),
         }
@@ -317,6 +336,17 @@ impl LapApp {
             self.status = "Внутренний рабочий поток недоступен. Перезапустите LAP-auto.".into();
             false
         } else { true }
+    }
+    fn discover_avds(&mut self) {
+        if self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped
+            || self.privacy.mode() != IDLE { return; }
+        let path = self.emulator_path.trim();
+        if path.is_empty() { self.status = "Укажите путь к официальному emulator.exe из Android SDK.".into(); return; }
+        let path = PathBuf::from(path);
+        self.avd_choices.clear();
+        self.busy = true;
+        self.status = "Получаем список AVD из выбранного SDK…".into();
+        self.post(Work::ListAvds(path));
     }
     fn launch_settings(&self, headless: bool) -> Option<LaunchSettings> {
         if let Some(runtime) = &self.runtime {
@@ -382,6 +412,46 @@ impl LapApp {
             let _ = tx.send(Event::BotStopped(ok));
         });
     }
+    fn start_pairing(&mut self) {
+        if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE
+            || self.pairing_stop.is_some() { return; }
+        if validate_token(self.token.trim()).is_err() {
+            self.status = "Укажите токен своего отдельного Telegram-бота.".into();
+            return;
+        }
+        self.pairing_command = None;
+        self.pairing_id = None;
+        self.busy = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.pairing_stop = Some(stop.clone());
+        self.status = "Подготовка локальной проверки ID… Старые обновления этого бота будут пропущены.".into();
+        let token = self.token.trim().to_owned();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let callback_tx = tx.clone();
+            let result = discover_user_id(&token, stop, move |challenge| {
+                // The core emits a fresh 32-character hex challenge only after
+                // draining old updates. Never relay arbitrary message content.
+                if challenge.len() == 32 && challenge.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let _ = callback_tx.send(Event::PairingReady(format!("/id {challenge}")));
+                }
+            });
+            let outcome = match result {
+                Ok(Some(id)) if (1..=4_503_599_627_370_495).contains(&id) => PairingOutcome::Found(id),
+                Ok(None) => PairingOutcome::NoMatch,
+                _ => PairingOutcome::Failed,
+            };
+            let _ = tx.send(Event::PairingFinished(outcome));
+        });
+    }
+    fn cancel_pairing(&mut self) {
+        if let Some(stop) = &self.pairing_stop {
+            stop.store(true, Ordering::SeqCst);
+            self.pairing_command = None;
+            self.pairing_id = None;
+            self.status = "Отмена проверки ID… Дождитесь остановки опроса Telegram.".into();
+        }
+    }
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -396,6 +466,31 @@ impl LapApp {
                     } else if self.runtime.is_some() {
                         "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
                     } else { "Эмулятор остановлен." }.into();
+                }
+                Event::Avds(path, result) => {
+                    self.busy = false;
+                    if path != PathBuf::from(self.emulator_path.trim()) {
+                        self.avd_choices.clear();
+                        self.status = "Путь SDK изменён. Обновите список AVD.".into();
+                        continue;
+                    }
+                    match result {
+                        Ok(names) if names.is_empty() => {
+                            self.avd_choices.clear();
+                            self.status = "Существующие AVD не найдены. Создайте устройство в Android Studio → Device Manager.".into();
+                        }
+                        Ok(names) => {
+                            self.avd_choices = names;
+                            if self.avd_choices.len() == 1 && self.avd_name.trim().is_empty() {
+                                self.avd_name = self.avd_choices[0].clone();
+                            }
+                            self.status = format!("Найдено AVD: {}. Проверьте выбор перед запуском.", self.avd_choices.len());
+                        }
+                        Err(_) => {
+                            self.avd_choices.clear();
+                            self.status = "Не удалось получить список AVD. Проверьте путь к официальному SDK; при необходимости укажите имя вручную.".into();
+                        }
+                    }
                 }
                 Event::Status(status) => { self.status = status; }
                 Event::PreviewReady(epoch) if self.privacy.mode() == TRANSITION && self.privacy.epoch() == epoch => {
@@ -426,6 +521,30 @@ impl LapApp {
                         self.status = if ok { "Telegram остановлен." } else { "Telegram остановлен с ошибкой. Проверьте токен и интернет; подробные данные не выводятся." }.into();
                     }
                 }
+                Event::PairingReady(command) => {
+                    if self.pairing_stop.as_ref().is_some_and(|stop| !stop.load(Ordering::SeqCst)) {
+                        self.pairing_command = Some(command);
+                        self.status = "Отправьте показанную одноразовую команду своему боту в личном чате.".into();
+                    }
+                }
+                Event::PairingFinished(outcome) => {
+                    let Some(stop) = self.pairing_stop.take() else { continue; };
+                    self.busy = false;
+                    self.pairing_command = None;
+                    if stop.load(Ordering::SeqCst) {
+                        self.pairing_id = None;
+                        self.status = "Проверка ID отменена.".into();
+                    } else {
+                        match outcome {
+                            PairingOutcome::Found(id) => {
+                                self.pairing_id = Some(id);
+                                self.status = "ID получен локально. Он не добавлен в разрешённый список: проверьте и внесите вручную.".into();
+                            }
+                            PairingOutcome::NoMatch => self.status = "Проверка ID завершена без совпадения. Повторите при необходимости.".into(),
+                            PairingOutcome::Failed => self.status = "Проверка ID не выполнена. Проверьте токен и соединение; сырые ответы не выводятся.".into(),
+                        }
+                    }
+                }
                 _ => {} // Stale privacy epoch; discard frame/action result.
             }
         }
@@ -449,6 +568,7 @@ impl LapApp {
 impl Drop for LapApp {
     fn drop(&mut self) {
         self.privacy.set(IDLE); self.stop_bot_flag();
+        self.cancel_pairing();
         self.clear_preview(); self.token.clear();
         let _ = self.worker.send(Work::Shutdown);
         if let Some(join) = self.worker_join.take() { let _ = join.join(); }
@@ -474,9 +594,23 @@ impl eframe::App for LapApp {
                 ui.heading("Android Emulator");
                 ui.add_enabled_ui(self.runtime.is_none() && !self.busy, |ui| {
                     ui.label("Путь к emulator.exe из Android SDK");
-                    ui.text_edit_singleline(&mut self.emulator_path);
+                    if ui.text_edit_singleline(&mut self.emulator_path).changed() { self.avd_choices.clear(); }
+                    if ui.add_enabled(!self.emulator_path.trim().is_empty(), egui::Button::new("Найти AVD через Android SDK")).clicked() {
+                        self.discover_avds();
+                    }
                     ui.label("Имя существующего AVD");
+                    if !self.avd_choices.is_empty() {
+                        egui::ComboBox::from_id_salt("avd-choice")
+                            .selected_text(if self.avd_name.is_empty() { "Выберите AVD" } else { self.avd_name.as_str() })
+                            .show_ui(ui, |ui| {
+                                for name in &self.avd_choices {
+                                    ui.selectable_value(&mut self.avd_name, name.clone(), name.as_str());
+                                }
+                            });
+                    }
                     ui.text_edit_singleline(&mut self.avd_name);
+                    ui.label("Если список пуст, создайте AVD в Android Studio → Device Manager. Для Google-входа выберите официальный Google Play system image.");
+                    ui.hyperlink_to("Официальная инструкция по AVD", "https://developer.android.com/studio/run/managing-avds");
                     ui.label("Ожидаемый локальный gRPC-порт (0 — авто)");
                     ui.text_edit_singleline(&mut self.grpc_port);
                 });
@@ -498,10 +632,33 @@ impl eframe::App for LapApp {
                 ui.heading("Telegram");
                 ui.add_enabled_ui(self.bot_state == BotState::Stopped && !self.busy, |ui| {
                     ui.label("Токен отдельного бота (не сохраняется на диск)");
-                    ui.add(egui::TextEdit::singleline(&mut self.token).password(true));
+                    if ui.add(egui::TextEdit::singleline(&mut self.token).password(true)).changed() {
+                        self.pairing_id = None;
+                    }
                     ui.label("Разрешённые числовые user ID через запятую");
                     ui.text_edit_singleline(&mut self.allowed);
                 });
+                let can_pair = !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
+                    && self.pairing_stop.is_none();
+                if ui.add_enabled(can_pair, egui::Button::new("Узнать свой Telegram ID локально")).clicked() {
+                    self.start_pairing();
+                }
+                if let Some(command) = &self.pairing_command {
+                    ui.label("В личном чате с ботом отправьте точную одноразовую команду:");
+                    ui.monospace(command.as_str());
+                    if ui.button("Копировать команду").clicked() { ui.ctx().copy_text(command.clone()); }
+                }
+                if let Some(stop) = &self.pairing_stop {
+                    if ui.add_enabled(!stop.load(Ordering::SeqCst), egui::Button::new("Отменить проверку ID")).clicked() {
+                        self.cancel_pairing();
+                    }
+                }
+                if let Some(id) = self.pairing_id {
+                    ui.monospace(format!("{id}"));
+                    ui.label("Проверьте ID и вставьте вручную в поле разрешённых ID. Доступ пока не выдан.");
+                    if ui.button("Копировать только ID").clicked() { ui.ctx().copy_text(id.to_string()); }
+                    if ui.button("Скрыть ID").clicked() { self.pairing_id = None; }
+                }
                 ui.label(match self.bot_state { BotState::Stopped => "Статус: остановлен", BotState::Running => "Статус: поток запущен", BotState::Stopping => "Статус: останавливается…" });
                 let can_start = !self.busy && self.bot_state == BotState::Stopped && self.privacy.mode() == IDLE
                     && self.runtime.as_ref().is_some_and(|r| r.settings.headless && r.ready);
@@ -607,6 +764,50 @@ mod tests {
         fn key(&self,_:ControlKey)->Result<(),ControlError>{ self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
         fn start(&self)->Result<(),ControlError>{ self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
         fn stop(&self)->Result<(),ControlError>{ self.0.fetch_add(1,Ordering::SeqCst); Ok(()) }
+    }
+    #[test]
+    fn avd_discovery_does_not_apply_results_for_another_path() {
+        let mut app = LapApp::new();
+        app.emulator_path = "current-sdk".into();
+        app.busy = true;
+        assert!(app.tx.send(Event::Avds(PathBuf::from("old-sdk"), Ok(vec!["Old_AVD".into()]))).is_ok());
+        app.drain_events(&egui::Context::default());
+        assert!(app.avd_choices.is_empty());
+        assert!(app.avd_name.is_empty());
+        assert!(app.tx.send(Event::Avds(PathBuf::from("current-sdk"), Ok(vec!["Current_AVD".into()]))).is_ok());
+        app.drain_events(&egui::Context::default());
+        assert_eq!(app.avd_choices, vec![String::from("Current_AVD")]);
+        assert_eq!(app.avd_name, "Current_AVD");
+        assert!(app.runtime.is_none());
+    }
+    #[test]
+    fn pairing_result_never_authorizes_a_user() {
+        let mut app = LapApp::new();
+        app.allowed = "42".into();
+        app.busy = true;
+        app.pairing_stop = Some(Arc::new(AtomicBool::new(false)));
+        assert!(app.tx.send(Event::PairingReady("/id 0123456789abcdef0123456789abcdef".into())).is_ok());
+        assert!(app.tx.send(Event::PairingFinished(PairingOutcome::Found(12345))).is_ok());
+        app.drain_events(&egui::Context::default());
+        assert_eq!(app.allowed, "42");
+        assert_eq!(app.pairing_id, Some(12345));
+        assert!(app.pairing_command.is_none());
+        assert!(app.pairing_stop.is_none());
+        assert!(!app.busy);
+    }
+    #[test]
+    fn cancelled_pairing_ignores_late_challenge_and_result() {
+        let mut app = LapApp::new();
+        app.allowed = "42".into();
+        app.busy = true;
+        app.pairing_stop = Some(Arc::new(AtomicBool::new(true)));
+        assert!(app.tx.send(Event::PairingReady("/id 0123456789abcdef0123456789abcdef".into())).is_ok());
+        assert!(app.tx.send(Event::PairingFinished(PairingOutcome::Found(12345))).is_ok());
+        app.drain_events(&egui::Context::default());
+        assert_eq!(app.allowed, "42");
+        assert!(app.pairing_command.is_none());
+        assert!(app.pairing_id.is_none());
+        assert!(!app.busy);
     }
     #[test]
     fn all_remote_operations_are_disabled_in_private_modes() {

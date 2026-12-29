@@ -1,7 +1,7 @@
 //! Shared manual device control and private Telegram transport.
 mod telegram;
 
-pub use telegram::{parse_allowlist, run_bot, run_bot_with_extension, validate_token, BotConfig, BotExtension};
+pub use telegram::{discover_user_id, parse_allowlist, run_bot, run_bot_with_extension, validate_token, BotConfig, BotExtension};
 
 use std::fmt;
 
