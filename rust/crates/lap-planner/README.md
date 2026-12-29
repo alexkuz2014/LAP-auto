@@ -23,3 +23,14 @@ The implementation pins and verifies the directory handles, holds an exclusive n
 **Release gate:** The Windows native source and seven test functions cross-typechecked with pinned official MSVC standard library and Windows API bindings; Linux planner regression 22/22 passed on this workspace. The independent GitHub [native fixture run](https://github.com/alexkuz2014/LAP-auto/actions/runs/52509506612/job/162451422838) passed 20 tests on Windows, including DPAPI, private ACL, lock, tamper, migration and atomicity. It does not enable the feature in packages or replace the remaining release gates. Cross-compilation/type-check is not native execution. Keep this feature off in distributed builds until Windows-native synthetic tests pass (`cargo test -p lap-planner --features windows-storage --locked`), plus independent OS-user access denial / DPAPI wrong-user decryption rejection, actual junction substitution rejection, and crash/rename durability checks on a supported Windows NTFS system. The native symlink fixture can report a skip if privileges are unavailable; it does not replace the required junction test. If secure open fails, tell the user, preserve the existing file, and allow explicit memory-only mode rather than silently switching. This backend persists the planner only; reminders and tracker settings have their separate existing semantics.
 
 Official API references: [DPAPI protect](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata), [DPAPI unprotect](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptunprotectdata), [ACL inspection](https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo), [handle opening](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew), [rename info](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info), [reparse FSCTL access requirements](https://learn.microsoft.com/openspecs/windows_protocols/ms-fsa/4aeefef8-92c3-4abc-af7a-a610caf8a165).
+
+The native suite also exercises two cases that a changed-byte or optional
+symlink test cannot prove. It substitutes a real NTFS directory junction for
+an initialized synthetic planner folder and checks that opening it refuses the
+reparse point without even recreating the target's lock. Junction setup
+failure fails this test; it cannot report a skip. Separately it replaces the
+snapshot with another private file containing identical valid ciphertext. The
+old session must preserve both its in-memory state and the replacement file;
+only a fresh opt-in session may accept the new file identity. Both tests run
+under the existing `windows-storage` workflow. Neither substitutes for a
+different OS user or a process crash/power-loss test.

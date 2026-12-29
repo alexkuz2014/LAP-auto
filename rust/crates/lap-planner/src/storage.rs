@@ -29,7 +29,7 @@ struct DiskProfile {
     tasks: Vec<DiskTask>,
     audit: Vec<DiskAudit>,
     // v1 is a resource-less schema; new v2 files always include this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_resources", skip_serializing_if = "Option::is_none")]
     resources: Option<Vec<DiskResource>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -41,6 +41,12 @@ struct DiskAudit { at: i64, action: String, task: Option<u64> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiskResource { name: String, amount: u64 }
+
+// Plain Option<T> treats explicit JSON null like an absent field. In v1
+// the field must be absent; in v2 a present field must always be an array.
+fn present_resources<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<DiskResource>>, D::Error> {
+    Vec::<DiskResource>::deserialize(d).map(Some)
+}
 
 fn audit_action(raw: &str) -> Option<&'static str> {
     Some(match raw {
@@ -469,6 +475,19 @@ mod tests {
             assert!(LocalPlanner::open(&path).is_err());assert_eq!(fs::read(&path).unwrap(),data);
             fs::write(&path,b"not valid json").unwrap();
             assert!(LocalPlanner::open(&path).is_err());assert_eq!(fs::read(&path).unwrap(),b"not valid json");
+        }
+        #[test]
+        fn explicit_null_inventory_never_opens_or_migrates() {
+            for version in [1, 2] {
+                let (_dir, parent) = private_dir();
+                let path = parent.join("planner.json");
+                let mut document = sample(version);
+                document["owners"][0]["profiles"][0]["resources"] = Value::Null;
+                let original = serde_json::to_vec(&document).unwrap();
+                write_private(&path, &original);
+                assert!(LocalPlanner::open(&path).is_err(), "accepted v{version} null inventory");
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
         }
         #[test]
         fn symlinks_hardlinks_and_nonprivate_files_rejected() {

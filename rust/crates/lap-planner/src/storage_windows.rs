@@ -579,7 +579,10 @@ mod tests {
         }
         let updated:serde_json::Value=serde_json::from_slice(&unprotect(&fs::read(f.snapshot()).unwrap()).unwrap()).unwrap();
         assert_eq!(updated["schema_version"],SCHEMA_VERSION);assert_eq!(updated["owners"][0]["profiles"][0]["resources"][0]["amount"],3);
-        for bad in [b"not encrypted".to_vec(),protect(b"{\"schema_version\":99,\"owners\":[]}").unwrap(),
+        let mut malformed_legacy:serde_json::Value=serde_json::from_slice(&old).unwrap();
+        malformed_legacy["owners"][0]["profiles"][0]["resources"]=serde_json::Value::Null;
+        for bad in [b"not encrypted".to_vec(),protect(&serde_json::to_vec(&malformed_legacy).unwrap()).unwrap(),
+            protect(b"{\"schema_version\":99,\"owners\":[]}").unwrap(),
             protect(b"{\"schema_version\":2,\"owners\":[],\"token\":\"not-a-token\"}").unwrap()] {
             fs::write(f.snapshot(),&bad).unwrap();assert!(f.open().is_err());assert_eq!(fs::read(f.snapshot()).unwrap(),bad);
         }
@@ -598,6 +601,77 @@ mod tests {
         fs::write(f.snapshot(),b"external tamper").unwrap();
         assert!(p.handle_at(1,"/resource_adjust grain -20",4).unwrap().contains("не применены"));
         assert!(p.handle_at(1,"/resources",5).unwrap().contains("grain: 100"));assert_eq!(fs::read(f.snapshot()).unwrap(),b"external tamper");
+    }
+    #[test]
+    fn windows_native_identical_bytes_in_another_file_are_not_this_session_snapshot() {
+        let f = Fixture::new();
+        let planner = f.open().unwrap();
+        assert!(planner.handle_at(1, "/resource_set grain 45", 1).unwrap().contains("45"));
+        let paths = checked_components(&f.root).unwrap();
+        let volume = verify_local_ntfs(&paths[0]).unwrap();
+        let read = || read_snapshot(&f.snapshot(), &f.user, volume).unwrap().unwrap();
+        let original = read();
+
+        // The second file has the same private ACL and valid ciphertext. It
+        // coexists with the original before rename, so NTFS cannot reuse its ID.
+        let security = PrivateSecurity::new(&f.user).unwrap();
+        let mut replacement = Staging::create(&f.parent(), &security).unwrap();
+        replacement.file.write_all(&original.ciphertext).unwrap();
+        replacement.file.sync_all().unwrap();
+        replacement.publish(&f.snapshot(), true).unwrap();
+        drop(replacement);
+        let replaced = read();
+        assert_ne!(original.id, replaced.id);
+        assert_eq!(original.ciphertext, replaced.ciphertext);
+        assert!(planner.handle_at(1, "/resource_adjust grain -7", 2).unwrap().contains("не применены"));
+        assert!(planner.handle_at(1, "/resources", 3).unwrap().contains("grain: 45"));
+        assert!(read() == replaced, "a refused mutation must preserve the replacement");
+        drop(planner);
+        // A fresh opt-in session can read and mutate it: the previous write
+        // failed on identity, not because of malformed bytes, ACLs or sharing.
+        let reopened = f.open().unwrap();
+        assert!(reopened.handle_at(1, "/resource_adjust grain -7", 4).unwrap().contains("38"));
+    }
+
+    #[test]
+    fn windows_native_substituted_junction_is_refused_before_any_target_write() {
+        use std::{os::windows::fs::MetadataExt, process::Command};
+        use windows_sys::Win32::UI::Shell::FOLDERID_System;
+
+        let link = Fixture::new();
+        let target = Fixture::new();
+        link.initialize();
+        fs::rename(link.parent(), target.parent()).unwrap();
+        fs::remove_file(target.parent().join(LOCK)).unwrap();
+        let original = fs::read(target.snapshot()).unwrap();
+
+        // Resolve cmd.exe from the OS, not PATH or COMSPEC. mklink is a cmd
+        // builtin; its only variable arguments are generated ASCII leaf names.
+        // In particular, never interpolate the user's LocalAppData into a shell
+        // command (it can legitimately contain spaces and shell metacharacters).
+        let mut ptr = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_System, 0, null_mut(), &mut ptr) };
+        let _alloc = TaskAllocation(ptr.cast());
+        assert_eq!(hr, 0);
+        let cmd = PathBuf::from(unsafe { from_native_wide(ptr, 260) }.unwrap()).join("cmd.exe");
+        for name in [&link.leaf, &target.leaf] {
+            assert!(name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+        }
+        let output = Command::new(cmd)
+            .current_dir(&link.root)
+            .args(["/d", "/v:off", "/c", "mklink", "/j", &link.leaf, &target.leaf])
+            .output().unwrap();
+        assert!(output.status.success(), "required NTFS junction setup failed: {}", output.status);
+        assert_ne!(fs::symlink_metadata(link.parent()).unwrap().file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        // Prove the junction actually points at the known disposable target.
+        assert_eq!(fs::canonicalize(link.parent()).unwrap(), fs::canonicalize(target.parent()).unwrap());
+
+        // Do not accept an unrelated failure (e.g. unavailable DPAPI) as
+        // coverage of the directory reparse check.
+        let rejection = link.open().err().expect("junction accepted");
+        assert!(rejection.to_string().contains("links and reparse points are refused"));
+        assert!(!target.parent().join(LOCK).try_exists().unwrap());
+        assert_eq!(fs::read(target.snapshot()).unwrap(), original);
     }
     #[test]
     fn windows_native_reject_hardlinks_oversize_and_nonprivate_acl() {
