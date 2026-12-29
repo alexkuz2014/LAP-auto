@@ -65,6 +65,22 @@ impl LocalPlanner {
         let (storage, owners) = storage::Storage::open(path)?;
         Ok(Self { state: Mutex::new(PlannerState { owners, storage: Some(storage) }) })
     }
+    /// Explicit Windows-only opt-in. The native backend is feature-gated
+    /// pending CI validation. No file is written on unsupported builds.
+    pub fn open_windows_default() -> Result<Self, ControlError> {
+        #[cfg(all(windows, feature = "windows-storage"))]
+        { Self::open(&storage::windows_default_path()?) }
+        #[cfg(not(all(windows, feature = "windows-storage")))]
+        { Err(ControlError::new("Secure Windows planner storage is unavailable in this build; use memory-only planning.")) }
+    }
+    /// Display the exact Windows app data path before asking for local consent.
+    /// This does not create directories or files.
+    pub fn windows_default_path() -> Result<std::path::PathBuf, ControlError> {
+        #[cfg(all(windows, feature = "windows-storage"))]
+        { storage::windows_default_path() }
+        #[cfg(not(all(windows, feature = "windows-storage")))]
+        { Err(ControlError::new("Secure Windows planner storage is unavailable in this build.")) }
+    }
     pub fn is_persistent(&self) -> bool {
         self.state.lock().map(|state| state.storage.is_some()).unwrap_or(false)
     }

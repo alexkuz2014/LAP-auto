@@ -1,6 +1,6 @@
 //! Versioned, strictly validated local planner snapshots. Authentication and
 //! device settings are not part of this format. Unix files must be private;
-//! other platforms fail closed until equivalent ACL verification is available.
+//! Windows additionally supports an opt-in, feature-gated native DPAPI backend.
 use super::{
     valid_alias, valid_label, Audit, Category, Owner, Profile, Task, TaskState,
     MAX_AUDIT, MAX_NEXT_ID, MAX_OWNER_ID, MAX_OWNERS, MAX_PROFILES, MAX_RESOURCES,
@@ -295,9 +295,15 @@ mod unix {
 #[cfg(unix)]
 pub(crate) use unix::Storage;
 
-#[cfg(not(unix))]
+#[cfg(all(windows, feature = "windows-storage"))]
+#[path = "storage_windows.rs"]
+mod windows;
+#[cfg(all(windows, feature = "windows-storage"))]
+pub(crate) use windows::{Storage, default_path as windows_default_path};
+
+#[cfg(not(any(unix, all(windows, feature = "windows-storage"))))]
 pub(crate) struct Storage;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, feature = "windows-storage"))))]
 impl Storage {
     pub(crate) fn open(_: &Path) -> Result<(Self,BTreeMap<i64,Owner>),ControlError> {
         Err(err("Secure local planner file permissions are not implemented on this platform; use memory-only planning."))
@@ -512,7 +518,7 @@ mod tests {
             assert!(LocalPlanner::open(&path).is_err());assert_eq!(fs::metadata(&path).unwrap().len(),(MAX_FILE_BYTES+1) as u64);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, all(windows, feature = "windows-storage"))))]
     #[test]
     fn nonunix_local_storage_explicitly_fails_closed() {
         assert!(LocalPlanner::open(Path::new("planner.json")).is_err());
