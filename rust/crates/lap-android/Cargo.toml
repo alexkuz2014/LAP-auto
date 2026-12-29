@@ -1,0 +1,12 @@
+[package]
+name = "lap-android"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "lap_android"
+crate-type = ["rlib", "cdylib"]
+
+# This local consent guard deliberately does not link the Telegram transport,
+# an Android emulator or any privileged device-control interface.
+[dependencies]

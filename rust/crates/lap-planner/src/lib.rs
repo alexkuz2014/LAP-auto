@@ -8,7 +8,9 @@ const MAX_PROFILES: usize = 12;
 const MAX_TASKS: usize = 100;
 const MAX_AUDIT: usize = 50;
 const MAX_OWNERS: usize = 64;
-const HELP: &str = "Планировщик (локально, данные исчезают при остановке):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
+const MAX_RESOURCES: usize = 32;
+const MAX_RESOURCE_AMOUNT: u64 = 1_000_000_000_000;
+const HELP: &str = "Планировщик (локально, данные исчезают при остановке):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/today — задачи на ближайшие 24 часа\n/category <категория> — задачи категории\n/resources — ручной инвентарь\n/resource_set <имя> <число> — указать остаток\n/resource_adjust <имя> <+/-число> — изменить остаток\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/task_archive — убрать из активной истории завершённые/отменённые\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Category { Construction, Research, Resources, Troops, Heroes, Equipment, Alliance, Events, Caravans, Rewards, Shield, Reports }
@@ -33,7 +35,7 @@ enum TaskState { Open, Done, Cancelled }
 struct Task { id:u64, category:Category, due:i64, label:String, state:TaskState }
 struct Audit { at:i64, action:&'static str, task:Option<u64> }
 #[derive(Default)]
-struct Profile { next_id:u64, tasks:Vec<Task>, audit:Vec<Audit> }
+struct Profile { next_id:u64, tasks:Vec<Task>, audit:Vec<Audit>, resources:BTreeMap<String,u64> }
 struct Owner { selected:String, profiles:BTreeMap<String, Profile> }
 impl Default for Owner {
     fn default()->Self { Self { selected:"default".into(), profiles:BTreeMap::from([("default".into(),Profile::default())]) } }
@@ -43,9 +45,10 @@ pub struct LocalPlanner { owners:Mutex<BTreeMap<i64,Owner>> }
 impl LocalPlanner {
     // The local transport must verify user identity before invoking this extension.
     // Even then each key gets an independent owner/profile namespace.
+    fn accepts_name(cmd:&str)->bool { matches!(cmd,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/today"|"/category"|"/resources"|"/resource_set"|"/resource_adjust"|"/task_done"|"/task_cancel"|"/task_archive"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train") || cmd.strip_prefix('/').and_then(Category::parse).is_some() }
     pub fn handle_at(&self, owner_id:i64, command:&str, now:i64)->Option<String> {
         let cmd=command.split_whitespace().next()?;
-        if !matches!(cmd,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/task_done"|"/task_cancel"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train") { return None; }
+        if !Self::accepts_name(cmd) { return None; }
         if owner_id<=0 || now<0 || command.len()>512 || command.chars().any(|c| c.is_control()) { return Some("Некорректная команда планировщика.".into()); }
         if cmd=="/plan" { return Some(HELP.into()); }
         if cmd.starts_with("/calc_") { return Some(calculator(command)); }
@@ -68,7 +71,12 @@ impl LocalPlanner {
         let profile=owner.profiles.get_mut(&selected).expect("owned selected profile exists");
         let reply=match cmd {
             "/task_add" => add_task(profile, &args, now),
-            "/tasks" if args.len()==1 => list_tasks(profile, &selected, now),
+            "/tasks" if args.len()==1 => list_tasks(profile, &selected, now, None, false),
+            "/today" if args.len()==1 => list_tasks(profile, &selected, now, None, true),
+            "/category" if args.len()==2 => match Category::parse(args[1]) {Some(category)=>list_tasks(profile,&selected,now,Some(category),false),None=>"Неизвестная категория, см. /plan.".into()},
+            "/resources" if args.len()==1 => resource_list(profile,&selected),
+            "/resource_set"|"/resource_adjust" => resource_change(profile,&args,now,cmd=="/resource_adjust"),
+            "/task_archive" if args.len()==1 => {let before=profile.tasks.len(); profile.tasks.retain(|t|t.state==TaskState::Open);let removed=before-profile.tasks.len();audit(profile,now,"tasks_archived",None);format!("Завершённых/отменённых задач убрано: {removed}. Открытые сохранены.")},
             "/task_done"|"/task_cancel" => finish(profile,&args,now,if cmd=="/task_done"{TaskState::Done}else{TaskState::Cancelled}),
             "/report" if args.len()==1 => {
                 let mut counts=[0usize;3];for task in &profile.tasks { counts[match task.state {TaskState::Open=>0,TaskState::Done=>1,TaskState::Cancelled=>2}]+=1; }
@@ -78,13 +86,14 @@ impl LocalPlanner {
                 let lines=profile.audit.iter().rev().take(10).map(|a|match a.task {Some(id)=>format!("UTC {} | {} | #{}",a.at,a.action,id),None=>format!("UTC {} | {}",a.at,a.action)}).collect::<Vec<_>>();
                 if lines.is_empty(){"Журнал пуст.".into()}else{format!("Локальный журнал (секунды Unix):\n{}",lines.join("\n"))}
             },
+            other if args.len()==1 && other.strip_prefix('/').and_then(Category::parse).is_some()=>list_tasks(profile,&selected,now,other.strip_prefix('/').and_then(Category::parse),false),
             _=>"Используйте /plan для списка команд.".into(),
         };
         Some(reply)
     }
 }
 impl BotExtension for LocalPlanner {
-    fn accepts(&self, command_name:&str)->bool { matches!(command_name,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/task_done"|"/task_cancel"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train") }
+    fn accepts(&self, command_name:&str)->bool { Self::accepts_name(command_name) }
     fn handle(&self, owner_id:i64, command:&str)->Option<String> {
         let now=SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs().min(i64::MAX as u64) as i64;
         self.handle_at(owner_id,command,now)
@@ -105,10 +114,32 @@ fn add_task(p:&mut Profile,args:&[&str],now:i64)->String {
     p.tasks.push(Task{id,category,due,label,state:TaskState::Open});audit(p,now,"task_created",Some(id));
     format!("Задача #{id} ({}) запланирована через {minutes} мин. Действия в игре не выполняются.",category.name())
 }
-fn list_tasks(p:&Profile,name:&str,now:i64)->String {
-    let mut tasks=p.tasks.iter().filter(|t|t.state==TaskState::Open).collect::<Vec<_>>();tasks.sort_by_key(|t|(t.due,t.id));let total=tasks.len();
+fn list_tasks(p:&Profile,name:&str,now:i64,category:Option<Category>,today:bool)->String {
+    let mut tasks=p.tasks.iter().filter(|t|t.state==TaskState::Open && category.is_none_or(|c|t.category==c) && (!today || t.due<=now.saturating_add(86_400))).collect::<Vec<_>>();tasks.sort_by_key(|t|(t.due,t.id));let total=tasks.len();
     let lines=tasks.into_iter().take(12).map(|t|{let remaining=t.due.saturating_sub(now);let status=if remaining<=0{"срок наступил".into()}else{format!("через {} мин",(remaining+59)/60)};format!("#{} [{}] {} — {}",t.id,t.category.name(),t.label,status)}).collect::<Vec<_>>();
     if lines.is_empty(){format!("Профиль {name}: открытых задач нет.")}else{format!("Профиль {name}: {total} открытых задач (до 12 ближайших)\n{}",lines.join("\n"))}
+}
+fn resource_list(p:&Profile,name:&str)->String {
+    let lines=p.resources.iter().map(|(key,value)|format!("{key}: {value}")).collect::<Vec<_>>();
+    // Inventory is explicitly user-entered, not an observed in-game balance.
+    if lines.is_empty(){format!("Профиль {name}: ручной инвентарь пуст. /resource_set <имя> <число>")}else{format!("Профиль {name}: введённые вами остатки (не live-данные)\n{}",lines.join("\n"))}
+}
+fn resource_change(p:&mut Profile,args:&[&str],now:i64,adjust:bool)->String {
+    if args.len()!=3 || !valid_alias(args[1]) {return "Использование: /resource_set grain 100 или /resource_adjust grain -20. Имя 1–24 латинских букв/цифр, -/_.".into();}
+    let key=args[1];
+    if !p.resources.contains_key(key)&&p.resources.len()>=MAX_RESOURCES{return "Лимит 32 ручных ресурсов достигнут.".into();}
+    let old=p.resources.get(key).copied().unwrap_or(0);
+    let value=if adjust {
+        let raw=args[2];let Some(sign)=raw.as_bytes().first().copied() else{return "Изменение укажите с + или -.".into();};
+        if sign!=b'+'&&sign!=b'-' {return "Изменение укажите с + или -.".into();}
+        let Some(delta)=positive(&raw[1..],MAX_RESOURCE_AMOUNT) else{return "Некорректное изменение.".into();};
+        let result=if sign==b'+'{old.checked_add(delta)}else{old.checked_sub(delta)};
+        let Some(result)=result.filter(|v|*v<=MAX_RESOURCE_AMOUNT) else{return "Остаток вышел бы за допустимые пределы; изменение не сохранено.".into();};result
+    }else{
+        let Some(result)=nonnegative(args[2],MAX_RESOURCE_AMOUNT)else{return "Остаток: целое 0–1000000000000.".into();};result
+    };
+    p.resources.insert(key.into(),value);audit(p,now,if adjust{"resource_adjusted"}else{"resource_set"},None);
+    format!("Введённый остаток {key}: {value}. Не изменяет игру.")
 }
 fn finish(p:&mut Profile,args:&[&str],now:i64,state:TaskState)->String {
     if args.len()!=2{return "Нужен номер задачи (см. /tasks).".into();}
@@ -139,5 +170,7 @@ fn calculator(command:&str)->String {
     #[test] fn owner_and_profile_isolation(){let p=LocalPlanner::default();assert!(p.handle_at(1,"/profile alpha",10).unwrap().contains("alpha"));p.handle_at(1,"/task_add construction 30 Upgrade lab",10);assert!(p.handle_at(1,"/tasks",20).unwrap().contains("Upgrade lab"));assert!(!p.handle_at(2,"/tasks",20).unwrap().contains("Upgrade lab"));p.handle_at(1,"/profile beta",20);assert!(!p.handle_at(1,"/tasks",20).unwrap().contains("Upgrade lab"));assert!(p.handle_at(1,"/task_done 1",20).unwrap().contains("не найдена"));p.handle_at(1,"/profile alpha",20);assert!(p.handle_at(1,"/task_done 1",20).unwrap().contains("выполненной"));assert!(p.handle_at(1,"/report",20).unwrap().contains("выполнено вручную: 1"));}
     #[test] fn unknown_cmd_and_bad_input(){let p=LocalPlanner::default();assert!(p.handle_at(1,"/screen",0).is_none());assert!(p.handle_at(-1,"/tasks",0).unwrap().contains("Некорректная"));assert!(p.handle_at(1,"/task_add fake 1 foo",10).unwrap().contains("Неизвестная"));assert!(p.handle_at(1,"/task_add research 0 foo",10).unwrap().contains("Минуты"));assert!(p.handle_at(1,"/profiles",10).unwrap().contains("default"));}
     #[test] fn due_and_audit(){let p=LocalPlanner::default();p.handle_at(1,"/task_add shield 1 Renew manually",100);assert!(p.handle_at(1,"/tasks",160).unwrap().contains("срок наступил"));assert!(p.handle_at(1,"/task_cancel 1",161).unwrap().contains("отменена"));assert!(p.handle_at(1,"/audit",200).unwrap().contains("task_cancelled"));assert!(!p.handle_at(1,"/audit",200).unwrap().contains("Renew manually"));}
+    #[test] fn category_and_inventory_are_owner_scoped(){let p=LocalPlanner::default();p.handle_at(1,"/task_add construction 15 Build",100);p.handle_at(1,"/task_add heroes 2880 Hero",100);assert!(p.handle_at(1,"/construction",100).unwrap().contains("Build"));assert!(!p.handle_at(1,"/today",100).unwrap().contains("Hero"));assert!(p.handle_at(1,"/resource_set grain 100",100).unwrap().contains("100"));assert!(p.handle_at(1,"/resource_adjust grain -20",101).unwrap().contains("80"));assert!(p.handle_at(1,"/resource_adjust grain -81",101).unwrap().contains("не сохранено"));assert!(p.handle_at(1,"/resources",101).unwrap().contains("grain: 80"));assert!(!p.handle_at(2,"/resources",101).unwrap().contains("grain"));p.handle_at(1,"/profile second",101);assert!(!p.handle_at(1,"/resources",101).unwrap().contains("grain"));}
+    #[test] fn archive_does_not_remove_open_tasks(){let p=LocalPlanner::default();p.handle_at(1,"/task_add shield 10 Keep",0);p.handle_at(1,"/task_add rewards 5 Complete",0);p.handle_at(1,"/task_done 2",1);assert!(p.handle_at(1,"/task_archive",2).unwrap().contains("1"));assert!(p.handle_at(1,"/tasks",2).unwrap().contains("Keep"));assert!(!p.handle_at(1,"/tasks",2).unwrap().contains("Complete"));}
     #[test] fn calculations(){let p=LocalPlanner::default();assert!(p.handle_at(1,"/calc_time 60 100",0).unwrap().contains("0 ч 30 мин"));assert!(p.handle_at(1,"/calc_resources 200 50 100",0).unwrap().contains("1 ч 30 мин"));assert!(p.handle_at(1,"/calc_train 100 30 2",0).unwrap().contains("0 ч 25 мин"));assert!(p.handle_at(1,"/calc_resources 100 200 10",0).unwrap().contains("Не хватает: 0"));}
 }
