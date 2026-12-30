@@ -12,6 +12,7 @@ pub enum Incident {
     AndroidLaunch,
     SdkSetup,
     EarlyExit,
+    VisibleSessionEnded,
     StopUnconfirmed,
     Unknown,
 }
@@ -23,6 +24,7 @@ impl Incident {
             Self::AndroidLaunch => "ANDROID_LAUNCH",
             Self::SdkSetup => "SDK_SETUP",
             Self::EarlyExit => "EARLY_EXIT",
+            Self::VisibleSessionEnded => "VISIBLE_SESSION_ENDED",
             Self::StopUnconfirmed => "STOP_UNCONFIRMED",
             Self::Unknown => "UNKNOWN",
         }
@@ -35,6 +37,7 @@ impl Incident {
             Self::AndroidLaunch => "Запуск Android не подтверждён",
             Self::SdkSetup => "Сбой подготовки Android SDK",
             Self::EarlyExit => "Android завершился при запуске",
+            Self::VisibleSessionEnded => "Видимый сеанс завершился после запуска, причина не определена",
             Self::StopUnconfirmed => "Остановка Android не подтверждена",
             Self::Unknown => "Сбой: причина не определена",
         }
@@ -211,6 +214,7 @@ mod tests {
             Incident::AndroidLaunch,
             Incident::SdkSetup,
             Incident::EarlyExit,
+            Incident::VisibleSessionEnded,
             Incident::StopUnconfirmed,
             Incident::Unknown,
         ];

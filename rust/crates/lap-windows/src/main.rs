@@ -23,7 +23,7 @@ use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
-use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleProcessStatus};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
 use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
@@ -40,6 +40,8 @@ use std::{
     time::Duration,
 };
 
+const LOGIN_HINT: &str = "Войдите в официальном окне Android, затем закройте его обычным способом. Снимки и Telegram отключены.";
+const LOGIN_DONE: &str = "Окно закрыто · запустить в фоне";
 const INITIAL_HINT: &str = "План доступен без Telegram и Android. Установку SDK можно начать отдельно.";
 const IDLE: u8 = 0;
 const REMOTE: u8 = 1;
@@ -122,7 +124,7 @@ impl LaunchSettings {
 }
 #[derive(Clone)]
 struct RuntimeInfo {
-    control: Arc<dyn Control>,
+    control: Arc<ManagedEmulator>,
     settings: LaunchSettings,
     ready: bool,
 }
@@ -161,6 +163,7 @@ enum Work {
     Provision { approved: bool, stop: Arc<AtomicBool> },
     Stop,
     Status,
+    VisibleStatus(u64),
     Barrier(u64),
     Refresh(u64),
     InspectGame(u64, GameLanguage, lap_field_guide::Focus),
@@ -181,6 +184,7 @@ enum Event {
     LaunchCheckFailed(String),
     StartupFeedback(Incident, String),
     Status(String),
+    VisibleStatus(u64, Option<VisibleProcessStatus>),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
@@ -312,7 +316,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                         }
                         let ctl=Arc::new(emulator);
                         if ctl.start().is_ok() {
-                            report(&dev, DevEvent::LaunchFinished, DevClass::Succeeded, None);
+                            report(&dev, DevEvent::LaunchFinished, if settings.headless { DevClass::Succeeded } else { DevClass::ProcessLive }, None);
                             runtime = Some(RuntimeInfo { control: ctl, settings, ready: true });
                             let _ = tx.send(Event::Runtime(runtime.clone(), true));
                         } else {
@@ -343,6 +347,29 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                 report(&dev, DevEvent::StopFinished, if ok { DevClass::Succeeded } else { DevClass::Failed }, None);
                 if ok { runtime = None; } else if let Some(r) = runtime.as_mut() { r.ready = false; }
                 let _ = tx.send(Event::Runtime(runtime.clone(), ok));
+            }
+            Work::VisibleStatus(epoch) => {
+                let Ok(_guard) = privacy.gate.lock() else {
+                    let _ = tx.send(Event::VisibleStatus(epoch, None));
+                    continue;
+                };
+                if privacy.epoch() != epoch || privacy.mode() != LOGIN { continue; }
+                let observation = match &runtime {
+                    Some(r) if !r.settings.headless => r.control.visible_process_status().ok(),
+                    None => Some(VisibleProcessStatus::NotRunning),
+                    Some(_) => None,
+                };
+                let (class, code) = match observation {
+                    Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (DevClass::ExitObserved, launcher_exit_code),
+                    Some(VisibleProcessStatus::NotRunning) => (DevClass::NoOwnedProcess, None),
+                    Some(VisibleProcessStatus::Running) => (DevClass::ProcessLive, None),
+                    None => (DevClass::Unavailable, None),
+                };
+                report(&dev, DevEvent::VisibleStatus, class, code);
+                if matches!(observation, Some(VisibleProcessStatus::Exited { .. } | VisibleProcessStatus::NotRunning)) {
+                    runtime = None;
+                }
+                let _ = tx.send(Event::VisibleStatus(epoch, observation));
             }
             Work::Status => {
                 let status = match privacy.gate.lock() {
@@ -651,7 +678,7 @@ impl LapApp {
         } else { TrackerExtension::disabled() };
         let link=self.link_ui.begin(self.local_session.as_deref(),ids.clone());
         let config = BotConfig { token: self.token.trim().into(), allowed_user_ids: ids };
-        let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: Arc::clone(&runtime.control), privacy: Arc::clone(&self.privacy) });
+        let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: runtime.control.clone(), privacy: Arc::clone(&self.privacy) });
         let stop = Arc::new(AtomicBool::new(false));
         self.bot_stop = Some(Arc::clone(&stop));
         self.bot_state = BotState::Running;
@@ -802,7 +829,7 @@ impl LapApp {
                     self.status = if !ok {
                         "Операция эмулятора не подтверждена. Проверьте SDK/AVD и состояние; Telegram выключен."
                     } else if visible {
-                        "Видимое окно Android запускается. Войдите в Google в официальном окне; локальные снимки и Telegram отключены."
+                        "Процесс Android запущен. Дождитесь официального окна для входа в Google. Загрузка и вход не проверены."
                     } else if self.runtime.is_some() {
                         "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
                     } else { "Эмулятор остановлен." }.into();
@@ -883,6 +910,29 @@ impl LapApp {
                         Err(_) => {
                             self.avd_choices.clear();
                             self.status = "Не удалось получить список AVD. Проверьте путь к официальному SDK; при необходимости укажите имя вручную.".into();
+                        }
+                    }
+                }
+                Event::VisibleStatus(epoch, observed) => {
+                    // A late reply must not erase a replacement session or private inputs.
+                    if self.privacy.epoch() != epoch || self.privacy.mode() != LOGIN { continue; }
+                    match observed {
+                        Some(VisibleProcessStatus::Running) => {
+                            self.status = "Процесс Android работает. Появление окна, загрузка Android и вход в Google не проверены.".into();
+                        }
+                        None => self.status = "Не удалось проверить процесс Android. Сеанс не изменён.".into(),
+                        Some(result) => {
+                            self.runtime = None;
+                            self.clear_preview();
+                            self.privacy.set(IDLE);
+                            self.setup_open = true;
+                            self.incident = Incident::NoIncident;
+                            self.support_feedback = Default::default();
+                            self.status = if let VisibleProcessStatus::Exited { launcher_exit_code } = result {
+                                self.incident = Incident::VisibleSessionEnded;
+                                let code = launcher_exit_code.map(|n|format!(" Код процесса запуска: {n}.")).unwrap_or_default();
+                                format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена. Если вы закрыли окно после входа, нажмите «Запустить Android». Если оно исчезло само, откройте «Папка журналов».")
+                            } else { "Управляемого процесса Android сейчас нет. Можно выбрать режим запуска снова.".into() };
                         }
                     }
                 }
@@ -1197,14 +1247,14 @@ impl LapApp {
             let visible=!runtime.settings.headless;
             design::card(ui, |ui| {
                 design::title(ui,Icon::Shield,if visible{"Режим входа"}else{"02 · Сеанс Android"});
-                design::muted(ui,if visible{"Войдите в официальном окне Android. Затем закройте его обычным способом и нажмите кнопку ниже. Снимки и Telegram отключены."}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
+                design::muted(ui,if visible{LOGIN_HINT}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
                 if visible {
-                    if design::action(ui,"Окно закрыто · запустить в фоне",Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
+                    if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                 } else {
                     if design::action(ui,"Открыть Google-вход",Icon::Shield,false,!self.busy).clicked(){self.request_launch(false);}
                 }
                 ui.horizontal(|ui| {
-                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(Work::Status);}
+                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(if visible {Work::VisibleStatus(self.privacy.epoch())} else {Work::Status});}
                     if design::icon_button(ui,Icon::Stop,"Остановить эмулятор",!self.busy).clicked(){self.transition(Pending::Stop);}
                     design::muted(ui,"Проверить / остановить");
                 });
@@ -1227,8 +1277,9 @@ impl LapApp {
         design::section(ui,"Локальный экран","Ручной просмотр · без автоматических снимков.");
         if self.privacy.mode()==LOGIN {
             design::card(ui, |ui| {
-                design::placeholder(ui,Icon::Shield,"Защищённый режим","Используйте официальное видимое окно Android для входа. Снимки и Telegram отключены.");
-                if design::action(ui,"Вход завершён · скрыть",Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
+                design::placeholder(ui,Icon::Shield,"Защищённый режим",LOGIN_HINT);
+                if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
+                if design::action(ui,"Проверить состояние Android",Icon::Refresh,false,!self.busy&&self.runtime.is_some()).clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
                 if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy&&self.runtime.is_some()).clicked(){self.transition(Pending::Stop);}
             });
             self.status_card(ui);return;
@@ -1555,6 +1606,34 @@ mod tests {
             click_label(&mut app,&ctx,w,"Обзор");assert!(app.tab==Tab::Overview);
             assert!(app.runtime.is_none()&&app.bot_state==BotState::Stopped&&app.token.is_empty());
         }
+    }
+
+    #[test]
+    fn visible_screen_status_click_is_local_and_late_exit_retires_only_its_session() {
+        let mut app = LapApp::new();
+        let ctx = egui::Context::default(); design::configure(&ctx);
+        let (work, calls) = mpsc::channel();
+        app.worker = work;
+        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, avd_root: None };
+        app.runtime = Some(RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true });
+        let epoch = app.privacy.set(LOGIN);
+        app.tab = Tab::Device;
+        assert!(text_at(&portrait_frame(&mut app, &ctx, 414., vec![]), LOGIN_DONE).is_some());
+        click_label(&mut app, &ctx, 414., "Проверить состояние Android");
+        assert!(matches!(calls.try_recv().unwrap(), Work::VisibleStatus(e) if e == epoch));
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Running))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.status.contains("не проверены") && app.runtime.is_some());
+        let next = app.privacy.set(LOGIN);
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.runtime.is_some());
+        app.tx.send(Event::VisibleStatus(next, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.runtime.is_none() && app.privacy.mode() == IDLE && app.setup_open);
+        assert!(app.status.contains("23") && app.status.contains("Причина не определена"));
+        assert_eq!(app.incident, Incident::VisibleSessionEnded);
+        assert!(calls.try_recv().is_err());
     }
 
     #[test]

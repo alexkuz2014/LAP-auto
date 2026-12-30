@@ -6,14 +6,14 @@ use std::{path::Path, time::{SystemTime, UNIX_EPOCH}};
 pub(crate) enum DevEvent {
     AppStart, SetupDetect, Provision, AccelerationCheck, LaunchRequested,
     LaunchFinished, StopRequested, StopFinished, WorkerExit, AppExit,
-    ConsoleSuppression,
+    ConsoleSuppression, VisibleStatus,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
     Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
     AccelUnavailable, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
-    ImageMissing, ResourceLimit, Unknown,
+    ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
 }
 
 const HEADER: &[u8] = b"LAP-auto developer diagnostics v1\n";

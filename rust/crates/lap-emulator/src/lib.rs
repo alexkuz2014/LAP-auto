@@ -88,6 +88,18 @@ impl EmulatorResources {
     }
 }
 
+/// A local process observation for the visible, single-AVD sign-in flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibleProcessStatus {
+    /// The owned process/job is live; window visibility, guest boot and login are unknown.
+    Running,
+    /// No retained invocation to observe. This is not an observed exit.
+    NotRunning,
+    /// Entire owned process/job is gone. Code belongs to the launcher, not to
+    /// the guest or necessarily the QEMU worker. Cause is intentionally unknown.
+    Exited { launcher_exit_code: Option<i32> },
+}
+
 /// One owned emulator invocation. No global process matching or adoption.
 pub struct ManagedEmulator {
     config: EmulatorConfig,
@@ -152,6 +164,12 @@ impl OwnedChild {
         }}
         #[cfg(not(windows))]
         match self { Self::Group { child, .. } => StartupDiagnostic::new(stage,child.try_wait().ok().flatten().and_then(|s|s.code()),None) }
+    }
+    fn launcher_exit_code(&mut self) -> Option<i32> {
+        match self {
+            #[cfg(windows)] Self::WindowsJob(child) => child.launcher_exit_code(),
+            #[cfg(not(windows))] Self::Group { child, .. } => child.try_wait().ok().flatten().and_then(|s| s.code()),
+        }
     }
     fn stop_classifying(&self) {
         #[cfg(windows)]
@@ -717,6 +735,20 @@ impl ManagedEmulator {
         if !running { *state = None; }
         Ok(running)
     }
+    /// One explicit local status check. No gRPC, guest input/output, polling,
+    /// forced shutdown, or discovery. Retire only a conclusively exited job.
+    pub fn visible_process_status(&self) -> Result<VisibleProcessStatus, ControlError> {
+        if self.config.headless || self.registry_identity.is_some() {
+            return Err(err("Visible process status requires a local visible session."));
+        }
+        let mut state = self.lock()?;
+        let Some(owned) = state.as_mut() else { return Ok(VisibleProcessStatus::NotRunning); };
+        if !owned.visible_only { return Err(err("Not a visible-only local session.")); }
+        if !owned.has_exited()? { return Ok(VisibleProcessStatus::Running); }
+        let launcher_exit_code = owned.child.launcher_exit_code();
+        *state = None;
+        Ok(VisibleProcessStatus::Exited { launcher_exit_code })
+    }
     /// Last failed launch, containing only enum-derived guidance and an optional
     /// launcher exit code. A new successful launch clears the previous result.
     pub fn startup_diagnostic(&self) -> Option<StartupDiagnostic> {
@@ -949,7 +981,10 @@ mod tests {
     fn private_live_process_fixture(){
         let Some(root)=std::env::var_os("ANDROID_EMULATOR_DISCOVERY_DIR").map(PathBuf::from).filter(|p|p.join("lap-live-fixture.marker").is_file()) else{return};
         let deadline=Instant::now()+Duration::from_secs(8);
-        while Instant::now()<deadline&&!root.join("lap-live-fixture.closed").is_file(){thread::sleep(Duration::from_millis(25));}
+        while Instant::now()<deadline && !root.join("lap-live-fixture.closed").is_file() {
+            if root.join("lap-live-fixture.nonzero").is_file() { std::process::exit(23); }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn fixture_owned(visible_only:bool)->Owned {
@@ -988,6 +1023,38 @@ mod tests {
         let deadline=Instant::now()+Duration::from_secs(5);
         while service.is_owned_running().unwrap(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(25));}
         service.stop().unwrap(); // normal-close proof permits explicit headless restart
+    }
+
+    #[test]
+    fn visible_status_reports_post_grace_exit_once_without_guessing_why() {
+        for (marker, code) in [("lap-live-fixture.closed", 0), ("lap-live-fixture.nonzero", 23)] {
+            let mut cfg = config(); cfg.headless = false;
+            let service = ManagedEmulator::new(cfg).unwrap();
+            assert_eq!(service.visible_process_status().unwrap(), VisibleProcessStatus::NotRunning);
+            let mut owned = fixture_owned(true);
+            let root = fs::canonicalize(owned._discovery.path()).unwrap();
+            let mut stage = Stage::Preflight;
+            service.await_startup(&mut owned, &root, &mut stage, Duration::from_secs(5), Duration::from_millis(200)).unwrap();
+            *service.lock().unwrap() = Some(owned);
+            assert_eq!(service.visible_process_status().unwrap(), VisibleProcessStatus::Running);
+            assert!(service.screenshot().is_err());
+            fs::write(root.join(marker), b"offline fixture").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match service.visible_process_status().unwrap() {
+                    VisibleProcessStatus::Running => {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    result => {
+                        assert_eq!(result, VisibleProcessStatus::Exited { launcher_exit_code: Some(code) });
+                        break;
+                    }
+                }
+            }
+            assert_eq!(service.visible_process_status().unwrap(), VisibleProcessStatus::NotRunning);
+        }
+        assert!(ManagedEmulator::new(config()).unwrap().visible_process_status().is_err());
     }
 
     #[test]
