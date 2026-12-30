@@ -22,14 +22,41 @@ pub enum ControlKey {
     Home,
 }
 
+/// Bounded local diagnostic for Telegram's update receiver. It never contains
+/// remote descriptions, request URLs, tokens, challenge contents, or chat IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelegramReceiverIssue { Conflict, Unauthorized, Transport, RateLimited, Other }
+
+impl TelegramReceiverIssue {
+    pub fn hint_ru(self) -> &'static str {
+        match self {
+            Self::Conflict => "Telegram 409: другой экземпляр бота получает обновления или настроен webhook. Для этого бота оставьте один получатель. Для параллельного теста используйте отдельного бота. Менять токен не требуется.",
+            Self::Unauthorized => "Telegram отклонил токен (401). Проверьте токен выбранного бота в локальных настройках; не отправляйте его в чат.",
+            Self::Transport => "Не удалось связаться с Telegram или прочитать ответ сервиса. Проверьте соединение и повторите позже.",
+            Self::RateLimited => "Telegram временно ограничил запросы. Подождите и повторите позже.",
+            Self::Other => "Не удалось завершить запрос к Telegram. Проверьте локальные настройки и повторите позже.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlError {
     message: String,
+    // None for device errors and local validation; never infer type from text.
+    receiver_issue: Option<TelegramReceiverIssue>,
 }
 
 impl ControlError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into() }
+        Self { message: message.into(), receiver_issue: None }
+    }
+
+    pub(crate) fn receiver(message: String, issue: TelegramReceiverIssue) -> Self {
+        Self { message, receiver_issue: Some(issue) }
+    }
+
+    pub fn telegram_receiver_issue(&self) -> Option<TelegramReceiverIssue> {
+        self.receiver_issue
     }
 
     pub fn message(&self) -> &str {

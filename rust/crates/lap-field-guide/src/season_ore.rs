@@ -109,7 +109,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         }
     }
     (matched.len() >= 2 && matched.iter().any(|p|p.numbered))
-        .then_some(Finding{scene:SCENE,detail:DETAIL,target:None})
+        .then_some(Finding {measurement:None,scene:SCENE,detail:DETAIL,target:None})
 }
 
 #[cfg(test)]

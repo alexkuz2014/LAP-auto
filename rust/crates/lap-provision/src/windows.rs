@@ -274,7 +274,7 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
 
 /// Separate explicitly selected managed profiles. The same per-user SDK and
 /// exact official Play image are reused; no SDK updates if verified ready.
-pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],cancel:&AtomicBool,progress:&impl Fn(ProvisionEvent))->Result<Vec<ManagedAvdInstance>,ProvisionError>{
+pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],cancel:&AtomicBool,manual_gib:Option<u64>,progress:&impl Fn(ProvisionEvent))->Result<Vec<ManagedAvdInstance>,ProvisionError>{
     use super::multi::{managed_instance,validate_plan_for_provisioning,verified_managed_sdk};
     if !cfg!(target_arch="x86_64") { return Err(err("Managed multi-AVD setup supports Windows x64 only.")); }
     let base=managed_base()?;
@@ -283,6 +283,12 @@ pub(super) fn provision_many(config:&ProvisionConfig,specs:&[ManagedAvdSpec],can
     // Validate all selected names and profile conflicts before any setup work.
     let plan=plan_managed_avds(config,specs)?;
     validate_plan_for_provisioning(config,&plan)?;
+    // Always validate the path and read capacity again immediately before the
+    // first write. Reusing an already installed set is not a new download.
+    let disk=probe_managed_disk(config)?;
+    if !plan.sdk_ready || plan.entries.iter().any(|e|matches!(e.action,ManagedAvdAction::CreateFresh)) {
+        disk.check(plan.estimate.estimated_free_disk_gib,manual_gib)?;
+    }
     create_private_dir(&base)?;create_private_dir(&config.sdk_root)?;create_private_dir(&config.avd_root)?;
     let lock_path=base.join("provision.lock");
     if fs::symlink_metadata(&lock_path).is_ok() && !real_file(&lock_path) {return Err(err("Managed setup lock is not a regular file."));}

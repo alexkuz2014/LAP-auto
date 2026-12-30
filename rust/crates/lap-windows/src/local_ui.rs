@@ -7,18 +7,22 @@ use lap_local::{Category, LocalAction, PlannerAction, ReminderAction, TrackerAct
 mod routine_ui;
 use routine_ui::RoutineUi;
 
+#[path = "plan_transfer.rs"]
+mod transfer;
+
 pub enum LocalCommand { Execute(LocalAction), SetTracker(Option<String>) }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal, Lab }
+enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal, Transfer, Lab }
 impl Section {
-    const ALL:[Self;7]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal,Self::Lab];
-    fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка",Self::Lab=>"Лаборатория"}}
+    const ALL:[Self;8]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal,Self::Transfer,Self::Lab];
+    fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка",Self::Transfer=>"Перенос профиля",Self::Lab=>"Лаборатория"}}
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Calculator{Time,Resources,Training}
 impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время улучшения",Self::Resources=>"Накопление ресурсов",Self::Training=>"Обучение войск"}}}
 
 pub struct LocalUi {
+    transfer: transfer::TransferUi,
     routine:RoutineUi,
     section:Section, category:Category, profile:String, task_label:String, task_minutes:String, task_id:String,
     resource:String, amount:String, delta:String, calculator:Calculator, a:String,b:String,c:String,
@@ -28,7 +32,7 @@ pub struct LocalUi {
     pub(crate) result:String,
 }
 impl Default for LocalUi {
-    fn default()->Self{Self{routine:RoutineUi::default(),section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
+    fn default()->Self{Self{transfer:Default::default(),routine:RoutineUi::default(),section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
         resource:"grain".into(),amount:"100".into(),delta:"+10".into(),calculator:Calculator::Time,a:"60".into(),b:"100".into(),c:"20".into(),
         reminder_category:Category::Shield,reminder_label:String::new(),reminder_minutes:"30".into(),reminder_id:String::new(),
         tracker_key:String::new(),uid:String::new(),server:String::new(),tag:String::new(),ready:false,busy:false,persistent:false,tracker_enabled:false,
@@ -61,9 +65,11 @@ fn tracker(action:TrackerAction)->LocalCommand{LocalCommand::Execute(LocalAction
 
 impl LocalUi {
     pub(crate) fn suspend_lab(&mut self){self.routine.suspend();}
-    pub fn draw(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+    pub(crate) fn leave_plan(&mut self){self.suspend_lab(); self.transfer.clear();}
+    pub fn draw(&mut self,ui:&mut egui::Ui, session:Option<&lap_local::LocalSaas>)->Option<LocalCommand>{
         design::section(ui,"Мой план","Задачи, запасы и расчёты на этом компьютере.");
         egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).height(340.0).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});
+        if self.section!=Section::Transfer { self.transfer.clear(); }
         if self.section==Section::Lab{
             self.routine.draw(ui);
             return None;
@@ -73,6 +79,9 @@ impl LocalUi {
         design::card(ui,|ui|{
 
             design::state_line(ui,"Хранение плана",if self.persistent{"На диске"}else{"В памяти"},design::VIOLET);
+            if !self.persistent {
+                design::muted(ui,"После выхода задачи, запасы и напоминания исчезнут. Задачи и запасы можно выгрузить в разделе «Перенос профиля».");
+            }
             ui.collapsing("Сменить профиль",|ui|{
             design::muted(ui,"Локальный владелец и профили отделены от Telegram. Только один выбранный профиль можно связать по отдельному разрешению в Настройках.");
             ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
@@ -86,7 +95,7 @@ impl LocalUi {
             ui.add_enabled_ui(self.ready&&!self.busy,|ui|{
                 let selected=match self.section{
                     Section::Tasks=>self.tasks(ui),Section::Resources=>self.resources(ui),Section::Calculators=>self.calculators(ui),
-                    Section::Reminders=>self.reminders(ui),Section::Tracker=>self.tracker(ui),Section::Journal=>self.journal(ui),Section::Lab=>unreachable!(),
+                    Section::Reminders=>self.reminders(ui),Section::Tracker=>self.tracker(ui),Section::Journal=>self.journal(ui),Section::Transfer=>{self.transfer.draw(ui,session);None},Section::Lab=>unreachable!(),
                 };
                 if selected.is_some(){next=selected;}
             });
@@ -112,7 +121,7 @@ impl LocalUi {
         let id=numeric::<u64>(&self.task_id);
         ui.add_enabled_ui(id.is_some(),|ui|match buttons(ui,&["Выполнено","Отменить"]){Some(0)=>if let Some(id)=id{out=Some(plan(PlannerAction::TaskDone{id}));},Some(1)=>if let Some(id)=id{out=Some(plan(PlannerAction::TaskCancel{id}));},_=>{}});
         if design::action(ui,"Убрать закрытые задачи",Icon::Close,false,true).clicked(){out=Some(plan(PlannerAction::ArchiveTasks));}
-        design::muted(ui,"Открытые задачи сохраняются. ID смотрите в списке задач.");out
+        design::muted(ui,"Архив не удаляет открытые задачи. ID смотрите в списке задач.");out
     }
     fn resources(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
         design::title(ui,Icon::Planner,"Ручной инвентарь");let mut out=None;
@@ -142,7 +151,7 @@ impl LocalUi {
     }
     fn reminders(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
         design::title(ui,Icon::Alert,"Локальные напоминания");
-        design::muted(ui,"По умолчанию выключены. Напоминания проверяются вручную и не отправляют сообщения или команды в игру.");
+        design::muted(ui,"Список до выхода из LAP-auto. Нажмите «Наступившие» для проверки вручную. Фоновых уведомлений нет.");
         let mut out=match buttons(ui,&["Включить","Выключить"]){Some(0)=>Some(remind(ReminderAction::Enable)),Some(1)=>Some(remind(ReminderAction::Disable)),_=>None};
         match buttons(ui,&["Список","Наступившие"]){Some(0)=>out=Some(remind(ReminderAction::List)),Some(1)=>out=Some(remind(ReminderAction::Due)),_=>{}}
         category(ui,"reminder-category",&mut self.reminder_category);
@@ -223,6 +232,75 @@ mod tests{
         app_frame(app,ctx,*t,vec![]);
     }
 
+    #[test]
+    fn native_plan_transfer_clicks_export_restart_preview_then_restore(){
+        use lap_local::{LocalAction::Planner,PlannerAction::*};
+        // Only the OS picker result is replaced: exercise the native screen,
+        // actual copy I/O, preview, confirm and independent new app sessions.
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("first.lapplan");
+        fn open_transfer(app:&mut crate::LapApp,ctx:&egui::Context,t:&mut f64){
+            click(app,ctx,t,"Открыть план");
+            click(app,ctx,t,"Задачи");
+            click(app,ctx,t,"Перенос профиля");
+        }
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .args(["--exact","local_ui::tests::native_plan_export_child_fixture","--ignored"])
+            .env("LAP_TEST_PLAN_EXPORT_CHILD","1").output().unwrap();
+        assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stdout));
+        let original=std::fs::read(&path).unwrap();
+        let exported=std::str::from_utf8(&original).unwrap();
+        assert!(exported.contains("Synthetic one") && !exported.contains("Synthetic two"));
+        let mut b=crate::LapApp::new();let c=egui::Context::default();design::configure(&c);let mut t=0.;
+        open_transfer(&mut b,&c,&mut t);
+        b.local_ui.transfer.picks.push_back(Some(path.clone()));
+        click(&mut b,&c,&mut t,"Открыть файл для проверки");
+        let has_alpha=|b:&crate::LapApp|b.local_session.as_ref().unwrap().local_profile_aliases().unwrap().iter().any(|a|a=="alpha");
+        assert!(!has_alpha(&b));
+        click(&mut b,&c,&mut t,"Отменить импорт");assert!(!has_alpha(&b));
+        b.local_ui.transfer.picks.push_back(Some(path.clone()));click(&mut b,&c,&mut t,"Открыть файл для проверки");
+        // Confirmation uses the previewed data, not a file re-read.
+        std::fs::write(&path,b"invalid").unwrap();
+        click(&mut b,&c,&mut t,"Создать и выбрать новый профиль");assert!(has_alpha(&b));
+        let local=b.local_session.as_ref().unwrap();
+        assert_eq!(local.execute_at(Planner(CurrentProfile),102).unwrap(),"Активный профиль: alpha");
+        assert!(local.execute_at(Planner(Resources),102).unwrap().contains("grain: 77"));
+        assert!(local.execute_at(Planner(Tasks),102).unwrap().contains("Synthetic one"));
+        b.local_ui.transfer.picks.push_back(Some(path.clone()));click(&mut b,&c,&mut t,"Открыть файл для проверки");
+        assert_eq!(std::fs::read(&path).unwrap(),b"invalid");
+        assert!(b.local_session.as_ref().unwrap().execute_at(Planner(Resources),103).unwrap().contains("grain: 77"));
+    }
+    #[test]
+    #[ignore="subprocess fixture: writes only a new synthetic file in an isolated test directory"]
+    fn native_plan_export_child_fixture(){
+        use lap_local::{LocalAction::Planner,PlannerAction::*};
+        if std::env::var("LAP_TEST_PLAN_EXPORT_CHILD").as_deref()!=Ok("1"){return;}
+        let path=std::env::current_dir().unwrap().join("first.lapplan");
+        assert!(!path.exists(),"refuse to overwrite an existing fixture");
+        let mut a=crate::LapApp::new();let c=egui::Context::default();design::configure(&c);let mut t=0.;
+        let run=|cmd|a.local_session.as_ref().unwrap().execute_at(Planner(cmd),100).unwrap();
+        run(SelectProfile{alias:"alpha".into()});
+        run(AddTask{category:lap_local::Category::Construction,minutes:5,label:"Synthetic one".into()});
+        run(ResourceSet{name:"grain".into(),amount:77});
+        run(SelectProfile{alias:"beta".into()});
+        run(AddTask{category:lap_local::Category::Heroes,minutes:8,label:"Synthetic two".into()});
+        run(SelectProfile{alias:"alpha".into()});
+        click(&mut a,&c,&mut t,"Открыть план"); click(&mut a,&c,&mut t,"Задачи"); click(&mut a,&c,&mut t,"Перенос профиля");
+        a.local_ui.transfer.picks.push_back(None);
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        assert!(!path.exists());
+        a.local_ui.transfer.picks.push_back(Some(path.clone()));
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        let file=std::fs::read(&path).unwrap();
+        let text=std::str::from_utf8(&file).unwrap();assert!(text.contains("Synthetic one")&&!text.contains("Synthetic two"));
+        // Existing destination is never replaced.
+        a.local_session.as_ref().unwrap().execute_at(Planner(ResourceSet{name:"grain".into(),amount:3}),101).unwrap();
+        a.local_ui.transfer.picks.push_back(Some(path.clone()));
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        assert_eq!(std::fs::read(&path).unwrap(),file);
+        drop(a);
+    }
     #[test]
     fn native_device_tab_runs_three_city_stocks_without_an_account_or_emulator(){
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
@@ -336,7 +414,7 @@ mod tests{
                 egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(14))).show(ctx,|ui|{
                     egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
                         let available=ui.available_width();ui.set_min_width(available);
-                        assert!(local.draw(ui).is_none());used=(available,ui.min_rect().width());
+                        assert!(local.draw(ui,None).is_none());used=(available,ui.min_rect().width());
                     });
                 });
             });

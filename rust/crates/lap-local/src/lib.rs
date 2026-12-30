@@ -175,6 +175,13 @@ impl LocalSaas {
         if !valid_owner(owner_id) { return Err(invalid("Недопустимый локальный ID владельца.")); }
         Ok(Self {owner_id,planner:Arc::new(LocalPlanner::default()),reminders:LocalReminders::default(),tracker:Mutex::new(Arc::new(TrackerExtension::disabled())),bot_link:Mutex::new(None)})
     }
+    /// Explicit local UI only. Neither endpoint is a Telegram/link command.
+    pub fn export_plan(&self) -> Result<(String, Vec<u8>), ControlError> {
+        self.planner.export_selected_plan(self.owner_id)
+    }
+    pub fn import_plan(&self, alias: &str, plan: &lap_planner::PortablePlan) -> Result<(), ControlError> {
+        self.planner.import_as_new_profile(self.owner_id, alias, plan)
+    }
     pub fn owner_id(&self)->i64 { self.owner_id }
     pub fn is_persistent(&self)->bool { self.planner.is_persistent() }
     pub fn tracker_enabled(&self)->bool { self.tracker.lock().map(|value|value.is_enabled()).unwrap_or(false) }

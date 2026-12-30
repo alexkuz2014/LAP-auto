@@ -98,7 +98,7 @@ impl Guide{
             if self.job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
             if let Some(text)=self.pair_message{ui.strong("Сравнение кадров, без действий");design::muted(ui,text);}
             if let Some(a)=self.result {match a {
-                Ok(Some(r))=>{ui.strong(r.scene);design::muted(ui,r.detail);if let Some(t)=r.target{ui.label(format!("{} · {}, {}",t.label,t.x,t.y));}},
+                Ok(Some(r))=>{ui.strong(r.scene);design::muted(ui,r.detail);if let Some(m)=r.measurement{ui.label(m.display());}if let Some(t)=r.target{ui.label(format!("{} · {}, {}",t.label,t.x,t.y));}},
                 Ok(None)=>design::muted(ui,"Экран не распознан. Ничего не нажато. Проверьте язык и откройте игровой раздел."),
                 Err(e)=>design::muted(ui,e),
             }}

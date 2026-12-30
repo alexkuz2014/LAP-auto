@@ -176,6 +176,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
                     "Открыты параметры и стоимость улучшения. Расход ресурсов не разрешён."
                 };
                 return Some(Finding {
+                    measurement:None,
                     scene: "Улучшение святилища",
                     detail,
                     target,
@@ -189,7 +190,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
             && has(f, "squad", [485, 805, 900, 980])
             && has(f, "2", [535, 805, 960, 980])
         {
-            return Some(Finding { scene: "Новые здания святилища",
+            return Some(Finding { measurement:None, scene: "Новые здания святилища",
                 detail: "На экране результата указаны сторожевая башня и отряд 2. Получение награды не подтверждено.",
                 target: None });
         }
@@ -211,6 +212,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
             >= 2
     {
         return Some(Finding {
+            measurement:None,
             scene: "Город: производственный квартал",
             detail:
                 "Виден игровой город и подписи построек. Наличие готового сбора не установлено.",

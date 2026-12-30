@@ -27,70 +27,16 @@ if (Test-Path -LiteralPath $out) {
 $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('lap-auto-rust-smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smokeDir | Out-Null
 
-function Test-HeadlessFlag(
-    [string]$Flag,
-    [string]$ExecutablePath = $exe,
-    [string]$Sandbox = $smokeDir,
-    [switch]$NoExternalPrograms
-) {
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $ExecutablePath
-    $psi.WorkingDirectory = $Sandbox
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    # Carry only native OS essentials. In particular do not inherit real
-    # Telegram tokens, account data, app configuration, or runtime settings.
-    $psi.Environment.Clear()
-    foreach ($key in @('PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL', 'LC_CTYPE')) {
-        $value = [Environment]::GetEnvironmentVariable($key)
-        if ($null -ne $value) {
-            $psi.Environment[$key] = $value
-        }
-    }
-    foreach ($key in @('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')) {
-        $psi.Environment[$key] = $Sandbox
-    }
-    if ($NoExternalPrograms) {
-        # The diagnostic fixture must not consult installed SDKs, tools in
-        # the runner's PATH, or any of the runner's real profile directories.
-        # Windows can still load its normal system DLLs.
-        $psi.Environment['PATH'] = $Sandbox
-    }
-    $psi.ArgumentList.Add($Flag)
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdout = $proc.StandardOutput.ReadToEndAsync()
-        $stderr = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(30000)) {
-            $proc.Kill($true)
-            $proc.WaitForExit()
-            throw "Headless smoke test timed out: $Flag"
-        }
-        $output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
-        if ($proc.ExitCode -ne 0) {
-            throw "Headless smoke test failed: $Flag (exit $($proc.ExitCode))"
-        }
-        # The Windows GUI subsystem can legitimately have no attached console;
-        # verify termination and status without requiring stdout on that target.
-        if ($output -match 'panicked at|stack backtrace:') {
-            throw "Unexpected panic during headless smoke test: $Flag"
-        }
-        Write-Host "PASS native $Flag"
-    } finally {
-        $proc.Dispose()
-    }
-}
+. (Join-Path $PSScriptRoot 'test-headless-flag.ps1')
 
 try {
-    Test-HeadlessFlag '--help'
-    Test-HeadlessFlag '--check-config'
-    if ($checker) { Test-HeadlessFlag '--help' $checker }
+    Test-HeadlessFlag '--help' $exe $smokeDir
+    Test-HeadlessFlag '--check-config' $exe $smokeDir
+    if ($checker) { Test-HeadlessFlag '--help' $checker $smokeDir }
     if ($IsWindows) {
         # Conditional on the new Windows local planner/lifecycle implementation.
-        Test-HeadlessFlag '--check-local'
-        Test-HeadlessFlag '--check-game-routine'
+        Test-HeadlessFlag '--check-local' $exe $smokeDir
+        Test-HeadlessFlag '--check-game-routine' $exe $smokeDir
         # Run the *release* diagnostic entrypoint from a separate portable
         # copy with a spaced path. It must create/read back only its own
         # bounded mock diagnostics and return success without an Android
@@ -118,6 +64,8 @@ $packageDocs = @(
     'docs/SAAS-ARCHITECTURE.md'
     'docs/MULTI-RUNTIME.md'
     'docs/GAMEPLAY.md'
+    'docs/TELEGRAM-SETUP.md'
+    'docs/PLAN-TRANSFER.md'
     'docs/AUTOMATION.md'
     'docs/RESOURCE-SOURCES.md'
 )

@@ -137,6 +137,7 @@ fn claim(f: &Frame<'_>, w: &Word) -> bool {
 }
 fn result(scene: &'static str, detail: &'static str, target: Option<Target>) -> Option<Finding> {
     Some(Finding {
+        measurement:None,
         scene,
         detail,
         target,

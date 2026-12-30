@@ -232,6 +232,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
     }
     let (_, x, y) = best?;
     Some(Finding {
+        measurement:None,
         scene: "Город · зерно",
         detail: "Над городской фермой видна метка колоса с количеством. Это наблюдение, не подтверждение получения зерна.",
         target: Some(Target {

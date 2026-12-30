@@ -22,8 +22,8 @@ use local_ui::{LocalCommand,LocalUi};
 use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
-use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
-use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
+use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleProcessStatus};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
 use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
@@ -40,6 +40,8 @@ use std::{
     time::Duration,
 };
 
+const LOGIN_HINT: &str = "Войдите в официальном окне Android, затем закройте его обычным способом. Снимки и Telegram отключены.";
+const LOGIN_DONE: &str = "Окно закрыто · запустить в фоне";
 const INITIAL_HINT: &str = "План доступен без Telegram и Android. Установку SDK можно начать отдельно.";
 const IDLE: u8 = 0;
 const REMOTE: u8 = 1;
@@ -122,7 +124,7 @@ impl LaunchSettings {
 }
 #[derive(Clone)]
 struct RuntimeInfo {
-    control: Arc<dyn Control>,
+    control: Arc<ManagedEmulator>,
     settings: LaunchSettings,
     ready: bool,
 }
@@ -161,6 +163,7 @@ enum Work {
     Provision { approved: bool, stop: Arc<AtomicBool> },
     Stop,
     Status,
+    VisibleStatus(u64),
     Barrier(u64),
     Refresh(u64),
     InspectGame(u64, GameLanguage, lap_field_guide::Focus),
@@ -170,7 +173,20 @@ enum Work {
     Shutdown,
 }
 
-enum PairingOutcome { Found(i64), NoMatch, Failed }
+enum PairingOutcome { Found(i64), NoMatch, Failed(TelegramReceiverIssue) }
+
+// Worker/UI boundary: send only fixed categories, never error strings.
+fn receiver_issue(error: ControlError) -> TelegramReceiverIssue {
+    error.telegram_receiver_issue().unwrap_or(TelegramReceiverIssue::Other)
+}
+fn pairing_outcome(result: Result<Option<i64>, ControlError>) -> PairingOutcome {
+    match result {
+        Ok(Some(id)) if (1..=4_503_599_627_370_495).contains(&id) => PairingOutcome::Found(id),
+        Ok(None) => PairingOutcome::NoMatch,
+        Ok(Some(_)) => PairingOutcome::Failed(TelegramReceiverIssue::Other),
+        Err(error) => PairingOutcome::Failed(receiver_issue(error)),
+    }
+}
 
 enum Event {
     Runtime(Option<RuntimeInfo>, bool),
@@ -181,11 +197,12 @@ enum Event {
     LaunchCheckFailed(String),
     StartupFeedback(Incident, String),
     Status(String),
+    VisibleStatus(u64, Option<VisibleProcessStatus>),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
     LocalAction(u64, bool),
-    BotStopped(bool),
+    BotStopped(Result<(), TelegramReceiverIssue>),
     PairingReady(String),
     PairingFinished(PairingOutcome),
     LocalResult { text:String, tracker_enabled:bool, persistent:bool },
@@ -312,7 +329,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                         }
                         let ctl=Arc::new(emulator);
                         if ctl.start().is_ok() {
-                            report(&dev, DevEvent::LaunchFinished, DevClass::Succeeded, None);
+                            report(&dev, DevEvent::LaunchFinished, if settings.headless { DevClass::Succeeded } else { DevClass::ProcessLive }, None);
                             runtime = Some(RuntimeInfo { control: ctl, settings, ready: true });
                             let _ = tx.send(Event::Runtime(runtime.clone(), true));
                         } else {
@@ -343,6 +360,29 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                 report(&dev, DevEvent::StopFinished, if ok { DevClass::Succeeded } else { DevClass::Failed }, None);
                 if ok { runtime = None; } else if let Some(r) = runtime.as_mut() { r.ready = false; }
                 let _ = tx.send(Event::Runtime(runtime.clone(), ok));
+            }
+            Work::VisibleStatus(epoch) => {
+                let Ok(_guard) = privacy.gate.lock() else {
+                    let _ = tx.send(Event::VisibleStatus(epoch, None));
+                    continue;
+                };
+                if privacy.epoch() != epoch || privacy.mode() != LOGIN { continue; }
+                let observation = match &runtime {
+                    Some(r) if !r.settings.headless => r.control.visible_process_status().ok(),
+                    None => Some(VisibleProcessStatus::NotRunning),
+                    Some(_) => None,
+                };
+                let (class, code) = match observation {
+                    Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (DevClass::ExitObserved, launcher_exit_code),
+                    Some(VisibleProcessStatus::NotRunning) => (DevClass::NoOwnedProcess, None),
+                    Some(VisibleProcessStatus::Running) => (DevClass::ProcessLive, None),
+                    None => (DevClass::Unavailable, None),
+                };
+                report(&dev, DevEvent::VisibleStatus, class, code);
+                if matches!(observation, Some(VisibleProcessStatus::Exited { .. } | VisibleProcessStatus::NotRunning)) {
+                    runtime = None;
+                }
+                let _ = tx.send(Event::VisibleStatus(epoch, observation));
             }
             Work::Status => {
                 let status = match privacy.gate.lock() {
@@ -462,6 +502,7 @@ struct LapApp {
     bot_stop: Option<Arc<AtomicBool>>,
     pairing_stop: Option<Arc<AtomicBool>>,
     pairing_command: Option<String>,
+    telegram_issue: Option<TelegramReceiverIssue>,
     pairing_id: Option<i64>,
     planner: Arc<LocalPlanner>,
     remote_reminders: Arc<LocalReminders>,
@@ -514,7 +555,7 @@ impl LapApp {
             emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
             token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
-            pairing_stop: None, pairing_command: None, pairing_id: None,
+            pairing_stop: None, pairing_command: None, pairing_id: None, telegram_issue: None,
             planner: Arc::new(LocalPlanner::default()), remote_reminders: Arc::new(LocalReminders::new()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
             status: INITIAL_HINT.into(),
         }
@@ -635,6 +676,7 @@ impl LapApp {
         if self.multi.blocks_single(){return;}
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE { return; }
         let Some(runtime) = self.runtime.as_ref().filter(|r| r.ready && r.settings.headless) else { return; };
+        self.telegram_issue = None;
         if validate_token(self.token.trim()).is_err() {
             self.status = "Укажите действительный токен отдельного Telegram-бота; токен не сохраняется.".into();
             return;
@@ -651,7 +693,7 @@ impl LapApp {
         } else { TrackerExtension::disabled() };
         let link=self.link_ui.begin(self.local_session.as_deref(),ids.clone());
         let config = BotConfig { token: self.token.trim().into(), allowed_user_ids: ids };
-        let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: Arc::clone(&runtime.control), privacy: Arc::clone(&self.privacy) });
+        let control: Arc<dyn Control> = Arc::new(RemoteControl { inner: runtime.control.clone(), privacy: Arc::clone(&self.privacy) });
         let stop = Arc::new(AtomicBool::new(false));
         self.bot_stop = Some(Arc::clone(&stop));
         self.bot_state = BotState::Running;
@@ -670,15 +712,16 @@ impl LapApp {
         if let Some(router)=&link{modules.push(router.clone());}
         let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
-            let ok = run_bot_with_extension(config, control, stop, extensions).is_ok();
+            let result = run_bot_with_extension(config, control, stop, extensions).map_err(receiver_issue);
             // Revoke on worker failure/exit even while the GUI is hidden.
             if let Some(router)=link{let _=router.close_session();}
-            let _ = tx.send(Event::BotStopped(ok));
+            let _ = tx.send(Event::BotStopped(result));
         });
     }
     fn start_pairing(&mut self) {
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE
             || self.pairing_stop.is_some() { return; }
+        self.telegram_issue = None;
         if validate_token(self.token.trim()).is_err() {
             self.status = "Укажите токен своего отдельного Telegram-бота.".into();
             return;
@@ -700,12 +743,7 @@ impl LapApp {
                     let _ = callback_tx.send(Event::PairingReady(format!("/id {challenge}")));
                 }
             });
-            let outcome = match result {
-                Ok(Some(id)) if (1..=4_503_599_627_370_495).contains(&id) => PairingOutcome::Found(id),
-                Ok(None) => PairingOutcome::NoMatch,
-                _ => PairingOutcome::Failed,
-            };
-            let _ = tx.send(Event::PairingFinished(outcome));
+            let _ = tx.send(Event::PairingFinished(pairing_outcome(result)));
         });
     }
     fn cancel_pairing(&mut self) {
@@ -802,7 +840,7 @@ impl LapApp {
                     self.status = if !ok {
                         "Операция эмулятора не подтверждена. Проверьте SDK/AVD и состояние; Telegram выключен."
                     } else if visible {
-                        "Видимое окно Android запускается. Войдите в Google в официальном окне; локальные снимки и Telegram отключены."
+                        "Процесс Android запущен. Дождитесь официального окна для входа в Google. Загрузка и вход не проверены."
                     } else if self.runtime.is_some() {
                         "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
                     } else { "Эмулятор остановлен." }.into();
@@ -886,6 +924,29 @@ impl LapApp {
                         }
                     }
                 }
+                Event::VisibleStatus(epoch, observed) => {
+                    // A late reply must not erase a replacement session or private inputs.
+                    if self.privacy.epoch() != epoch || self.privacy.mode() != LOGIN { continue; }
+                    match observed {
+                        Some(VisibleProcessStatus::Running) => {
+                            self.status = "Процесс Android работает. Появление окна, загрузка Android и вход в Google не проверены.".into();
+                        }
+                        None => self.status = "Не удалось проверить процесс Android. Сеанс не изменён.".into(),
+                        Some(result) => {
+                            self.runtime = None;
+                            self.clear_preview();
+                            self.privacy.set(IDLE);
+                            self.setup_open = true;
+                            self.incident = Incident::NoIncident;
+                            self.support_feedback = Default::default();
+                            self.status = if let VisibleProcessStatus::Exited { launcher_exit_code } = result {
+                                self.incident = Incident::VisibleSessionEnded;
+                                let code = launcher_exit_code.map(|n|format!(" Код процесса запуска: {n}.")).unwrap_or_default();
+                                format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена. Если вы закрыли окно после входа, нажмите «Запустить Android». Если оно исчезло само, откройте «Папка журналов».")
+                            } else { "Управляемого процесса Android сейчас нет. Можно выбрать режим запуска снова.".into() };
+                        }
+                    }
+                }
                 Event::Status(status) => { self.status = status; }
                 Event::PreviewReady(epoch) if self.privacy.mode() == TRANSITION && self.privacy.epoch() == epoch => {
                     self.privacy.set(PREVIEW); self.busy = false;
@@ -920,13 +981,16 @@ impl LapApp {
                     self.preview_busy = false;
                     self.status = if ok { "Команда выполнена. Для нового кадра нажмите «Обновить кадр»." } else { "Локальная команда не выполнена. Проверьте состояние и обновите кадр." }.into();
                 }
-                Event::BotStopped(ok) => {
+                Event::BotStopped(result) => {
+                    // A Stop/transition can race a response from an in-flight request.
+                    let stopping = self.bot_state == BotState::Stopping || self.bot_stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+                    self.telegram_issue = if stopping { None } else { result.err() };
                     self.link_ui.end(self.local_session.as_deref());
                     self.bot_state = BotState::Stopped; self.bot_stop = None;
                     if let Some(pending) = self.pending.take() { self.perform(pending); }
                     else {
                         self.privacy.set(IDLE);
-                        self.status = if ok { "Telegram остановлен." } else { "Telegram остановлен с ошибкой. Проверьте токен и интернет; подробные данные не выводятся." }.into();
+                        self.status = self.telegram_issue.map(TelegramReceiverIssue::hint_ru).unwrap_or("Telegram остановлен.").into();
                     }
                 }
                 Event::PairingReady(command) => {
@@ -949,7 +1013,11 @@ impl LapApp {
                                 self.status = "ID получен локально. Он не добавлен в разрешённый список: проверьте и внесите вручную.".into();
                             }
                             PairingOutcome::NoMatch => self.status = "Проверка ID завершена без совпадения. Повторите при необходимости.".into(),
-                            PairingOutcome::Failed => self.status = "Проверка ID не выполнена. Проверьте токен и соединение; сырые ответы не выводятся.".into(),
+                            PairingOutcome::Failed(issue) => {
+                                self.pairing_id = None;
+                                self.telegram_issue = Some(issue);
+                                self.status = issue.hint_ru().into();
+                            }
                         }
                     }
                 }
@@ -1001,7 +1069,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.suspend_lab(); }
+        if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
         self.tab = tab;
     }
@@ -1197,14 +1265,14 @@ impl LapApp {
             let visible=!runtime.settings.headless;
             design::card(ui, |ui| {
                 design::title(ui,Icon::Shield,if visible{"Режим входа"}else{"02 · Сеанс Android"});
-                design::muted(ui,if visible{"Войдите в официальном окне Android. Затем закройте его обычным способом и нажмите кнопку ниже. Снимки и Telegram отключены."}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
+                design::muted(ui,if visible{LOGIN_HINT}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
                 if visible {
-                    if design::action(ui,"Окно закрыто · запустить в фоне",Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
+                    if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                 } else {
                     if design::action(ui,"Открыть Google-вход",Icon::Shield,false,!self.busy).clicked(){self.request_launch(false);}
                 }
                 ui.horizontal(|ui| {
-                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(Work::Status);}
+                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(if visible {Work::VisibleStatus(self.privacy.epoch())} else {Work::Status});}
                     if design::icon_button(ui,Icon::Stop,"Остановить эмулятор",!self.busy).clicked(){self.transition(Pending::Stop);}
                     design::muted(ui,"Проверить / остановить");
                 });
@@ -1227,8 +1295,9 @@ impl LapApp {
         design::section(ui,"Локальный экран","Ручной просмотр · без автоматических снимков.");
         if self.privacy.mode()==LOGIN {
             design::card(ui, |ui| {
-                design::placeholder(ui,Icon::Shield,"Защищённый режим","Используйте официальное видимое окно Android для входа. Снимки и Telegram отключены.");
-                if design::action(ui,"Вход завершён · скрыть",Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
+                design::placeholder(ui,Icon::Shield,"Защищённый режим",LOGIN_HINT);
+                if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
+                if design::action(ui,"Проверить состояние Android",Icon::Refresh,false,!self.busy&&self.runtime.is_some()).clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
                 if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy&&self.runtime.is_some()).clicked(){self.transition(Pending::Stop);}
             });
             self.status_card(ui);return;
@@ -1309,7 +1378,7 @@ impl LapApp {
         self.status_card(ui);
     }
     fn tools_view(&mut self,ui:&mut egui::Ui){
-        if let Some(command)=self.local_ui.draw(ui){self.dispatch_local(command);}
+        if let Some(command)=self.local_ui.draw(ui,self.local_session.as_deref()){self.dispatch_local(command);}
     }
     fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         design::section(ui,"Настройки","Telegram, дополнительные подключения и работа в фоне.");
@@ -1318,10 +1387,11 @@ impl LapApp {
             design::muted(ui,"Создайте отдельного бота через @BotFather. Не отправляйте токен в чат.");
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
                 design::muted(ui,"Токен бота");
-                if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;}
+                if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;self.telegram_issue=None;}
                 design::muted(ui,"Разрешённые ID через запятую");
                 ui.add(egui::TextEdit::singleline(&mut self.allowed).hint_text("Числовые user ID").desired_width(ui.available_width()));
             });
+            if let Some(issue) = self.telegram_issue { ui.label(egui::RichText::new(issue.hint_ru()).color(design::WARN)); }
             let can_pair=!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
             if design::action(ui,"Узнать свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
             if let Some(command)=&self.pairing_command {
@@ -1380,7 +1450,7 @@ impl LapApp {
         });
         ui.collapsing("Журнал запуска",|ui|self.support_panel(ui));
         self.status_card(ui);
-        ui.vertical_centered(|ui| {design::muted(ui,format!("LAP-auto · v{} · Local first",env!("CARGO_PKG_VERSION")));});
+        ui.vertical_centered(|ui| {design::muted(ui,format!("LAP-auto · v{} · {}",env!("CARGO_PKG_VERSION"),dev_log::short_build_id()));});
     }
 }
 
@@ -1437,8 +1507,12 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         [arg] if arg == "--version" => {
-            println!("lap-auto {}", env!("CARGO_PKG_VERSION"));
+            println!("lap-auto {} ({})", env!("CARGO_PKG_VERSION"), dev_log::short_build_id());
             return std::process::ExitCode::SUCCESS;
+        }
+        [arg] if arg.to_str().is_some_and(|s|s.starts_with("--check-build=")) => {
+            let expected=arg.to_str().and_then(|s|s.strip_prefix("--check-build=")).unwrap_or("");
+            return if dev_log::matches_packaged_commit(expected){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::from(2)};
         }
         [arg] if arg=="--check-field-ocr"=>{
             return if lap_field_guide::reader::packaged_smoke(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
@@ -1558,6 +1632,34 @@ mod tests {
     }
 
     #[test]
+    fn visible_screen_status_click_is_local_and_late_exit_retires_only_its_session() {
+        let mut app = LapApp::new();
+        let ctx = egui::Context::default(); design::configure(&ctx);
+        let (work, calls) = mpsc::channel();
+        app.worker = work;
+        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, avd_root: None };
+        app.runtime = Some(RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true });
+        let epoch = app.privacy.set(LOGIN);
+        app.tab = Tab::Device;
+        assert!(text_at(&portrait_frame(&mut app, &ctx, 414., vec![]), LOGIN_DONE).is_some());
+        click_label(&mut app, &ctx, 414., "Проверить состояние Android");
+        assert!(matches!(calls.try_recv().unwrap(), Work::VisibleStatus(e) if e == epoch));
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Running))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.status.contains("не проверены") && app.runtime.is_some());
+        let next = app.privacy.set(LOGIN);
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.runtime.is_some());
+        app.tx.send(Event::VisibleStatus(next, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.runtime.is_none() && app.privacy.mode() == IDLE && app.setup_open);
+        assert!(app.status.contains("23") && app.status.contains("Причина не определена"));
+        assert_eq!(app.incident, Incident::VisibleSessionEnded);
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
     fn diagnostic_ui_preserves_private_login_and_does_not_send_raw_device_text() {
         let mut app=LapApp::new();
         app.privacy.set(LOGIN);
@@ -1633,6 +1735,57 @@ mod tests {
         assert_eq!(app.avd_name, "Current_AVD");
         assert!(app.runtime.is_none());
     }
+    #[test]
+    fn telegram_setup_renders_typed_diagnostics_from_both_worker_events() {
+        let ctx = egui::Context::default();
+        design::configure(&ctx);
+        for issue in [TelegramReceiverIssue::Conflict, TelegramReceiverIssue::Unauthorized,
+                      TelegramReceiverIssue::Transport, TelegramReceiverIssue::RateLimited, TelegramReceiverIssue::Other] {
+            for discovery in [false, true] {
+                let mut app = LapApp::new();
+                app.tab = Tab::Settings;
+                app.token = "123:fake-redaction-sentinel".into();
+                app.allowed = "17".into();
+                if discovery {
+                    app.busy = true;
+                    app.pairing_stop = Some(Arc::new(AtomicBool::new(false)));
+                    app.tx.send(Event::PairingFinished(PairingOutcome::Failed(issue))).unwrap();
+                } else {
+                    app.bot_state = BotState::Running;
+                    app.privacy.set(REMOTE);
+                    app.tx.send(Event::BotStopped(Err(issue))).unwrap();
+                }
+                let page = portrait_frame(&mut app, &ctx, 414., vec![]);
+                assert!(text_at(&page, issue.hint_ru()).is_some(), "setup must show the diagnostic at the controls");
+                assert_eq!(app.status, issue.hint_ru());
+                assert_eq!(app.telegram_issue, Some(issue));
+                assert_eq!(app.allowed, "17");
+                assert_eq!(app.token, "123:fake-redaction-sentinel");
+                assert!(app.pairing_id.is_none() && !app.busy && app.bot_state == BotState::Stopped);
+                assert_eq!(app.privacy.mode(), IDLE);
+            }
+        }
+        let untrusted = ControlError::new("a URL and token mentioning 409");
+        assert_eq!(receiver_issue(untrusted.clone()), TelegramReceiverIssue::Other);
+        assert!(matches!(pairing_outcome(Err(untrusted)), PairingOutcome::Failed(TelegramReceiverIssue::Other)));
+    }
+
+    #[test]
+    fn user_stop_and_pairing_cancel_win_over_a_late_conflict() {
+        let mut app = LapApp::new(); let ctx = egui::Context::default();
+        app.bot_state = BotState::Running;
+        app.bot_stop = Some(Arc::new(AtomicBool::new(false)));
+        app.stop_bot_flag();
+        app.tx.send(Event::BotStopped(Err(TelegramReceiverIssue::Conflict))).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.status, "Telegram остановлен."); assert_eq!(app.telegram_issue, None);
+        app.pairing_stop = Some(Arc::new(AtomicBool::new(false)));
+        app.cancel_pairing();
+        app.tx.send(Event::PairingFinished(PairingOutcome::Failed(TelegramReceiverIssue::Conflict))).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.status, "Проверка ID отменена."); assert_eq!(app.telegram_issue, None);
+    }
+
     #[test]
     fn pairing_result_never_authorizes_a_user() {
         let mut app = LapApp::new();

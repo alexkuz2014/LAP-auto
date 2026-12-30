@@ -31,15 +31,21 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
     let mut seen:Option<Finding>=None;
     let mut target:Option<Finding>=None;
     let mut conflict=false;
+    let mut readings=ConsistentReadings::default();
+
     let mut passes=vec![(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
         ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)];
     // Native-size dense OCR preserves the original type on the production card;
     // enlargement can otherwise lose the positive hourly-rate digits.
     if matches!(focus,Focus::Herb|Focus::Any){passes.push((fit,false,false));}
+    let mut processed=Vec::new();
     for (scale,sparse,green) in passes {
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let w=(width as f64*scale).floor().max(1.0) as u32;
         let h=(height as f64*scale).floor().max(1.0) as u32;
+        let key=(w,h,sparse,green);
+        if processed.contains(&key){continue;}
+        processed.push(key);
         let mut sample=if w==width&&h==height { img.clone() } else {resize(&img,w,h,FilterType::Triangle)};
         if green { for p in sample.pixels_mut(){let v=p[1];p.0=[v,v,v,255];} }
         let src=o::Frame::new(1,w,h,o::PixelFormat::Rgba8,sample.as_raw()).map_err(|_|"Недопустимый кадр OCR.")?;
@@ -64,6 +70,7 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
         let f=Frame{width,height,rgba:pixels,words:&words};
         if let Some(result)=crate::inspect_focused(&f,focus) {
+            readings.observe(result);
             // The after-state has precedence over a partially visible underlying
             // panel. Don't lose an explicit receipt behind a weaker earlier pass.
             if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"|"Город: несколько видов продукции"){return Ok(Some(result));}
@@ -76,7 +83,22 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
             if seen.is_none(){seen=Some(Finding{target:None,..result});}
         }
     }
-    Ok(if conflict{None}else{target.or(seen)})
+    Ok(if conflict{None}else{target.or(seen).map(|mut f|{ f.measurement=readings.for_scene(f.scene); f })})
+}
+// Two consistent layout/scale passes are required even for a typed local number.
+// A disagreeing high-confidence pass suppresses it, rather than choosing a favourite.
+#[derive(Default)]
+struct ConsistentReadings { first:Option<(&'static str,crate::Measurement)>, count:u8, conflict:bool }
+impl ConsistentReadings {
+    fn observe(&mut self, f:Finding) {
+        let Some(m)=f.measurement else{return};
+        if let Some(first)=self.first { if first!=(f.scene,m){self.conflict=true;} }
+        else {self.first=Some((f.scene,m));}
+        self.count=self.count.saturating_add(1);
+    }
+    fn for_scene(&self, scene:&str)->Option<crate::Measurement> {
+        self.first.filter(|(s,_)|*s==scene&&self.count>=2&&!self.conflict).map(|(_,m)|m)
+    }
 }
 pub fn read_png(path:&Path,p:&TesseractProvider)->Result<Option<Finding>,&'static str>{
     read_png_focused(path,p,Focus::Any)
@@ -139,6 +161,15 @@ pub fn default_provider(lang:Language)->Result<TesseractProvider,&'static str>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_measurement_requires_consensus_and_matching_scene(){
+        let make=|n|Finding{scene:"Rate",detail:"",target:None,measurement:Some(crate::Measurement::HerbHourly(n))};
+        let mut r=ConsistentReadings::default();
+        r.observe(make(120));assert_eq!(r.for_scene("Rate"),None);
+        r.observe(make(120));assert_eq!(r.for_scene("Rate"),Some(crate::Measurement::HerbHourly(120)));
+        assert_eq!(r.for_scene("Unrelated"),None);
+        r.observe(make(128));assert_eq!(r.for_scene("Rate"),None);
+    }
     #[test]
     fn actual_sized_input_validation_keeps_files_offline() {
         let out=std::env::temp_dir().join(format!("lap-no-file-{}",std::process::id()));

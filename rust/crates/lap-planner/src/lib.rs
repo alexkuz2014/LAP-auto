@@ -1,5 +1,6 @@
 //! Offline, owner-scoped planning. No game API, credentials, or device actions.
 mod storage;
+pub use storage::transfer::{PortablePlan, MAX_TRANSFER_BYTES};
 
 use lap_core::{BotExtension, ControlError};
 use std::collections::BTreeMap;

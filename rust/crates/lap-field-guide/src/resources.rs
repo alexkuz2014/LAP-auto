@@ -215,6 +215,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
             });
             if below {
                 return Some(Finding {
+                    measurement:None,
                     scene: "Город · древесина",
                     detail: "Над лесопилкой видна метка накопленной древесины. Это цель для предпросмотра, не подтверждение сбора.",
                     target: Some(Target { x: b.x, y: b.y, label: "Метка древесины" }),
@@ -223,6 +224,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         }
     }
     (badges.len() >= 2).then_some(Finding {
+        measurement:None,
         scene: "Возможные запасы древесины",
         detail: "Видны похожие метки брёвен, но город и подпись лесопилки не подтверждены одновременно. Цель не выбрана.",
         target: None,

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|iron] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
+const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
 const UNKNOWN: &str = "Игровой экран не распознан. Ничего не нажато.";
 const FAILED: &str =
     "Распознавание недоступно. Проверьте скрытый Android и комплект OCR на компьютере.";
@@ -173,6 +173,9 @@ fn safe_label(finding: Option<Finding>) -> String {
         "Ежедневные задания" => "Ежедневные задания",
         "Ледниковая эпоха: железная руда в мастерских" => "Сезонные железные мастерские",
         "Город · зерно" => "Зерно на ферме",
+        "Мастерская снаряжения · ткань" => "Ткань среди материалов синтеза",
+        "Тайная операция · камни снаряжения" => "Камни снаряжения в наградах операции",
+        "Город · запас травы" => "Запас травы на верхней панели",
         "Город · противоядие" => "Противоядие в мастерской",
         "Цветник · производство травы" => "Производство трав в цветнике",
         "Город: несколько видов продукции" => "Город: несколько видов продукции",
@@ -329,6 +332,7 @@ mod tests {
     #[test]
     fn unknown_label_and_ocr_data_cannot_leave() {
         let f = Finding {
+            measurement:None,
             scene: "private email",
             detail: "OTHER SECRET",
             target: Some(crate::Target {
@@ -339,10 +343,11 @@ mod tests {
         };
         assert_eq!(safe_label(Some(f)), UNKNOWN);
         let out = safe_label(Some(Finding {
+            measurement:Some(crate::Measurement::HerbHourly(984321)),
             scene: "Ежедневные задания",
             ..f
         }));
-        for secret in ["OTHER SECRET", "OTP", "143", "342", "12345"] {
+        for secret in ["OTHER SECRET", "OTP", "143", "342", "12345", "984321"] {
             assert!(!out.contains(secret));
         }
         assert!(out.contains("подходящая кнопка"));

@@ -112,7 +112,7 @@ pub fn estimate_managed_avds(specs: &[ManagedAvdSpec]) -> Result<ManagedAvdResou
         guest_cpu_cores:cores,recommended_host_logical_cores:cores+2,estimated_free_disk_gib:12*n+10})
 }
 
-fn roots_structurally_managed(config:&ProvisionConfig)->Result<(),ProvisionError>{
+pub(super) fn roots_structurally_managed(config:&ProvisionConfig)->Result<(),ProvisionError>{
     if !config.sdk_root.is_absolute() || !config.avd_root.is_absolute()
         || config.sdk_root.file_name().and_then(|v|v.to_str())!=Some("sdk")
         || config.avd_root.file_name().and_then(|v|v.to_str())!=Some("avd")
@@ -284,14 +284,20 @@ pub fn plan_managed_avds(config:&ProvisionConfig,specs:&[ManagedAvdSpec])->Resul
 /// Any partial creation is preserved on failure/cancellation, never rolled back
 /// by deleting AVD data. Re-plan and retry to reuse completed profiles.
 pub fn provision_managed_avds(config:&ProvisionConfig,specs:&[ManagedAvdSpec],cancel:&AtomicBool,progress:impl Fn(ProvisionEvent))->Result<Vec<ManagedAvdInstance>,ProvisionError>{
+    provision_managed_avds_with_disk_fallback(config,specs,cancel,None,progress)
+}
+
+/// Manual free space applies only when Windows cannot measure it. Never use
+/// the reading from the earlier plan as a substitute for this fresh check.
+pub fn provision_managed_avds_with_disk_fallback(config:&ProvisionConfig,specs:&[ManagedAvdSpec],cancel:&AtomicBool,manual_gib:Option<u64>,progress:impl Fn(ProvisionEvent))->Result<Vec<ManagedAvdInstance>,ProvisionError>{
     check_cancel(cancel)?;
     let plan=plan_managed_avds(config,specs)?;
     validate_plan_for_provisioning(config,&plan)?;
     #[cfg(windows)]
-    { super::windows::provision_many(config,specs,cancel,&progress) }
+    { super::windows::provision_many(config,specs,cancel,manual_gib,&progress) }
     #[cfg(not(windows))]
     {
-        let _=progress;
+        let _=(progress,manual_gib);
         // Read-only planning tests are portable; no unsupported mutating flow.
         Err(err("Managed multi-AVD provisioning is supported on Windows x64 only."))
     }

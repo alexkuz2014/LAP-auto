@@ -19,7 +19,8 @@ trap 'rm -rf -- "$scratch"' EXIT
     [[ -z $(find . ! -type d ! -type f -print -quit) ]]
     required=(SHA256SUMS lap-auto-linux lap-multi-check README.md
         docs/RUST-RUNTIME.md docs/SAAS-ARCHITECTURE.md docs/MULTI-RUNTIME.md
-        docs/AUTOMATION.md docs/RESOURCE-SOURCES.md docs/GAMEPLAY.md)
+        docs/AUTOMATION.md docs/RESOURCE-SOURCES.md docs/GAMEPLAY.md
+        docs/TELEGRAM-SETUP.md docs/PLAN-TRANSFER.md)
     # Exact expected reference files from the same commit, never from untrusted artifact paths.
     for src in "$repo_root"/docs/gameplay/*.md; do
         [[ -f $src ]] || exit 1

@@ -6,14 +6,14 @@ use std::{path::Path, time::{SystemTime, UNIX_EPOCH}};
 pub(crate) enum DevEvent {
     AppStart, SetupDetect, Provision, AccelerationCheck, LaunchRequested,
     LaunchFinished, StopRequested, StopFinished, WorkerExit, AppExit,
-    ConsoleSuppression,
+    ConsoleSuppression, VisibleStatus,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
     Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
     AccelUnavailable, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
-    ImageMissing, ResourceLimit, Unknown,
+    ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
 }
 
 const HEADER: &[u8] = b"LAP-auto developer diagnostics v1\n";
@@ -27,6 +27,16 @@ fn build_commit() -> &'static str {
     option_env!("GITHUB_SHA")
         .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or("unknown")
+}
+/// Bounded build label shared by the GUI, CLI and copied incident summaries.
+/// It is compiled in, never inferred from paths, runtime environment or user input.
+pub(crate) fn short_build_id() -> &'static str {
+    let sha = build_commit();
+    sha.get(..8).unwrap_or(sha)
+}
+/// Packaging identity check, not an authenticity/signature check.
+pub(crate) fn matches_packaged_commit(expected: &str) -> bool {
+    expected.len() == 40 && expected.bytes().all(|b| b.is_ascii_hexdigit()) && expected.eq_ignore_ascii_case(build_commit())
 }
 fn line(event: DevEvent, classification: DevClass, exit_code: Option<i32>, time: SystemTime) -> String {
     let exit = exit_code.map(|n| n.to_string()).unwrap_or_else(|| "-".into());

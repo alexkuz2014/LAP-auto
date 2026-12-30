@@ -149,8 +149,7 @@ jobs:
           path: rust/target/packages/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 30
-      - name: Require this upload's artifact ID for Linux readback
-        if: runner.os == 'Linux'
+      - name: Require this upload's artifact ID for native readback
         shell: bash
         env:
           ARTIFACT_ID: ${{ steps.uploaded-package.outputs.artifact-id }}
@@ -159,9 +158,8 @@ jobs:
       # Artifact storage may not list a just-finalized upload immediately.
       # Retry only the exact immutable ID; never accept an older artifact by name.
       # Fresh directories also prevent an interrupted extraction from passing.
-      - name: Download the published Linux package by artifact ID
-        id: linux-readback-first
-        if: runner.os == 'Linux'
+      - name: Download the published native package by artifact ID
+        id: native-readback-first
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -170,12 +168,12 @@ jobs:
           path: ${{ runner.temp }}/lap-native-readback-first
           digest-mismatch: error
       - name: Wait for first artifact visibility retry
-        if: runner.os == 'Linux' && steps.linux-readback-first.outcome == 'failure'
+        if: steps.native-readback-first.outcome == 'failure'
         shell: bash
         run: sleep 8
-      - name: Retry exact Linux artifact ID
-        id: linux-readback-retry
-        if: runner.os == 'Linux' && steps.linux-readback-first.outcome == 'failure'
+      - name: Retry exact native artifact ID
+        id: native-readback-retry
+        if: steps.native-readback-first.outcome == 'failure'
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -184,12 +182,12 @@ jobs:
           path: ${{ runner.temp }}/lap-native-readback-retry
           digest-mismatch: error
       - name: Wait for final artifact visibility retry
-        if: runner.os == 'Linux' && steps.linux-readback-retry.outcome == 'failure'
+        if: steps.native-readback-retry.outcome == 'failure'
         shell: bash
         run: sleep 20
-      - name: Final exact Linux artifact ID download (must succeed)
-        id: linux-readback-final
-        if: runner.os == 'Linux' && steps.linux-readback-retry.outcome == 'failure'
+      - name: Final exact native artifact ID download (must succeed)
+        id: native-readback-final
+        if: steps.native-readback-retry.outcome == 'failure'
         timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -200,9 +198,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          FIRST_OUTCOME: ${{ steps.linux-readback-first.outcome }}
-          RETRY_OUTCOME: ${{ steps.linux-readback-retry.outcome }}
-          FINAL_OUTCOME: ${{ steps.linux-readback-final.outcome }}
+          FIRST_OUTCOME: ${{ steps.native-readback-first.outcome }}
+          RETRY_OUTCOME: ${{ steps.native-readback-retry.outcome }}
+          FINAL_OUTCOME: ${{ steps.native-readback-final.outcome }}
         run: |
           set -euo pipefail
           if [[ "$FIRST_OUTCOME" == success ]]; then
@@ -216,6 +214,16 @@ jobs:
             exit 1
           fi
           bash scripts/smoke-linux-download.sh "$readback"
+      - name: Test the downloaded Windows executable and included OCR, not the build tree
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FIRST_OUTCOME: ${{ steps.native-readback-first.outcome }}
+          RETRY_OUTCOME: ${{ steps.native-readback-retry.outcome }}
+          FINAL_OUTCOME: ${{ steps.native-readback-final.outcome }}
+        run: |
+          $which = if ($env:FIRST_OUTCOME -eq 'success') { 'first' } elseif ($env:RETRY_OUTCOME -eq 'success') { 'retry' } elseif ($env:FINAL_OUTCOME -eq 'success') { 'final' } else { throw 'Published Windows artifact unavailable' }
+          ./scripts/smoke-windows-download.ps1 -Package (Join-Path $env:RUNNER_TEMP "lap-native-readback-$which") -Staged 'target/packages/windows-x64'
       # Only save after the full test/build/smoke workflow succeeded. Trim the
       # workspace's own outputs first; keep reusable third-party dependencies.
       - name: Remove workspace artifacts before dependency cache save

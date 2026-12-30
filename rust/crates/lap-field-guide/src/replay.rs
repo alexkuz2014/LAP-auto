@@ -186,6 +186,7 @@ mod tests {
     use super::*;
     fn f(scene: &'static str, label: Option<&'static str>) -> Finding {
         Finding {
+            measurement:None,
             scene,
             detail: "",
             target: label.map(|l| Target {

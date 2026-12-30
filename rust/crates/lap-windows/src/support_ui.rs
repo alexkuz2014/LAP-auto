@@ -12,6 +12,7 @@ pub enum Incident {
     AndroidLaunch,
     SdkSetup,
     EarlyExit,
+    VisibleSessionEnded,
     StopUnconfirmed,
     Unknown,
 }
@@ -23,6 +24,7 @@ impl Incident {
             Self::AndroidLaunch => "ANDROID_LAUNCH",
             Self::SdkSetup => "SDK_SETUP",
             Self::EarlyExit => "EARLY_EXIT",
+            Self::VisibleSessionEnded => "VISIBLE_SESSION_ENDED",
             Self::StopUnconfirmed => "STOP_UNCONFIRMED",
             Self::Unknown => "UNKNOWN",
         }
@@ -35,6 +37,7 @@ impl Incident {
             Self::AndroidLaunch => "Запуск Android не подтверждён",
             Self::SdkSetup => "Сбой подготовки Android SDK",
             Self::EarlyExit => "Android завершился при запуске",
+            Self::VisibleSessionEnded => "Видимый сеанс завершился после запуска, причина не определена",
             Self::StopUnconfirmed => "Остановка Android не подтверждена",
             Self::Unknown => "Сбой: причина не определена",
         }
@@ -44,8 +47,9 @@ impl Incident {
     /// output, Android screenshot, or backend error. No variable text arguments.
     pub fn summary(self) -> String {
         format!(
-            "LAP-auto {}\nplatform={}\nincident={}\n",
+            "LAP-auto {}\nbuild={}\nplatform={}\nincident={}\n",
             env!("CARGO_PKG_VERSION"),
+            crate::dev_log::short_build_id(),
             std::env::consts::OS,
             self.code()
         )
@@ -83,6 +87,7 @@ pub fn draw(
         design::title(ui, Icon::Alert, "Dev · диагностика");
         design::muted(ui, incident.caption());
         ui.label(egui::RichText::new(incident.code()).monospace().small());
+        design::muted(ui, format!("Сборка: {}", crate::dev_log::short_build_id()));
         let can_open = cfg!(windows) && log_dir.is_some();
         if design::action(ui, "Папка журналов", Icon::Arrow, false, can_open).clicked()
         {
@@ -211,6 +216,7 @@ mod tests {
             Incident::AndroidLaunch,
             Incident::SdkSetup,
             Incident::EarlyExit,
+            Incident::VisibleSessionEnded,
             Incident::StopUnconfirmed,
             Incident::Unknown,
         ];
@@ -222,11 +228,13 @@ mod tests {
             assert_eq!(
                 summary,
                 format!(
-                    "LAP-auto {version}\nplatform={}\nincident={code}\n",
-                    std::env::consts::OS
+                    "LAP-auto {version}\nbuild={}\nplatform={}\nincident={code}\n",
+                    crate::dev_log::short_build_id(), std::env::consts::OS
                 )
             );
-            assert_eq!(summary.lines().count(), 3);
+            assert_eq!(summary.lines().count(), 4);
+            let id=crate::dev_log::short_build_id();
+            assert!(id=="unknown" || ((7..=8).contains(&id.len()) && id.bytes().all(|c|c.is_ascii_hexdigit())));
             assert!(!summary.contains('/') && !summary.contains('\\') && !summary.contains('@'));
         }
     }

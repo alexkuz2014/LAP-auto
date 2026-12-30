@@ -176,6 +176,7 @@ fn dispatch(f: &Frame<'_>) -> Option<Finding> {
         })
     {
         return Some(Finding {
+            measurement:None,
             scene: DISPATCH_RECEIPT,
             detail: "Игра показала сообщение об отправке. Повторять действие не нужно.",
             target: None,
@@ -195,6 +196,7 @@ fn dispatch(f: &Frame<'_>) -> Option<Finding> {
         "Видны назначения выживших, но свободная кнопка не подтверждена. Нажатия нет."
     };
     Some(Finding {
+        measurement:None,
         scene: "Резиденция: назначения выживших",
         detail,
         target,
@@ -302,7 +304,7 @@ fn collection(f: &Frame<'_>) -> Option<Finding> {
     } else {
         None
     };
-    Some(Finding{scene:"Резиденция: коллекция выживших",detail:"Открыта коллекция. Вкладка «Отправить» ведёт к действующим назначениям; переключение вкладки само не меняет работников.",target})
+    Some(Finding {measurement:None,scene:"Резиденция: коллекция выживших",detail:"Открыта коллекция. Вкладка «Отправить» ведёт к действующим назначениям; переключение вкладки само не меняет работников.",target})
 }
 
 fn training(f: &Frame<'_>) -> Option<Finding> {
@@ -321,7 +323,7 @@ fn training(f: &Frame<'_>) -> Option<Finding> {
                 && has(f, "def", 74., all)
                 && has(f, "hp", 74., all)))
     {
-        Some(Finding{scene:"Полигон: тренировка",detail:"Выбрана партия солдат. Тренировка расходует зерно и древесину; запуск не выполняется.",target:None})
+        Some(Finding {measurement:None,scene:"Полигон: тренировка",detail:"Выбрана партия солдат. Тренировка расходует зерно и древесину; запуск не выполняется.",target:None})
     } else {
         None
     }
