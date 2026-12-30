@@ -4,7 +4,7 @@ use lap_field_guide::reader::{default_provider, read_png_focused, Language};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|iron]";
+const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let [path, lang, tail @ ..] = args else {
@@ -44,6 +44,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     match result {
         Ok(Some(f)) => {
             println!("Экран: {}\n{}", f.scene, f.detail);
+            if let Some(m) = f.measurement { println!("{}",m.display()); }
             if let Some(t) = f.target {
                 println!(
                     "Найдена цель: {} (x={}, y={}, в пикселях исходного кадра).",

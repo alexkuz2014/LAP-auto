@@ -144,7 +144,7 @@ pub fn inspect_antitoxin(f: &Frame<'_>) -> Option<Finding> {
             }
         }
         if let [(x, y, _)] = candidates.as_slice() {
-            return Some(Finding{scene:"Город · противоядие",detail:"Над подписанной мастерской видна колба с продукцией. Это подсказка, а не подтверждение получения.",target:Some(Target{x:*x as u32,y:*y as u32,label:"Метка противоядия"})});
+            return Some(Finding {measurement:None,scene:"Город · противоядие",detail:"Над подписанной мастерской видна колба с продукцией. Это подсказка, а не подтверждение получения.",target:Some(Target{x:*x as u32,y:*y as u32,label:"Метка противоядия"})});
         }
     }
     None
@@ -242,7 +242,7 @@ pub fn herb_output_per_hour(f: &Frame<'_>) -> Option<u64> {
     values.next().is_none().then_some(r)
 }
 pub fn inspect_herb(f: &Frame<'_>) -> Option<Finding> {
-    herb_output_per_hour(f).map(|_|Finding{scene:"Цветник · производство травы",detail:"В открытой карточке цветника указана выработка травы в час. Это не накопленный запас: метка для сбора не подтверждена.",target:None})
+    herb_output_per_hour(f).map(|rate|Finding {measurement:Some(crate::Measurement::HerbHourly(rate)),scene:"Цветник · производство травы",detail:"В открытой карточке цветника указана выработка травы в час. Это не накопленный запас: метка для сбора не подтверждена.",target:None})
 }
 
 #[cfg(test)]

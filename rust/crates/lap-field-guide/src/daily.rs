@@ -394,6 +394,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         });
     if held {
         return Some(Finding {
+            measurement:None,
             scene: SCENE,
             detail: "Возможное окно подтверждения или покупки: без действий.",
             target: None,
@@ -424,6 +425,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         }
         if let Some(target) = button(f, row) {
             return Some(Finding {
+                measurement:None,
                 scene: SCENE,
                 detail: READY,
                 target: Some(target),
@@ -431,6 +433,7 @@ pub fn inspect(f: &Frame<'_>) -> Option<Finding> {
         }
     }
     Some(Finding {
+        measurement:None,
         scene: SCENE,
         detail: VIEW,
         target: None,
