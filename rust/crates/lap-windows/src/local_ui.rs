@@ -244,28 +244,14 @@ mod tests{
             click(app,ctx,t,"Задачи");
             click(app,ctx,t,"Перенос профиля");
         }
-        let mut a=crate::LapApp::new();let c=egui::Context::default();design::configure(&c);let mut t=0.;
-        let run=|cmd|a.local_session.as_ref().unwrap().execute_at(Planner(cmd),100).unwrap();
-        run(SelectProfile{alias:"alpha".into()});
-        run(AddTask{category:Category::Construction,minutes:5,label:"Synthetic one".into()});
-        run(ResourceSet{name:"grain".into(),amount:77});
-        run(SelectProfile{alias:"beta".into()});
-        run(AddTask{category:Category::Heroes,minutes:8,label:"Synthetic two".into()});
-        run(SelectProfile{alias:"alpha".into()});
-        open_transfer(&mut a,&c,&mut t);
-        a.local_ui.transfer.picks.push_back(None);
-        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
-        assert!(!path.exists());
-        a.local_ui.transfer.picks.push_back(Some(path.clone()));
-        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
-        let file=std::fs::read(&path).unwrap();
-        let text=std::str::from_utf8(&file).unwrap();assert!(text.contains("Synthetic one")&&!text.contains("Synthetic two"));
-        // Existing destination is never replaced.
-        a.local_session.as_ref().unwrap().execute_at(Planner(ResourceSet{name:"grain".into(),amount:3}),101).unwrap();
-        a.local_ui.transfer.picks.push_back(Some(path.clone()));
-        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
-        assert_eq!(std::fs::read(&path).unwrap(),file);
-        drop(a);
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .args(["--exact","local_ui::tests::native_plan_export_child_fixture","--ignored"])
+            .env("LAP_TEST_PLAN_EXPORT_CHILD","1").output().unwrap();
+        assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stdout));
+        let original=std::fs::read(&path).unwrap();
+        let exported=std::str::from_utf8(&original).unwrap();
+        assert!(exported.contains("Synthetic one") && !exported.contains("Synthetic two"));
         let mut b=crate::LapApp::new();let c=egui::Context::default();design::configure(&c);let mut t=0.;
         open_transfer(&mut b,&c,&mut t);
         b.local_ui.transfer.picks.push_back(Some(path.clone()));
@@ -284,6 +270,36 @@ mod tests{
         b.local_ui.transfer.picks.push_back(Some(path.clone()));click(&mut b,&c,&mut t,"Открыть файл для проверки");
         assert_eq!(std::fs::read(&path).unwrap(),b"invalid");
         assert!(b.local_session.as_ref().unwrap().execute_at(Planner(Resources),103).unwrap().contains("grain: 77"));
+    }
+    #[test]
+    #[ignore="subprocess fixture: writes only a new synthetic file in an isolated test directory"]
+    fn native_plan_export_child_fixture(){
+        use lap_local::{LocalAction::Planner,PlannerAction::*};
+        if std::env::var("LAP_TEST_PLAN_EXPORT_CHILD").as_deref()!=Ok("1"){return;}
+        let path=std::env::current_dir().unwrap().join("first.lapplan");
+        assert!(!path.exists(),"refuse to overwrite an existing fixture");
+        let mut a=crate::LapApp::new();let c=egui::Context::default();design::configure(&c);let mut t=0.;
+        let run=|cmd|a.local_session.as_ref().unwrap().execute_at(Planner(cmd),100).unwrap();
+        run(SelectProfile{alias:"alpha".into()});
+        run(AddTask{category:lap_local::Category::Construction,minutes:5,label:"Synthetic one".into()});
+        run(ResourceSet{name:"grain".into(),amount:77});
+        run(SelectProfile{alias:"beta".into()});
+        run(AddTask{category:lap_local::Category::Heroes,minutes:8,label:"Synthetic two".into()});
+        run(SelectProfile{alias:"alpha".into()});
+        click(&mut a,&c,&mut t,"Открыть план"); click(&mut a,&c,&mut t,"Задачи"); click(&mut a,&c,&mut t,"Перенос профиля");
+        a.local_ui.transfer.picks.push_back(None);
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        assert!(!path.exists());
+        a.local_ui.transfer.picks.push_back(Some(path.clone()));
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        let file=std::fs::read(&path).unwrap();
+        let text=std::str::from_utf8(&file).unwrap();assert!(text.contains("Synthetic one")&&!text.contains("Synthetic two"));
+        // Existing destination is never replaced.
+        a.local_session.as_ref().unwrap().execute_at(Planner(ResourceSet{name:"grain".into(),amount:3}),101).unwrap();
+        a.local_ui.transfer.picks.push_back(Some(path.clone()));
+        click(&mut a,&c,&mut t,"Выгрузить активный профиль");
+        assert_eq!(std::fs::read(&path).unwrap(),file);
+        drop(a);
     }
     #[test]
     fn native_device_tab_runs_three_city_stocks_without_an_account_or_emulator(){

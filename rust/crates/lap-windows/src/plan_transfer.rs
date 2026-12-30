@@ -29,7 +29,7 @@ impl TransferUi {
         let Some(session)=session else{return};
         if design::action(ui,"Выгрузить активный профиль",Icon::Arrow,true,true).clicked(){
             self.pending=None;self.message.clear();
-            let saved=(||{
+            let saved:Result<Option<String>>=(||{
                 let (alias,bytes)=session.export_plan().map_err(|_|WRITE_ERROR)?;
                 let Some(path)=self.pick(Some(&format!("LAP-{alias}.lapplan")))? else{return Ok(None)};
                 write_new(&path,&bytes)?;Ok(Some(alias))
