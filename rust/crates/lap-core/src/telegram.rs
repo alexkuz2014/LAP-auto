@@ -1,4 +1,4 @@
-use crate::{Control, ControlError, ControlKey, Frame};
+use crate::{Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
 use reqwest::blocking::{multipart, Client, RequestBuilder, Response};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -138,18 +138,28 @@ impl TelegramFailure {
         }
     }
 
-    fn into_control_error(self, method: &'static str) -> ControlError {
-        let mut detail = format!("Telegram {method} failed");
+    fn into_receiver_error(self) -> ControlError {
+        let mut detail = String::from("Telegram getUpdates failed");
         if let Some(code) = self.http_status {
             detail.push_str(&format!(" (HTTP {code})"));
         }
         if let Some(code) = self.api_code {
             detail.push_str(&format!(" (API {code})"));
         }
-        if self.http_status == Some(409) || self.api_code == Some(409) {
+        let code_is = |code: u16| self.http_status == Some(code) || self.api_code == Some(i64::from(code));
+        let issue = if code_is(409) {
             detail.push_str("; verify no webhook or competing polling process is active");
-        }
-        ControlError::new(detail)
+            TelegramReceiverIssue::Conflict
+        } else if code_is(401) {
+            TelegramReceiverIssue::Unauthorized
+        } else {
+            match self.kind {
+                FailureKind::Transient => TelegramReceiverIssue::Transport,
+                FailureKind::RateLimit => TelegramReceiverIssue::RateLimited,
+                FailureKind::Permanent => TelegramReceiverIssue::Other,
+            }
+        };
+        ControlError::receiver(detail, issue)
     }
 }
 
@@ -494,7 +504,7 @@ fn poll(transport: &dyn Transport, allowed: &BTreeSet<i64>, stop: &AtomicBool, d
                 let latest = old.into_iter().map(|u| u.update_id).filter(|id| *id >= 0).max();
                 break latest.map(|id| id.checked_add(1).ok_or_else(|| ControlError::new("Telegram update ID overflow"))).transpose()?;
             },
-            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_control_error("getUpdates")),
+            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_receiver_error()),
             Err(error) => {
                 wait_or_stop(stop, error.delay(backoff));
                 if stop.load(Ordering::Acquire) { return Ok(()); }
@@ -506,7 +516,7 @@ fn poll(transport: &dyn Transport, allowed: &BTreeSet<i64>, stop: &AtomicBool, d
     while !stop.load(Ordering::Acquire) {
         let mut batch = match transport.updates(offset, POLL_TIMEOUT) {
             Ok(updates) => { backoff = Duration::from_secs(1); updates }
-            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_control_error("getUpdates")),
+            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_receiver_error()),
             Err(error) => {
                 wait_or_stop(stop, error.delay(backoff));
                 backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -546,7 +556,7 @@ where F: FnOnce(&str), G: FnOnce() -> Result<String, ControlError> {
     if stop.load(Ordering::Acquire) { return Ok(None); }
     // Pairing is deliberately exclusive with ordinary long polling. Discard old
     // commands BEFORE generating/displaying the challenge to prevent racing a quick reply.
-    let old = transport.updates(Some(-1), 0).map_err(|e| e.into_control_error("getUpdates"))?;
+    let old = transport.updates(Some(-1), 0).map_err(|e| e.into_receiver_error())?;
     if stop.load(Ordering::Acquire) { return Ok(None); }
     let mut offset = old.into_iter().map(|u| u.update_id).filter(|id| *id >= 0).max()
         .map(|id| id.checked_add(1).ok_or_else(|| ControlError::new("Telegram update ID overflow"))).transpose()?;
@@ -560,7 +570,7 @@ where F: FnOnce(&str), G: FnOnce() -> Result<String, ControlError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mut batch = match transport.updates(offset, remaining.as_secs().clamp(1, 5) as u32) {
             Ok(updates) => { backoff = Duration::from_secs(1); updates }
-            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_control_error("getUpdates")),
+            Err(error) if error.kind == FailureKind::Permanent => return Err(error.into_receiver_error()),
             Err(error) => {
                 wait_or_stop(stop, error.delay(backoff).min(deadline.saturating_duration_since(Instant::now())));
                 backoff = (backoff * 2).min(Duration::from_secs(20));

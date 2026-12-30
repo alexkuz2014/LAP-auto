@@ -22,7 +22,7 @@ use local_ui::{LocalCommand,LocalUi};
 use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
-use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame};
+use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
 use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
@@ -170,7 +170,20 @@ enum Work {
     Shutdown,
 }
 
-enum PairingOutcome { Found(i64), NoMatch, Failed }
+enum PairingOutcome { Found(i64), NoMatch, Failed(TelegramReceiverIssue) }
+
+// Worker/UI boundary: send only fixed categories, never error strings.
+fn receiver_issue(error: ControlError) -> TelegramReceiverIssue {
+    error.telegram_receiver_issue().unwrap_or(TelegramReceiverIssue::Other)
+}
+fn pairing_outcome(result: Result<Option<i64>, ControlError>) -> PairingOutcome {
+    match result {
+        Ok(Some(id)) if (1..=4_503_599_627_370_495).contains(&id) => PairingOutcome::Found(id),
+        Ok(None) => PairingOutcome::NoMatch,
+        Ok(Some(_)) => PairingOutcome::Failed(TelegramReceiverIssue::Other),
+        Err(error) => PairingOutcome::Failed(receiver_issue(error)),
+    }
+}
 
 enum Event {
     Runtime(Option<RuntimeInfo>, bool),
@@ -185,7 +198,7 @@ enum Event {
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
     LocalAction(u64, bool),
-    BotStopped(bool),
+    BotStopped(Result<(), TelegramReceiverIssue>),
     PairingReady(String),
     PairingFinished(PairingOutcome),
     LocalResult { text:String, tracker_enabled:bool, persistent:bool },
@@ -462,6 +475,7 @@ struct LapApp {
     bot_stop: Option<Arc<AtomicBool>>,
     pairing_stop: Option<Arc<AtomicBool>>,
     pairing_command: Option<String>,
+    telegram_issue: Option<TelegramReceiverIssue>,
     pairing_id: Option<i64>,
     planner: Arc<LocalPlanner>,
     remote_reminders: Arc<LocalReminders>,
@@ -514,7 +528,7 @@ impl LapApp {
             emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
             token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
-            pairing_stop: None, pairing_command: None, pairing_id: None,
+            pairing_stop: None, pairing_command: None, pairing_id: None, telegram_issue: None,
             planner: Arc::new(LocalPlanner::default()), remote_reminders: Arc::new(LocalReminders::new()), pending: None, busy: false, preview_busy: false, display: None, drag_start: None,
             status: INITIAL_HINT.into(),
         }
@@ -635,6 +649,7 @@ impl LapApp {
         if self.multi.blocks_single(){return;}
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE { return; }
         let Some(runtime) = self.runtime.as_ref().filter(|r| r.ready && r.settings.headless) else { return; };
+        self.telegram_issue = None;
         if validate_token(self.token.trim()).is_err() {
             self.status = "Укажите действительный токен отдельного Telegram-бота; токен не сохраняется.".into();
             return;
@@ -670,15 +685,16 @@ impl LapApp {
         if let Some(router)=&link{modules.push(router.clone());}
         let extensions = Arc::new(ExtensionHub::new(modules));
         thread::spawn(move || {
-            let ok = run_bot_with_extension(config, control, stop, extensions).is_ok();
+            let result = run_bot_with_extension(config, control, stop, extensions).map_err(receiver_issue);
             // Revoke on worker failure/exit even while the GUI is hidden.
             if let Some(router)=link{let _=router.close_session();}
-            let _ = tx.send(Event::BotStopped(ok));
+            let _ = tx.send(Event::BotStopped(result));
         });
     }
     fn start_pairing(&mut self) {
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE
             || self.pairing_stop.is_some() { return; }
+        self.telegram_issue = None;
         if validate_token(self.token.trim()).is_err() {
             self.status = "Укажите токен своего отдельного Telegram-бота.".into();
             return;
@@ -700,12 +716,7 @@ impl LapApp {
                     let _ = callback_tx.send(Event::PairingReady(format!("/id {challenge}")));
                 }
             });
-            let outcome = match result {
-                Ok(Some(id)) if (1..=4_503_599_627_370_495).contains(&id) => PairingOutcome::Found(id),
-                Ok(None) => PairingOutcome::NoMatch,
-                _ => PairingOutcome::Failed,
-            };
-            let _ = tx.send(Event::PairingFinished(outcome));
+            let _ = tx.send(Event::PairingFinished(pairing_outcome(result)));
         });
     }
     fn cancel_pairing(&mut self) {
@@ -920,13 +931,16 @@ impl LapApp {
                     self.preview_busy = false;
                     self.status = if ok { "Команда выполнена. Для нового кадра нажмите «Обновить кадр»." } else { "Локальная команда не выполнена. Проверьте состояние и обновите кадр." }.into();
                 }
-                Event::BotStopped(ok) => {
+                Event::BotStopped(result) => {
+                    // A Stop/transition can race a response from an in-flight request.
+                    let stopping = self.bot_state == BotState::Stopping || self.bot_stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+                    self.telegram_issue = if stopping { None } else { result.err() };
                     self.link_ui.end(self.local_session.as_deref());
                     self.bot_state = BotState::Stopped; self.bot_stop = None;
                     if let Some(pending) = self.pending.take() { self.perform(pending); }
                     else {
                         self.privacy.set(IDLE);
-                        self.status = if ok { "Telegram остановлен." } else { "Telegram остановлен с ошибкой. Проверьте токен и интернет; подробные данные не выводятся." }.into();
+                        self.status = self.telegram_issue.map(TelegramReceiverIssue::hint_ru).unwrap_or("Telegram остановлен.").into();
                     }
                 }
                 Event::PairingReady(command) => {
@@ -949,7 +963,11 @@ impl LapApp {
                                 self.status = "ID получен локально. Он не добавлен в разрешённый список: проверьте и внесите вручную.".into();
                             }
                             PairingOutcome::NoMatch => self.status = "Проверка ID завершена без совпадения. Повторите при необходимости.".into(),
-                            PairingOutcome::Failed => self.status = "Проверка ID не выполнена. Проверьте токен и соединение; сырые ответы не выводятся.".into(),
+                            PairingOutcome::Failed(issue) => {
+                                self.pairing_id = None;
+                                self.telegram_issue = Some(issue);
+                                self.status = issue.hint_ru().into();
+                            }
                         }
                     }
                 }
@@ -1318,10 +1336,11 @@ impl LapApp {
             design::muted(ui,"Создайте отдельного бота через @BotFather. Не отправляйте токен в чат.");
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
                 design::muted(ui,"Токен бота");
-                if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;}
+                if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;self.telegram_issue=None;}
                 design::muted(ui,"Разрешённые ID через запятую");
                 ui.add(egui::TextEdit::singleline(&mut self.allowed).hint_text("Числовые user ID").desired_width(ui.available_width()));
             });
+            if let Some(issue) = self.telegram_issue { ui.label(egui::RichText::new(issue.hint_ru()).color(design::WARN)); }
             let can_pair=!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
             if design::action(ui,"Узнать свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
             if let Some(command)=&self.pairing_command {
@@ -1633,6 +1652,57 @@ mod tests {
         assert_eq!(app.avd_name, "Current_AVD");
         assert!(app.runtime.is_none());
     }
+    #[test]
+    fn telegram_setup_renders_typed_diagnostics_from_both_worker_events() {
+        let ctx = egui::Context::default();
+        design::configure(&ctx);
+        for issue in [TelegramReceiverIssue::Conflict, TelegramReceiverIssue::Unauthorized,
+                      TelegramReceiverIssue::Transport, TelegramReceiverIssue::RateLimited, TelegramReceiverIssue::Other] {
+            for discovery in [false, true] {
+                let mut app = LapApp::new();
+                app.tab = Tab::Settings;
+                app.token = "123:fake-redaction-sentinel".into();
+                app.allowed = "17".into();
+                if discovery {
+                    app.busy = true;
+                    app.pairing_stop = Some(Arc::new(AtomicBool::new(false)));
+                    app.tx.send(Event::PairingFinished(PairingOutcome::Failed(issue))).unwrap();
+                } else {
+                    app.bot_state = BotState::Running;
+                    app.privacy.set(REMOTE);
+                    app.tx.send(Event::BotStopped(Err(issue))).unwrap();
+                }
+                let page = portrait_frame(&mut app, &ctx, 414., vec![]);
+                assert!(text_at(&page, issue.hint_ru()).is_some(), "setup must show the diagnostic at the controls");
+                assert_eq!(app.status, issue.hint_ru());
+                assert_eq!(app.telegram_issue, Some(issue));
+                assert_eq!(app.allowed, "17");
+                assert_eq!(app.token, "123:fake-redaction-sentinel");
+                assert!(app.pairing_id.is_none() && !app.busy && app.bot_state == BotState::Stopped);
+                assert_eq!(app.privacy.mode(), IDLE);
+            }
+        }
+        let untrusted = ControlError::new("a URL and token mentioning 409");
+        assert_eq!(receiver_issue(untrusted.clone()), TelegramReceiverIssue::Other);
+        assert!(matches!(pairing_outcome(Err(untrusted)), PairingOutcome::Failed(TelegramReceiverIssue::Other)));
+    }
+
+    #[test]
+    fn user_stop_and_pairing_cancel_win_over_a_late_conflict() {
+        let mut app = LapApp::new(); let ctx = egui::Context::default();
+        app.bot_state = BotState::Running;
+        app.bot_stop = Some(Arc::new(AtomicBool::new(false)));
+        app.stop_bot_flag();
+        app.tx.send(Event::BotStopped(Err(TelegramReceiverIssue::Conflict))).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.status, "Telegram остановлен."); assert_eq!(app.telegram_issue, None);
+        app.pairing_stop = Some(Arc::new(AtomicBool::new(false)));
+        app.cancel_pairing();
+        app.tx.send(Event::PairingFinished(PairingOutcome::Failed(TelegramReceiverIssue::Conflict))).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.status, "Проверка ID отменена."); assert_eq!(app.telegram_issue, None);
+    }
+
     #[test]
     fn pairing_result_never_authorizes_a_user() {
         let mut app = LapApp::new();

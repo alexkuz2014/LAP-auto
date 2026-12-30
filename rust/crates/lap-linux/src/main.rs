@@ -139,8 +139,9 @@ fn run() -> ExitCode {
         eprintln!("Остановка контроллера не подтверждена; проверьте только принадлежащий запуску процесс.");
         return ExitCode::from(1);
     }
-    if result.is_err() {
-        eprintln!("Telegram-цикл завершился с ошибкой. Проверьте соединение и конфигурацию.");
+    if let Err(error) = result {
+        let issue = error.telegram_receiver_issue().unwrap_or(lap_core::TelegramReceiverIssue::Other);
+        eprintln!("{}", issue.hint_ru());
         return ExitCode::from(1);
     }
     println!("LAP-auto: завершено.");

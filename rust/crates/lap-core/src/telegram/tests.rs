@@ -53,9 +53,67 @@ fn rate_limit_is_sanitized_and_preserves_retry_time() {
     assert_eq!(err.kind, FailureKind::RateLimit);
     assert_eq!(err.delay(Duration::from_secs(1)), Duration::from_secs(13));
     assert!(!format!("{err:?}").contains(secret));
-    assert!(!err.into_control_error("getUpdates").to_string().contains(secret));
+    assert!(!err.into_receiver_error().to_string().contains(secret));
     assert_eq!(TelegramFailure::from_response(502,None,None).kind, FailureKind::Transient);
     assert_eq!(TelegramFailure::from_response(409,None,None).kind, FailureKind::Permanent);
+}
+
+// Production poll and discovery paths see the same errors at bootstrap or after
+// startup. No token, HTTP socket, device, outbound reply or account is used.
+struct ReceiverFailure {
+    status: u16,
+    api: Option<i64>,
+    after_bootstrap: bool,
+    calls: Mutex<u8>,
+}
+impl Transport for ReceiverFailure {
+    fn updates(&self, _: Option<i64>, _: u32) -> TransportResult<Vec<Update>> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if self.after_bootstrap && *calls == 1 { return Ok(vec![]); }
+        let body = self.api.map(|n| json!({"ok":false,"error_code":n,"description":"sentinel-secret-url-or-token"}));
+        Err(TelegramFailure::from_response(self.status, body.as_ref(), None))
+    }
+    fn message(&self, _: i64, _: &str) -> TransportResult<()> { panic!("no outgoing messages") }
+    fn photo(&self, _: i64, _: Frame, _: Option<&str>) -> TransportResult<()> { panic!("no photos") }
+}
+
+#[test]
+fn receiver_conflict_and_unauthorized_survive_both_workers_without_raw_text() {
+    for after_bootstrap in [false, true] {
+        for (status, api, issue) in [
+            (409, None, TelegramReceiverIssue::Conflict),                 // bare HTTP
+            (200, Some(409), TelegramReceiverIssue::Conflict),            // API JSON
+            (401, None, TelegramReceiverIssue::Unauthorized),
+            (200, Some(401), TelegramReceiverIssue::Unauthorized),
+            (403, Some(403), TelegramReceiverIssue::Other),               // not invalid credentials
+        ] {
+            let make = || ReceiverFailure { status, api, after_bootstrap, calls: Mutex::new(0) };
+            let stop = AtomicBool::new(false);
+            let poller = make();
+            let e = poll(&poller, &BTreeSet::from([17]), &stop, |_, _| panic!("no controls")).unwrap_err();
+            let discoverer = make();
+            let mut shown = false;
+            let d = discover_with(&discoverer, &stop, |_| shown = true, || Ok("local-test-only".into())).unwrap_err();
+            assert_eq!(shown, after_bootstrap);
+            for err in [e, d] {
+                assert_eq!(err.telegram_receiver_issue(), Some(issue));
+                assert!(!format!("{err:?} {err} {}", issue.hint_ru()).contains("sentinel-secret"));
+            }
+            assert_eq!(*poller.calls.lock().unwrap(), 1 + u8::from(after_bootstrap));
+            assert_eq!(*poller.calls.lock().unwrap(), *discoverer.calls.lock().unwrap());
+        }
+    }
+}
+
+#[test]
+fn receiver_transient_and_rate_limit_at_discovery_bootstrap_keep_separate_hints() {
+    for (status, expected) in [(503, TelegramReceiverIssue::Transport), (429, TelegramReceiverIssue::RateLimited)] {
+        let transport = ReceiverFailure { status, api: None, after_bootstrap: false, calls: Mutex::new(0) };
+        let err = discover_with(&transport, &AtomicBool::new(false), |_| panic!("no challenge"), || panic!()).unwrap_err();
+        assert_eq!(err.telegram_receiver_issue(), Some(expected));
+    }
+    assert_eq!(ControlError::new("remote content saying 409").telegram_receiver_issue(), None);
 }
 
 #[derive(Default)]
