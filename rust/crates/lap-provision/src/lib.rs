@@ -347,8 +347,10 @@ fn extract_archive_kind(reader: impl Read + Seek, destination: &Path, cancel: &A
     archive_root.map(|root| destination.join(root)).ok_or_else(|| err("Official archive had no root directory."))
 }
 
+mod disk;
+pub use disk::{probe_managed_disk,ManagedDiskSpace};
 mod multi;
-pub use multi::{estimate_managed_avds, list_managed_avds, plan_managed_avds, provision_managed_avds,
+pub use multi::{estimate_managed_avds, list_managed_avds, plan_managed_avds, provision_managed_avds, provision_managed_avds_with_disk_fallback,
     ManagedAvdAction, ManagedAvdInstance, ManagedAvdPlan, ManagedAvdPlanEntry,
     ManagedAvdRegistration, ManagedAvdResourceEstimate, ManagedAvdSpec,
     MAX_MANAGED_AVDS, MIN_MANAGED_RAM_MB, MAX_MANAGED_RAM_MB, MAX_MANAGED_CPU_CORES};

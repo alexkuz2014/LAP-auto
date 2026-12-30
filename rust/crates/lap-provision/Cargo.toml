@@ -13,4 +13,4 @@ tempfile = "3"
 command-group = "5.0.1"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["handleapi", "jobapi2", "processthreadsapi", "synchapi", "winbase", "winnt", "winerror"] }
+winapi = { version = "0.3", features = ["fileapi", "handleapi", "jobapi2", "processthreadsapi", "synchapi", "winbase", "winnt", "winerror"] }
