@@ -1001,7 +1001,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.suspend_lab(); }
+        if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
         self.tab = tab;
     }
@@ -1309,7 +1309,7 @@ impl LapApp {
         self.status_card(ui);
     }
     fn tools_view(&mut self,ui:&mut egui::Ui){
-        if let Some(command)=self.local_ui.draw(ui){self.dispatch_local(command);}
+        if let Some(command)=self.local_ui.draw(ui,self.local_session.as_deref()){self.dispatch_local(command);}
     }
     fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         design::section(ui,"Настройки","Telegram, дополнительные подключения и работа в фоне.");

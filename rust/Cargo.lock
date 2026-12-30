@@ -1792,6 +1792,7 @@ dependencies = [
  "lap-routines",
  "lap-session-registry",
  "lap-tracker",
+ "tempfile",
  "tray-icon",
  "windows-sys 0.61.2",
 ]

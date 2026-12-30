@@ -71,44 +71,8 @@ fn decode(bytes: &[u8]) -> Result<BTreeMap<i64, Owner>, ControlError> {
             || owner.profiles.is_empty() || owner.profiles.len() > MAX_PROFILES { return Err(invalid()); }
         let mut profiles = BTreeMap::new();
         for profile in owner.profiles {
-            if !valid_alias(&profile.name) || profile.next_id > MAX_NEXT_ID
-                || profile.tasks.len() > MAX_TASKS || profile.audit.len() > MAX_AUDIT { return Err(invalid()); }
-            let mut last_id = 0;
-            let mut tasks = Vec::new();
-            for task in profile.tasks {
-                // Tasks are appended in monotonically increasing ID order;
-                // archive removes entries but never resets the counter.
-                if task.id <= last_id || task.id > profile.next_id || !(0..=MAX_TIME).contains(&task.due)
-                    || !valid_label(&task.label) { return Err(invalid()); }
-                last_id = task.id;
-                let category = Category::parse(&task.category).ok_or_else(invalid)?;
-                let state = match task.state.as_str() {
-                    "open" => TaskState::Open, "done" => TaskState::Done, "cancelled" => TaskState::Cancelled,
-                    _ => return Err(invalid()),
-                };
-                tasks.push(Task { id: task.id, category, due: task.due, label: task.label, state });
-            }
-            let mut audit = Vec::new();
-            for event in profile.audit {
-                let action = audit_action(&event.action).ok_or_else(invalid)?;
-                let task_action = matches!(action, "task_created" | "task_done" | "task_cancelled");
-                if (file.schema_version == 1 && matches!(action, "resource_set" | "resource_adjusted"))
-                    || !(0..=MAX_TIME).contains(&event.at) || task_action != event.task.is_some()
-                    || event.task.is_some_and(|id| id == 0 || id > profile.next_id) { return Err(invalid()); }
-                audit.push(Audit { at: event.at, action, task: event.task });
-            }
-            let mut resources = BTreeMap::new();
-            let disk_resources = match (file.schema_version, profile.resources) {
-                (1, None) => Vec::new(),
-                (SCHEMA_VERSION, Some(values)) => values,
-                _ => return Err(invalid()),
-            };
-            if disk_resources.len() > MAX_RESOURCES { return Err(invalid()); }
-            for resource in disk_resources {
-                if !valid_alias(&resource.name) || resource.amount > MAX_RESOURCE_AMOUNT
-                    || resources.insert(resource.name, resource.amount).is_some() { return Err(invalid()); }
-            }
-            if profiles.insert(profile.name, Profile { next_id: profile.next_id, tasks, audit, resources }).is_some() {
+            let (alias, value) = decode_profile(profile, file.schema_version)?;
+            if profiles.insert(alias, value).is_some() {
                 return Err(invalid());
             }
         }
@@ -117,6 +81,50 @@ fn decode(bytes: &[u8]) -> Result<BTreeMap<i64, Owner>, ControlError> {
     }
     Ok(owners)
 }
+
+fn decode_profile(profile: DiskProfile, version: u32) -> Result<(String, Profile), ControlError> {
+    if !valid_alias(&profile.name) || profile.next_id > MAX_NEXT_ID
+        || profile.tasks.len() > MAX_TASKS || profile.audit.len() > MAX_AUDIT { return Err(invalid()); }
+    let mut last_id = 0;
+    let mut tasks = Vec::new();
+    for task in profile.tasks {
+        // Tasks are appended in monotonically increasing ID order;
+        // archive removes entries but never resets the counter.
+        if task.id <= last_id || task.id > profile.next_id || !(0..=MAX_TIME).contains(&task.due)
+            || !valid_label(&task.label) { return Err(invalid()); }
+        last_id = task.id;
+        let category = Category::parse(&task.category).ok_or_else(invalid)?;
+        let state = match task.state.as_str() {
+            "open" => TaskState::Open, "done" => TaskState::Done, "cancelled" => TaskState::Cancelled,
+            _ => return Err(invalid()),
+        };
+        tasks.push(Task { id: task.id, category, due: task.due, label: task.label, state });
+    }
+    let mut audit = Vec::new();
+    for event in profile.audit {
+        let action = audit_action(&event.action).ok_or_else(invalid)?;
+        let task_action = matches!(action, "task_created" | "task_done" | "task_cancelled");
+        if (version == 1 && matches!(action, "resource_set" | "resource_adjusted"))
+            || !(0..=MAX_TIME).contains(&event.at) || task_action != event.task.is_some()
+            || event.task.is_some_and(|id| id == 0 || id > profile.next_id) { return Err(invalid()); }
+        audit.push(Audit { at: event.at, action, task: event.task });
+    }
+    let mut resources = BTreeMap::new();
+    let disk_resources = match (version, profile.resources) {
+        (1, None) => Vec::new(),
+        (SCHEMA_VERSION, Some(values)) => values,
+        _ => return Err(invalid()),
+    };
+    if disk_resources.len() > MAX_RESOURCES { return Err(invalid()); }
+    for resource in disk_resources {
+        if !valid_alias(&resource.name) || resource.amount > MAX_RESOURCE_AMOUNT
+            || resources.insert(resource.name, resource.amount).is_some() { return Err(invalid()); }
+    }
+    Ok((profile.name, Profile { next_id: profile.next_id, tasks, audit, resources }))
+}
+
+#[path = "transfer.rs"]
+pub(crate) mod transfer;
 
 struct BoundedWriter(Vec<u8>);
 impl Write for BoundedWriter {
