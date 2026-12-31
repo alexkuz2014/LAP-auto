@@ -4,6 +4,12 @@ use crate::design::{self, Icon};
 use eframe::egui;
 use std::path::Path;
 
+use crate::dev_log::{DevClass, DevEvent};
+
+/// Closed schema. Never parse fields from log files or UI/error strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Detail(pub DevEvent, pub DevClass, pub Option<i32>);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Incident {
     #[default]
@@ -45,14 +51,19 @@ impl Incident {
 
     /// The clipboard never receives a token, local path, account name, raw SDK
     /// output, Android screenshot, or backend error. No variable text arguments.
-    pub fn summary(self) -> String {
-        format!(
+    pub(crate) fn summary(self, detail: Option<Detail>) -> String {
+        let mut summary = format!(
             "LAP-auto {}\nbuild={}\nplatform={}\nincident={}\n",
             env!("CARGO_PKG_VERSION"),
             crate::dev_log::short_build_id(),
             std::env::consts::OS,
             self.code()
-        )
+        );
+        if let Some(Detail(stage, class, code)) = detail {
+            summary.push_str(&format!("stage={}\nclass={}\n", stage.label(), class.label()));
+            if let Some(n) = code { summary.push_str(&format!("exit={n}\n")); }
+        }
+        summary
     }
 }
 
@@ -81,6 +92,7 @@ pub fn draw(
     ui: &mut egui::Ui,
     log_dir: Option<&Path>,
     incident: Incident,
+    detail: Option<Detail>,
     feedback: &mut Feedback,
 ) {
     design::card(ui, |ui| {
@@ -106,7 +118,7 @@ pub fn draw(
         }
         if design::action(ui, "Копировать код сбоя", Icon::Copy, false, true).clicked()
         {
-            ui.ctx().copy_text(incident.summary());
+            ui.ctx().copy_text(incident.summary(detail));
             *feedback = Feedback::SummaryCopied;
         }
         if let Some(message) = feedback.caption() {
@@ -223,7 +235,7 @@ mod tests {
         for state in states {
             let code = state.code();
             assert!(code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
-            let summary = state.summary();
+            let summary = state.summary(None);
             let version = env!("CARGO_PKG_VERSION");
             assert_eq!(
                 summary,
@@ -245,7 +257,7 @@ mod tests {
         let mut feedback = Feedback::default();
         let output = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                draw(ui, None, Incident::GoogleLoginLaunch, &mut feedback);
+                draw(ui, None, Incident::GoogleLoginLaunch, None, &mut feedback);
             });
         });
         assert_eq!(feedback, Feedback::None);

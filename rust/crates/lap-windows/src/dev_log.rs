@@ -2,19 +2,33 @@
 //! environment values, account names, device/Telegram data or captured output.
 use std::{path::Path, time::{SystemTime, UNIX_EPOCH}};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DevEvent {
+// One vocabulary for both sides of the v1 file format. Keep historical
+// spellings here even if a future worker stops emitting them.
+macro_rules! log_labels {
+    ($name:ident { $($item:ident),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $name { $($item),+ }
+        impl $name {
+            pub(crate) const fn label(self) -> &'static str {
+                match self { $(Self::$item => stringify!($item)),+ }
+            }
+            fn recognized(s: &str) -> bool { matches!(s, $(stringify!($item))|+) }
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$item),+];
+        }
+    };
+}
+log_labels! { DevEvent {
     AppStart, SetupDetect, Provision, AccelerationCheck, LaunchRequested,
     LaunchFinished, StopRequested, StopFinished, WorkerExit, AppExit,
     ConsoleSuppression, VisibleStatus,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DevClass {
+} }
+log_labels! { DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
     Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
     AccelUnavailable, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
     ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
-}
+} }
 
 const HEADER: &[u8] = b"LAP-auto developer diagnostics v1\n";
 const FILE_LIMIT: u64 = 128 * 1024;
@@ -41,8 +55,8 @@ pub(crate) fn matches_packaged_commit(expected: &str) -> bool {
 fn line(event: DevEvent, classification: DevClass, exit_code: Option<i32>, time: SystemTime) -> String {
     let exit = exit_code.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     // UNIX epoch seconds are UTC, locale-independent, and easy to compare.
-    format!("utc_unix={} version={} build={} event={event:?} class={classification:?} exit={}\n",
-        timestamp(time), env!("CARGO_PKG_VERSION"), build_commit(), exit)
+    format!("utc_unix={} version={} build={} event={} class={} exit={}\n",
+        timestamp(time), env!("CARGO_PKG_VERSION"), build_commit(), event.label(), classification.label(), exit)
 }
 
 #[cfg(windows)]
@@ -443,6 +457,28 @@ mod native {
         if content.iter().filter(|&&b|b==b'\n').count()!=2{return Err(RecordCount);}
         let output=std::str::from_utf8(&content).map_err(|_|RecordFormat)?;
         if output.contains("LAP-auto-dev-test-")||output.contains("token=")||output.contains("password=")||output.contains("PATH="){return Err(PrivateContent);}
+        // A fresh file alone would not detect a reader/writer vocabulary drift.
+        // Reopening this same private folder must still succeed after four slots.
+        for n in 0..=FILE_COUNT {
+            let mut session=DevLog::open_at(&f.0,None,&user).ok_or(PrivateLogOpen)?;
+            if session.folder()!=f.0.join("dev"){return Err(UnexpectedFolder);}
+            let path=session.folder.slot_path(session.slot.index);
+            for (event,class,code) in [
+                (DevEvent::LaunchFinished,DevClass::ProcessLive,None),
+                (DevEvent::VisibleStatus,DevClass::ProcessLive,None),
+                (DevEvent::VisibleStatus,DevClass::NoOwnedProcess,None),
+                (DevEvent::VisibleStatus,DevClass::Unavailable,None),
+                (DevEvent::VisibleStatus,DevClass::ExitObserved,Some(n as i32)),
+            ] {
+                if !session.record(event,class,code) {return Err(PrivateWrite);}
+            }
+            drop(session);
+            let record=std::fs::read(path).map_err(|_|ReadBack)?;
+            if !valid_log(&record) || record.len() as u64>FILE_LIMIT ||
+                !record.ends_with(format!("event=VisibleStatus class=ExitObserved exit={n}\n").as_bytes()) {
+                return Err(RecordFormat);
+            }
+        }
         Ok(())
     }
     pub(crate) fn check_fixture()->bool{check_fixture_stage().is_ok()}
@@ -518,8 +554,7 @@ fn valid_log(bytes:&[u8])->bool {
         t.parse::<u64>().is_ok() && !v.is_empty() && v.len()<=40 &&
             v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'+'))
             && (b=="unknown"||(7..=64).contains(&b.len())&&b.bytes().all(|b|b.is_ascii_hexdigit()))
-            && matches!(e,"AppStart"|"SetupDetect"|"Provision"|"AccelerationCheck"|"LaunchRequested"|"LaunchFinished"|"StopRequested"|"StopFinished"|"WorkerExit"|"AppExit"|"ConsoleSuppression")
-            && matches!(c,"Started"|"Succeeded"|"Failed"|"Cancelled"|"TimedOut"|"Unavailable"|"Rejected"|"Visible"|"Headless"|"Suppressed"|"Spawn"|"ExitedEarly"|"Graphics"|"AvdLocked"|"AccelUnavailable"|"PrivateChannel"|"AuthUnavailable"|"BootTimeout"|"SdkInvalid"|"ImageMissing"|"ResourceLimit"|"Unknown")
+            && DevEvent::recognized(e) && DevClass::recognized(c)
             && (x=="-"||x.parse::<i32>().is_ok()) && fields.next().is_none()
     })
 }
@@ -527,6 +562,21 @@ fn valid_log(bytes:&[u8])->bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_labels_roundtrip_and_reject_near_misses() {
+        for &event in DevEvent::ALL {
+            for &class in DevClass::ALL {
+                let mut bytes=HEADER.to_vec();
+                bytes.extend(line(event,class,Some(-23),UNIX_EPOCH).bytes());
+                assert!(valid_log(&bytes));
+            }
+        }
+        let old="utc_unix=0 version=0.1.0 build=unknown event=LaunchFinished class=Succeeded exit=-\n";
+        for (row,expected) in [(old.to_owned(),true),(old.replace("Succeeded","SucceededExtra"),false),
+            (old.replace("LaunchFinished","VisibleStatus2"),false),(old.replace("exit=-","exit=path"),false)] {
+            let mut bytes=HEADER.to_vec();bytes.extend(row.bytes());assert_eq!(valid_log(&bytes),expected);
+        }
+    }
     #[test]
     fn fixed_record_contract_and_rotation_magic() {
         let record=line(DevEvent::LaunchFinished,DevClass::Failed,Some(-7),UNIX_EPOCH);

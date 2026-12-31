@@ -9,7 +9,7 @@ use lap_field_guide::reader::Language as GameLanguage;
 mod dev_log;
 mod support_ui;
 use dev_log::{DevLog, DevEvent, DevClass};
-use support_ui::Incident;
+use support_ui::{Detail, Incident};
 mod background;
 mod local_ui;
 mod link_ui;
@@ -157,11 +157,11 @@ impl PreviewPixels {
 }
 
 enum Work {
-    Reconfigure(LaunchSettings, Arc<AtomicBool>),
+    Reconfigure(u64, LaunchSettings, Arc<AtomicBool>),
     ListAvds(PathBuf, Option<PathBuf>),
     DetectSetup,
     Provision { approved: bool, stop: Arc<AtomicBool> },
-    Stop,
+    Stop(u64),
     Status,
     VisibleStatus(u64),
     Barrier(u64),
@@ -189,13 +189,13 @@ fn pairing_outcome(result: Result<Option<i64>, ControlError>) -> PairingOutcome 
 }
 
 enum Event {
-    Runtime(Option<RuntimeInfo>, bool),
+    Runtime(u64, Option<RuntimeInfo>, bool, Option<Detail>),
     Avds(PathBuf, Option<PathBuf>, Result<Vec<String>, ControlError>),
     SetupDetected(Result<ProvisionPlan, String>),
     ProvisionProgress(ProvisionEvent),
     ProvisionFinished(Result<ProvisionedRuntime, String>),
-    LaunchCheckFailed(String),
-    StartupFeedback(Incident, String),
+    LaunchCheckFailed(u64, String, Detail),
+    StartupFeedback(u64, Incident, String),
     Status(String),
     VisibleStatus(u64, Option<VisibleProcessStatus>),
     PreviewReady(u64),
@@ -206,6 +206,16 @@ enum Event {
     PairingReady(String),
     PairingFinished(PairingOutcome),
     LocalResult { text:String, tracker_enabled:bool, persistent:bool },
+}
+
+fn visible_detail(observation: Option<VisibleProcessStatus>) -> Detail {
+    let (class, code) = match observation {
+        Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (DevClass::ExitObserved, launcher_exit_code),
+        Some(VisibleProcessStatus::NotRunning) => (DevClass::NoOwnedProcess, None),
+        Some(VisibleProcessStatus::Running) => (DevClass::ProcessLive, None),
+        None => (DevClass::Unavailable, None),
+    };
+    Detail(DevEvent::VisibleStatus, class, code)
 }
 
 fn safe_status(status: String) -> String {
@@ -275,29 +285,31 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                 } else { Err(ControlError::new("Stop the runtime before AVD discovery.")) };
                 let _ = tx.send(Event::Avds(path, root, result));
             }
-            Work::Reconfigure(settings, cancel) => {
+            Work::Reconfigure(attempt, settings, cancel) => {
                 report(&dev, DevEvent::LaunchRequested, if settings.headless { DevClass::Headless } else { DevClass::Visible }, None);
                 // Frontend only sends this after the Telegram worker exits. A
                 // failed stop never starts another child against the same AVD.
                 let Ok(_guard) = privacy.gate.lock() else {
-                    let _ = tx.send(Event::Runtime(runtime.clone(), false));
+                    let _ = tx.send(Event::Runtime(attempt, runtime.clone(), false, None));
                     continue;
                 };
                 if privacy.mode() != TRANSITION || cancel.load(Ordering::Acquire) {
-                    report(&dev, DevEvent::LaunchFinished, DevClass::Cancelled, None);
-                    let _ = tx.send(Event::Runtime(runtime.clone(), false));
+                    let detail=Detail(DevEvent::LaunchFinished,DevClass::Cancelled,None);
+                    report(&dev,detail.0,detail.1,detail.2);
+                    let _ = tx.send(Event::Runtime(attempt, runtime.clone(), false, Some(detail)));
                     continue;
                 }
                 if let Some(old) = runtime.as_mut() {
                     report(&dev, DevEvent::StopRequested, DevClass::Started, None);
                     if old.control.stop().is_err() {
-                        report(&dev, DevEvent::StopFinished, DevClass::Failed, None);
+                        let detail=Detail(DevEvent::StopFinished,DevClass::Failed,None);
+                        report(&dev,detail.0,detail.1,detail.2);
                         let closing_visible = !old.settings.headless;
                         old.ready = false;
-                        let _ = tx.send(Event::Runtime(runtime.clone(), false));
+                        let _ = tx.send(Event::Runtime(attempt, runtime.clone(), false, Some(detail)));
                         let hint=if closing_visible { "Сначала закройте само окно Android обычным способом. После его закрытия повторите запуск скрытого сеанса. LAP-auto не будет принудительно закрывать окно входа." }
                             else { "Остановка предыдущего скрытого сеанса не подтверждена. Второй экземпляр не запущен. Проверьте состояние и повторите после остановки." };
-                        let _ = tx.send(Event::StartupFeedback(Incident::StopUnconfirmed, hint.into()));
+                        let _ = tx.send(Event::StartupFeedback(attempt, Incident::StopUnconfirmed, hint.into()));
                         continue;
                     }
                     report(&dev, DevEvent::StopFinished, DevClass::Succeeded, None);
@@ -316,22 +328,25 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                             };
                             report(&dev, DevEvent::AccelerationCheck, DevClass::Started, None);
                             if let Err(error) = lap_provision::check_runtime_acceleration(&candidate, &cancel) {
-                                report(&dev, DevEvent::AccelerationCheck, if cancel.load(Ordering::Acquire) { DevClass::Cancelled } else { DevClass::Failed }, None);
-                                let _ = tx.send(Event::LaunchCheckFailed(error.to_string()));
+                                let detail=Detail(DevEvent::AccelerationCheck,if cancel.load(Ordering::Acquire) { DevClass::Cancelled } else { DevClass::Failed },None);
+                                report(&dev,detail.0,detail.1,detail.2);
+                                let _ = tx.send(Event::LaunchCheckFailed(attempt,error.to_string(),detail));
                                 continue;
                             }
                             report(&dev, DevEvent::AccelerationCheck, DevClass::Succeeded, None);
                         }
                         if cancel.load(Ordering::Acquire) || privacy.mode() != TRANSITION {
-                            report(&dev, DevEvent::LaunchFinished, DevClass::Cancelled, None);
-                            let _ = tx.send(Event::Runtime(None, false));
+                            let detail=Detail(DevEvent::LaunchFinished,DevClass::Cancelled,None);
+                            report(&dev,detail.0,detail.1,detail.2);
+                            let _ = tx.send(Event::Runtime(attempt,None,false,Some(detail)));
                             continue;
                         }
                         let ctl=Arc::new(emulator);
                         if ctl.start().is_ok() {
-                            report(&dev, DevEvent::LaunchFinished, if settings.headless { DevClass::Succeeded } else { DevClass::ProcessLive }, None);
+                            let detail=Detail(DevEvent::LaunchFinished,if settings.headless { DevClass::Succeeded } else { DevClass::ProcessLive },None);
+                            report(&dev,detail.0,detail.1,detail.2);
                             runtime = Some(RuntimeInfo { control: ctl, settings, ready: true });
-                            let _ = tx.send(Event::Runtime(runtime.clone(), true));
+                            let _ = tx.send(Event::Runtime(attempt,runtime.clone(),true,Some(detail)));
                         } else {
                             // If cleanup is uncertain, keep a handle but don't
                             // enable Telegram, preview, or a duplicate launch.
@@ -339,27 +354,29 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                             let incident=if settings.headless { Incident::AndroidLaunch } else { Incident::GoogleLoginLaunch };
                             let reason=diagnostic.map_or_else(|| "Android не подтвердил запуск. Откройте локальный журнал.".to_owned(),
                                 |d| format!("{} [{}]",d.message(),d.code()));
-                            report(&dev, DevEvent::LaunchFinished, diagnostic.map_or(DevClass::Unknown,|d|support_class(d.code())), diagnostic.and_then(|d|d.exit_code()));
+                            let detail=Detail(DevEvent::LaunchFinished,diagnostic.map_or(DevClass::Unknown,|d|support_class(d.code())),diagnostic.and_then(|d|d.exit_code()));
+                            report(&dev,detail.0,detail.1,detail.2);
                             if ctl.stop().is_err() {
                                 runtime = Some(RuntimeInfo { control: ctl, settings, ready: false });
                             }
-                            let _ = tx.send(Event::Runtime(runtime.clone(), false));
-                            let _ = tx.send(Event::StartupFeedback(incident, reason));
+                            let _ = tx.send(Event::Runtime(attempt,runtime.clone(),false,Some(detail)));
+                            let _ = tx.send(Event::StartupFeedback(attempt, incident, reason));
                         }
                     }
-                    Err(_) => { report(&dev,DevEvent::LaunchFinished,DevClass::SdkInvalid,None); let _ = tx.send(Event::Runtime(None, false)); let _ = tx.send(Event::StartupFeedback(Incident::SdkSetup,"Проверьте выбранный путь SDK и имя AVD.".into())); }
+                    Err(_) => { let detail=Detail(DevEvent::LaunchFinished,DevClass::SdkInvalid,None); report(&dev,detail.0,detail.1,detail.2); let _ = tx.send(Event::Runtime(attempt,None,false,Some(detail))); let _ = tx.send(Event::StartupFeedback(attempt, Incident::SdkSetup,"Проверьте выбранный путь SDK и имя AVD.".into())); }
                 }
             }
-            Work::Stop => {
+            Work::Stop(attempt) => {
                 report(&dev, DevEvent::StopRequested, DevClass::Started, None);
                 let Ok(_guard) = privacy.gate.lock() else {
-                    let _ = tx.send(Event::Runtime(runtime.clone(), false));
+                    let _ = tx.send(Event::Runtime(attempt, runtime.clone(), false, None));
                     continue;
                 };
                 let ok = runtime.as_ref().map_or(true, |r| r.control.stop().is_ok());
-                report(&dev, DevEvent::StopFinished, if ok { DevClass::Succeeded } else { DevClass::Failed }, None);
+                let detail=Detail(DevEvent::StopFinished,if ok { DevClass::Succeeded } else { DevClass::Failed },None);
+                report(&dev,detail.0,detail.1,detail.2);
                 if ok { runtime = None; } else if let Some(r) = runtime.as_mut() { r.ready = false; }
-                let _ = tx.send(Event::Runtime(runtime.clone(), ok));
+                let _ = tx.send(Event::Runtime(attempt,runtime.clone(),ok,Some(detail)));
             }
             Work::VisibleStatus(epoch) => {
                 let Ok(_guard) = privacy.gate.lock() else {
@@ -372,13 +389,8 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                     None => Some(VisibleProcessStatus::NotRunning),
                     Some(_) => None,
                 };
-                let (class, code) = match observation {
-                    Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (DevClass::ExitObserved, launcher_exit_code),
-                    Some(VisibleProcessStatus::NotRunning) => (DevClass::NoOwnedProcess, None),
-                    Some(VisibleProcessStatus::Running) => (DevClass::ProcessLive, None),
-                    None => (DevClass::Unavailable, None),
-                };
-                report(&dev, DevEvent::VisibleStatus, class, code);
+                let detail=visible_detail(observation);
+                report(&dev,detail.0,detail.1,detail.2);
                 if matches!(observation, Some(VisibleProcessStatus::Exited { .. } | VisibleProcessStatus::NotRunning)) {
                     runtime = None;
                 }
@@ -474,6 +486,8 @@ struct LapApp {
     tray: Option<NativeTray>,
     dev: SharedDev,
     incident: Incident,
+    attempt: u64,
+    detail: Option<Detail>,
     support_feedback: support_ui::Feedback,
     stop_requested: bool,
     launch_cancel: Option<Arc<AtomicBool>>,
@@ -546,7 +560,7 @@ impl LapApp {
             Err(_)=>{local_ui.result="Ошибка: локальные инструменты не инициализированы.".into();(None,None,None)}
         };
         Self {
-            dev, incident: Incident::default(), support_feedback: support_ui::Feedback::default(),
+            dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
             guide:Default::default(),setup_open: false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
@@ -593,8 +607,15 @@ impl LapApp {
         self.status = "Получаем список AVD из выбранного SDK…".into();
         self.post(Work::ListAvds(path,self.avd_root.clone()));
     }
+    fn begin_attempt(&mut self) {
+        self.attempt = self.attempt.wrapping_add(1);
+        self.incident = Incident::NoIncident;
+        self.detail = None;
+        self.support_feedback = Default::default();
+    }
     fn detect_setup(&mut self) {
         if self.multi.blocks_single()||self.runtime.is_some() || self.busy || self.bot_state != BotState::Stopped || self.privacy.mode() != IDLE { return; }
+        self.begin_attempt();
         self.setup = SetupState::Checking;
         self.setup_message = "Проверяем имеющийся SDK, AVD и Java на компьютере…".into();
         self.busy = true;
@@ -605,6 +626,7 @@ impl LapApp {
             || self.provision_stop.is_some() || !matches!(self.setup, SetupState::NeedInstall | SetupState::Failed) { return; }
         let stop = Arc::new(AtomicBool::new(false));
         self.provision_stop = Some(stop.clone());
+        self.begin_attempt();
         self.setup = SetupState::Installing;
         self.setup_stage = "Подготовка".into();
         self.setup_message = "Запускаем подготовку официального Android SDK. При запросе лицензий проверьте и подтвердите их в официальной консоли.".into();
@@ -643,6 +665,7 @@ impl LapApp {
         Some(LaunchSettings { path: PathBuf::from(path), avd: avd.into(), grpc_port, headless, avd_root: self.avd_root.clone() })
     }
     fn transition(&mut self, pending: Pending) {
+        if matches!(pending, Pending::Configure(_) | Pending::Stop) { self.begin_attempt(); }
         self.privacy.set(TRANSITION);
         self.clear_preview();
         self.busy = true;
@@ -658,9 +681,9 @@ impl LapApp {
                 self.status = if settings.headless { "Запуск скрытого эмулятора…" } else { "Запуск видимого окна Android…" }.into();
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.launch_cancel = Some(cancel.clone());
-                self.post(Work::Reconfigure(settings, cancel));
+                self.post(Work::Reconfigure(self.attempt, settings, cancel));
             }
-            Pending::Stop => { self.status = "Остановка эмулятора…".into(); self.post(Work::Stop); }
+            Pending::Stop => { self.status = "Остановка эмулятора…".into(); self.post(Work::Stop(self.attempt)); }
             Pending::Preview => {
                 self.status = "Подготовка локального просмотра…".into();
                 self.post(Work::Barrier(self.privacy.epoch()));
@@ -832,7 +855,8 @@ impl LapApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Runtime(runtime, ok) => {
+                Event::Runtime(attempt,runtime,ok,detail) if attempt == self.attempt => {
+                    self.detail = detail;
                     self.busy = false; self.clear_preview(); self.runtime = runtime;
                     self.incident=if ok { Incident::NoIncident } else if self.runtime.is_some() { Incident::StopUnconfirmed } else { Incident::Unknown }; self.support_feedback=Default::default();
                     let visible = self.runtime.as_ref().is_some_and(|r| !r.settings.headless);
@@ -845,10 +869,11 @@ impl LapApp {
                         "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
                     } else { "Эмулятор остановлен." }.into();
                 }
-                Event::StartupFeedback(incident, reason) => {
+                Event::StartupFeedback(attempt,incident,reason) if attempt == self.attempt => {
                     self.incident=incident; self.support_feedback=Default::default(); self.status=safe_status(reason);
                 }
-                Event::LaunchCheckFailed(reason) => {
+                Event::LaunchCheckFailed(attempt,reason,detail) if attempt == self.attempt => {
+                    self.detail = Some(detail);
                     self.incident=Incident::SdkSetup; self.support_feedback=Default::default();
                     self.busy = false;
                     self.clear_preview();
@@ -927,6 +952,7 @@ impl LapApp {
                 Event::VisibleStatus(epoch, observed) => {
                     // A late reply must not erase a replacement session or private inputs.
                     if self.privacy.epoch() != epoch || self.privacy.mode() != LOGIN { continue; }
+                    self.detail = Some(visible_detail(observed));
                     match observed {
                         Some(VisibleProcessStatus::Running) => {
                             self.status = "Процесс Android работает. Появление окна, загрузка Android и вход в Google не проверены.".into();
@@ -1136,7 +1162,7 @@ impl LapApp {
     }
     fn support_panel(&mut self, ui: &mut egui::Ui) {
         let folder=self.dev.lock().ok().and_then(|v|v.as_ref().map(|log|log.folder().to_owned()));
-        support_ui::draw(ui,folder.as_deref(),self.incident,&mut self.support_feedback);
+        support_ui::draw(ui,folder.as_deref(),self.incident,self.detail,&mut self.support_feedback);
     }
     fn manual_sdk(&mut self, ui:&mut egui::Ui) {
         let editable=self.runtime.is_none()&&!self.busy;
@@ -1656,6 +1682,7 @@ mod tests {
         assert!(app.runtime.is_none() && app.privacy.mode() == IDLE && app.setup_open);
         assert!(app.status.contains("23") && app.status.contains("Причина не определена"));
         assert_eq!(app.incident, Incident::VisibleSessionEnded);
+        assert_eq!(app.detail,Some(Detail(DevEvent::VisibleStatus,DevClass::ExitObserved,Some(23))));
         assert!(calls.try_recv().is_err());
     }
 
@@ -1663,14 +1690,52 @@ mod tests {
     fn diagnostic_ui_preserves_private_login_and_does_not_send_raw_device_text() {
         let mut app=LapApp::new();
         app.privacy.set(LOGIN);
-        app.tx.send(Event::StartupFeedback(Incident::StopUnconfirmed,"Закройте официальное окно Android и повторите.".into())).unwrap();
+        app.tx.send(Event::StartupFeedback(app.attempt,Incident::StopUnconfirmed,"Закройте официальное окно Android и повторите.".into())).unwrap();
         app.drain_events(&egui::Context::default());
         assert_eq!(app.privacy.mode(),LOGIN);
         assert!(app.status.contains("официальное окно"));
         assert_eq!(app.incident,Incident::StopUnconfirmed);
-        assert_ne!(app.incident.summary(),app.status);
+        assert_ne!(app.incident.summary(app.detail),app.status);
         assert_eq!(support_class("fake-secret-no-device-diagnosis"), DevClass::Unknown);
     }
+    #[test]
+    fn copied_detail_is_current_and_independent_of_log_folder() {
+        let mut app=LapApp::new();
+        app.dev=Arc::new(Mutex::new(None));
+        let ctx=egui::Context::default();
+        design::configure(&ctx);
+        app.begin_attempt();
+        let first=app.attempt;
+        let failure=Detail(DevEvent::LaunchFinished,DevClass::ExitedEarly,Some(-7));
+        app.tx.send(Event::Runtime(first,None,false,Some(failure))).unwrap();
+        app.tx.send(Event::StartupFeedback(first,Incident::GoogleLoginLaunch,"private-fixture".into())).unwrap();
+        app.drain_events(&ctx);
+        // Click the same panel/button used by both Overview and Settings; inspect
+        // egui's copy command, not the OS clipboard or any local log file.
+        let mut frame=|events:Vec<egui::Event>| ctx.run(egui::RawInput {events,
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(414.,720.))),
+            ..Default::default()},|ctx| {egui::CentralPanel::default().show(ctx,|ui|app.support_panel(ui));});
+        let pos=text_at(&frame(vec![]),"Копировать код сбоя").unwrap();
+        let mut copies=Vec::new();
+        for pressed in [true,false] {
+            for command in frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+            }]).platform_output.commands {
+                if let egui::OutputCommand::CopyText(text)=command {copies.push(text);}
+            }
+        }
+        assert_eq!(copies,[Incident::GoogleLoginLaunch.summary(Some(failure))]);
+        assert!(copies[0].ends_with("stage=LaunchFinished\nclass=ExitedEarly\nexit=-7\n"));
+        assert!(!copies[0].contains("private-fixture"));
+        app.begin_attempt();
+        app.tx.send(Event::Runtime(first,None,false,Some(failure))).unwrap();
+        app.tx.send(Event::StartupFeedback(first,Incident::StopUnconfirmed,"stale".into())).unwrap();
+        app.tx.send(Event::LaunchCheckFailed(first,"stale".into(),failure)).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!((app.detail,app.incident),(None,Incident::NoIncident));
+        assert!(!app.incident.summary(app.detail).contains("exit="));
+    }
+
     #[test]
     fn stop_and_exit_cancel_a_pending_launch_probe() {
         let mut app = LapApp::new();
@@ -1689,7 +1754,7 @@ mod tests {
         app.busy = true;
         app.privacy.set(TRANSITION);
         let reason = "Enable Windows Hypervisor Platform before retrying.";
-        app.tx.send(Event::LaunchCheckFailed(reason.into())).unwrap();
+        app.tx.send(Event::LaunchCheckFailed(app.attempt,reason.into(),Detail(DevEvent::AccelerationCheck,DevClass::Failed,None))).unwrap();
         app.drain_events(&egui::Context::default());
         assert!(!app.busy && app.runtime.is_none());
         assert_eq!(app.privacy.mode(), IDLE);
