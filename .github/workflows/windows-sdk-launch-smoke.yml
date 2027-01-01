@@ -1,0 +1,57 @@
+name: Official Windows SDK launch-path verification
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/windows-sdk-launch-hotfix']
+    paths: ['.github/workflows/windows-sdk-launch-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify-sdk:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Acquire official launcher from runner SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = $env:ANDROID_HOME
+          if (-not (Test-Path -LiteralPath "$sdk\emulator\emulator.exe")) {
+            $manager = "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
+            if (-not (Test-Path -LiteralPath $manager)) { throw "SDK manager unavailable on runner." }
+            # The runner has its own existing accepted SDK licenses; never answer license prompts.
+            '' | & $manager "--sdk_root=$sdk" --install emulator
+            if ($LASTEXITCODE -ne 0) { throw "Official launcher install failed." }
+          }
+          if (-not (Test-Path -LiteralPath "$sdk\platform-tools" -PathType Container)) { throw "Runner platform-tools package missing." }
+          $root = Join-Path $env:RUNNER_TEMP ("lap-sdk-check-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root,(Join-Path $root 'sdk'),(Join-Path $root 'avd') | Out-Null
+          Copy-Item -LiteralPath "$sdk\emulator" -Destination (Join-Path $root 'sdk') -Recurse
+          $env:LAP_HOST_SDK = $sdk
+          "LAP_SDK_FIXTURE=$root" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Probe missing and present official SDK dependency (no boot)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hostSdk = $env:ANDROID_HOME
+          $root = $env:LAP_SDK_FIXTURE
+          $sdk = Join-Path $root 'sdk'
+          $emu = Join-Path $sdk 'emulator\emulator.exe'
+          $env:ANDROID_HOME = $sdk
+          $env:ANDROID_SDK_ROOT = $sdk
+          $env:ANDROID_AVD_HOME = Join-Path $root 'avd'
+          $env:ANDROID_USER_HOME = Join-Path $root 'avd'
+          function RecognizesSelectedSdk {
+            # Never log the launcher raw path text. sdkCheck does NOT boot an AVD.
+            $lines = @(& $emu -launcher-test sdkCheck 2>&1 | ForEach-Object { $_.ToString() })
+            if (-not ($lines -match '^Performing SDK check\.')) { throw "Official sdkCheck did not run." }
+            $expected = "Android SDK location: $sdk. (exists)"
+            return ($lines -contains $expected)
+          }
+          if (RecognizesSelectedSdk) { throw "Expected missing platform-tools SDK to be rejected; this package behaves differently." }
+          Write-Host "Official launcher rejected selected SDK root without platform-tools."
+          Copy-Item -LiteralPath "$hostSdk\platform-tools" -Destination $sdk -Recurse
+          if (-not (RecognizesSelectedSdk)) { throw "Official launcher still did not recognize selected SDK root after platform-tools was supplied." }
+          Write-Host "Official launcher recognized the same SDK root after supplying platform-tools. No adb commands, guest boot or credentials."
