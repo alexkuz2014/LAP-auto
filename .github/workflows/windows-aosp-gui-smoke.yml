@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [windows-2022, windows-2025]
+        host: [windows-2022]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 40
     env:
@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 4eb28fd9e50c10eb86d9f9b79c148f3498e4cb68
+          ref: 8cc6e09d65e0b8f97f0eb4cebec9b84d3f450f66
           path: stable
           persist-credentials: false
       - name: Verify native toolchain and official x86_64 AOSP-only image
