@@ -4,7 +4,7 @@ use lap_field_guide::reader::{default_provider, read_png_focused, Language};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron]";
+const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let [path, lang, tail @ ..] = args else {

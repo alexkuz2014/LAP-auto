@@ -38,6 +38,9 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
     // Native-size dense OCR preserves the original type on the production card;
     // enlargement can otherwise lose the positive hourly-rate digits.
     if matches!(focus,Focus::Herb|Focus::Any){passes.push((fit,false,false));}
+    // Keep unmodified RGB alongside green-channel OCR: tiny map digits and
+    // node stocks may only survive this enlarged sparse pass. Still bounded.
+    if focus==Focus::Expedition{passes.push(((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,false));}
     let mut processed=Vec::new();
     for (scale,sparse,green) in passes {
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
@@ -46,7 +49,7 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
         let key=(w,h,sparse,green);
         if processed.contains(&key){continue;}
         processed.push(key);
-        let mut sample=if w==width&&h==height { img.clone() } else {resize(&img,w,h,FilterType::Triangle)};
+        let mut sample=if w==width&&h==height { img.clone() } else {let filter=if focus==Focus::Expedition && sparse && !green && w>width{FilterType::Lanczos3}else{FilterType::Triangle};resize(&img,w,h,filter)};
         if green { for p in sample.pixels_mut(){let v=p[1];p.0=[v,v,v,255];} }
         let src=o::Frame::new(1,w,h,o::PixelFormat::Rgba8,sample.as_raw()).map_err(|_|"Недопустимый кадр OCR.")?;
         let region=o::Rect{x:0,y:0,width:w,height:h};
@@ -64,7 +67,8 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
         if green {
             if let Some(extra)=crate::city::prerequisite_words(&f,provider){words.extend(extra);}
         }else{
-            let extra=crate::survivors::supplement(&f,provider);
+            let mut extra=crate::survivors::supplement(&f,provider);
+            if matches!(focus,Focus::Expedition|Focus::Any){extra.extend(crate::caravan::supplement(&f,provider));}
             crate::survivors::merge_supplement(&mut words,extra);
         }
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}

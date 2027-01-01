@@ -311,6 +311,12 @@ mod tests{
         assert!(app.guide.demo_message.is_some());
         let resources=app.guide.demo_message.clone().unwrap();
         for r in ["Зерно","Древесина","Травы"]{assert!(resources.contains(r),"{r}");}
+        // The extra Expedition section changes the size of this scrolling panel.
+        // Pull the earlier action row back into view just like a user on a compact screen.
+        t+=0.1;
+        app_frame(&mut app,&ctx,t,vec![egui::Event::PointerMoved(egui::pos2(185.,500.)),
+            egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,420.),modifiers:Default::default()}]);
+        for _ in 0..6{t+=0.08;app_frame(&mut app,&ctx,t,vec![]);}
         click(&mut app,&ctx,&mut t,"Стенд: продукция мастерских");
         let workshop=app.guide.demo_message.as_deref().unwrap();
         for r in ["Противоядие","Ткань","Камни снаряжения"]{assert!(workshop.contains(r),"{r}");}

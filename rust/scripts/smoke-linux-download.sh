@@ -62,6 +62,12 @@ expect_exit() {
 
 expect_exit 0 bin/lap-auto-linux --version
 grep -Eq '^lap-auto-linux [0-9]+\.[0-9]+\.[0-9]+' stdout
+expect_exit 0 bin/lap-auto-linux --expedition caravan shard,grain win
+grep -Fq 'Локальный стенд' stdout
+expect_exit 0 bin/lap-auto-linux --expedition covert 244 243 pending
+expect_exit 0 bin/lap-auto-linux --expedition thieves lost 8
+expect_exit 0 bin/lap-auto-linux --expedition gather grain:60,timber:35 complete 8
+expect_exit 2 bin/lap-auto-linux --expedition invalid
 expect_exit 0 bin/lap-auto-linux --check-config --config config
 expect_exit 0 bin/lap-auto-linux --check-config --visible --config config
 expect_exit 2 bin/lap-auto-linux --check-config --start --config config

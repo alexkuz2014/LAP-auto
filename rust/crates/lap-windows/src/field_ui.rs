@@ -9,6 +9,7 @@ enum FileAnswer{Single(Answer),Pair(Result<&'static str,&'static str>)}
 pub struct Guide{
     pub lang:Language,
     pub focus:Focus,
+    expeditions:crate::expedition_ui::Ui,
     world_plan:crate::world_plan_ui::WorldPlanUi,
     pub result:Option<Answer>,
     path:String,
@@ -25,9 +26,9 @@ fn model_receipts(reports:Vec<stock::CollectionReport>)->String{
         _=>format!("{}: не подтверждено",r.resource.name_ru())
     }).collect::<Vec<_>>().join("\n")
 }
-impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,focus:Focus::Any,world_plan:Default::default(),result:None,demo_message:None,path:String::new(),after:String::new(),pair_message:None,job:None}}}
+impl Default for Guide{fn default()->Self{Self{lang:Language::Russian,focus:Focus::Any,expeditions:Default::default(),world_plan:Default::default(),result:None,demo_message:None,path:String::new(),after:String::new(),pair_message:None,job:None}}}
 impl Guide{
-    pub fn reset(&mut self){self.world_plan=Default::default();self.focus=Focus::Any;self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
+    pub fn reset(&mut self){self.expeditions=Default::default();self.world_plan=Default::default();self.focus=Focus::Any;self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
     fn language(&mut self,ui:&mut egui::Ui){
         let before=(self.focus,self.lang);
         egui::ComboBox::from_id_salt("inspect-resource").selected_text(self.focus.label()).show_ui(ui,|ui|{
@@ -87,6 +88,7 @@ impl Guide{
                 self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1.to_owned());
             }
             if let Some(text)=&self.demo_message{ui.strong("Только локальный стенд");design::muted(ui,text.as_str());}
+            self.expeditions.show(ui);
             self.world_plan.show(ui);
             design::muted(ui,"Распознавание игры: выберите ресурс или оставьте все сценарии.");
             ui.add_enabled_ui(enabled,|ui|self.language(ui));

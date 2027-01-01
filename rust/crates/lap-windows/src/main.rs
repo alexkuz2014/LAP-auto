@@ -4,6 +4,7 @@
 
 mod design;
 mod field_ui;
+mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
 mod dev_log;
@@ -1543,6 +1544,7 @@ fn main() -> std::process::ExitCode {
         [arg] if arg=="--check-field-ocr"=>{
             return if lap_field_guide::reader::packaged_smoke(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
         }
+        [arg] if arg=="--check-expeditions"=>{return if lap_field_guide::expeditions::smoke(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};}
         [arg] if arg=="--check-game-routine"=>{
             let r=lap_field_guide::replay::run_demo();
             return if lap_field_guide::city_stock_sim::run_all().iter().chain(&lap_field_guide::city_stock_sim::run_workshops()).all(|r|r.verified()) && r.state==lap_field_guide::replay::ReplayState::ModeledCollectionVerified && lap_field_guide::daily_sim::run_demo().0{std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};

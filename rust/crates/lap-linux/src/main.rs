@@ -16,6 +16,13 @@ fn run() -> ExitCode {
     if args.first().is_some_and(|s| s == "--inspect-game-image") {
         return image_inspect::run(&args[1..]);
     }
+    if args.first().is_some_and(|s|s=="--expedition"){
+        let args:Vec<&str>=args[1..].iter().map(String::as_str).collect();
+        return match lap_field_guide::expeditions::run(&args){
+            Ok(result)=>{println!("{result}");ExitCode::SUCCESS}
+            Err(help)=>{eprintln!("{help}");ExitCode::from(2)}
+        };
+    }
     if args.first().is_some_and(|s|s=="--world-plan"){
         let args:Vec<&str>=args[1..].iter().map(String::as_str).collect();
         return match lap_field_guide::world_command::run(&args){

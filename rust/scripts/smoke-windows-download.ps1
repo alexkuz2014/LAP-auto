@@ -32,7 +32,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('lap-published-' + [Guid]::NewG
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
 try {
     if ($env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full GitHub commit identity.' }
-    foreach ($flag in @("--check-build=$($env:GITHUB_SHA)",'--check-config','--check-diagnostics','--check-local','--check-game-routine','--check-field-ocr')) {
+    foreach ($flag in @("--check-build=$($env:GITHUB_SHA)",'--check-config','--check-diagnostics','--check-local','--check-game-routine','--check-expeditions','--check-field-ocr')) {
         Test-HeadlessFlag -Flag $flag -ExecutablePath $exe -Sandbox $scratch -NoExternalPrograms
     }
 } finally {

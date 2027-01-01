@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
+const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
 const UNKNOWN: &str = "Игровой экран не распознан. Ничего не нажато.";
 const FAILED: &str =
     "Распознавание недоступно. Проверьте скрытый Android и комплект OCR на компьютере.";
@@ -20,12 +20,13 @@ const DEADLINE: Duration = Duration::from_secs(35);
 /// Never retains state or obtains a frame, account data, control handle or token.
 pub struct ResourceTools;
 impl BotExtension for ResourceTools {
-    fn accepts(&self,name:&str)->bool{matches!(name,"/worldplan"|"/citydemo")}
-    fn help(&self)->Option<&str>{Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — только локальный стенд. /worldplan — рассчитать один поход, без отправки.")}
+    fn accepts(&self,name:&str)->bool{matches!(name,"/worldplan"|"/citydemo"|"/expedition")}
+    fn help(&self)->Option<&str>{Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — только локальный стенд. /worldplan — расчёт похода. /expedition caravan|covert|gather|thieves — стенд экспедиций без Android.")}
     fn handle(&self,owner:i64,command:&str)->Option<String>{
         if owner<=0 || command.len()>512{return None;}
         let (cmd,args)=command.split_ascii_whitespace().collect::<Vec<_>>().split_first().map(|(h,t)|(*h,t.to_vec()))?;
         match cmd{
+            "/expedition"=>Some(crate::expeditions::run(&args).unwrap_or_else(String::from)),
             "/worldplan"=>Some(crate::world_command::run(&args).unwrap_or_else(str::to_owned)),
             "/citydemo"=>{use crate::city_stock_sim as stock;
                 let reports=match args.as_slice(){
@@ -170,6 +171,12 @@ fn safe_label(finding: Option<Finding>) -> String {
     // Exhaustive explicit outbound allowlist: even a future local recognizer
     // accidentally carrying user/OCR data can't send it in scene, detail, label.
     let scene = match f.scene {
+        "Караван: карточка груза" => "Карточка груза каравана",
+        "Поиск вора: обзор события" => "Поиск вора: обзор события",
+        "Мировой сбор · карточка точки" => "Карточка ресурсной точки",
+        "Чужие караваны: список" => "Список чужих караванов",
+        "Карта королевства: добыча тайной операции" => "Карта добычи тайных операций",
+        "Охота на воров: экран поиска" => "Охота на воров: экран поиска",
         "Ежедневные задания" => "Ежедневные задания",
         "Ледниковая эпоха: железная руда в мастерских" => "Сезонные железные мастерские",
         "Город · зерно" => "Зерно на ферме",
@@ -222,6 +229,9 @@ mod tests {
     #[test]
     fn published_resource_tools_are_local_include_all_stocks_and_never_echo_errors(){
         let tools=ResourceTools;
+        assert!(tools.accepts("/expedition"));
+        assert!(tools.handle(1,"/expedition thieves pending 3").unwrap().starts_with("Локальный стенд"));
+        assert!(tools.handle(0,"/expedition caravan").is_none());
         let s=tools.handle(1,"/citydemo all").unwrap();
         for r in ["Зерно","Древесина","Травы"]{assert!(s.contains(r));}
         assert!(tools.handle(1,"/worldplan herb 100 200 60 50 free idle").unwrap().contains("50"));

@@ -15,6 +15,11 @@ mod materials;
 mod season_ore;
 pub mod gathering_plan;
 pub mod world_command;
+pub mod expeditions;
+pub mod caravan;
+pub mod covert_raid;
+pub mod gold_thieves;
+pub mod auto_gather;
 
 #[derive(Clone)]
 pub struct Word {
@@ -49,11 +54,13 @@ pub struct Finding {pub measurement:Option<Measurement>,pub scene:&'static str,p
 /// Closed typed measurements for local display; never raw OCR, never credited to an account.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Measurement {
+    CovertMapKingdom(u32),
     HerbHourly(u64),
     HerbHud(herb_hud::CompactAmount),
 }
 impl Measurement {
     pub fn display(self)->String { match self {
+        Self::CovertMapKingdom(n)=>format!("Номер карты: #{n}. Сервер владельца операции не подтверждён."),
         Self::HerbHourly(n)=>format!("Выработка по карточке: {n} травы/ч."),
         Self::HerbHud(n)=>format!("Запас на панели (округлён): {}.", n.display()),
     }}
@@ -63,17 +70,21 @@ pub struct Target {pub x:u32,pub y:u32,pub label:&'static str}
 /// A user-selected resource is compared only to its own evidence. This avoids
 /// mistaking a potion flask on the same street for the neighbour's wood or grain.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Default)]
-pub enum Focus { #[default] Any, Grain, Timber, Herb, Antitoxin, Cloth, Gearstone, IronOre }
+pub enum Focus { #[default] Any, Grain, Timber, Herb, Antitoxin, Cloth, Gearstone, IronOre, Expedition }
 impl Focus {
-    pub const ALL:[Self;8]=[Self::Any,Self::Grain,Self::Timber,Self::Herb,Self::Antitoxin,Self::Cloth,Self::Gearstone,Self::IronOre];
+    pub const ALL:[Self;9]=[Self::Any,Self::Grain,Self::Timber,Self::Herb,Self::Antitoxin,Self::Cloth,Self::Gearstone,Self::IronOre,Self::Expedition];
     pub fn from_id(id:&str)->Option<Self>{Some(match id {
-        "any"=>Self::Any,"grain"=>Self::Grain,"timber"=>Self::Timber,"herb"=>Self::Herb,"antitoxin"=>Self::Antitoxin,"cloth"=>Self::Cloth,"gearstone"=>Self::Gearstone,"iron"=>Self::IronOre,_=>return None,
+        "any"=>Self::Any,"grain"=>Self::Grain,"timber"=>Self::Timber,"herb"=>Self::Herb,"antitoxin"=>Self::Antitoxin,"cloth"=>Self::Cloth,"gearstone"=>Self::Gearstone,"iron"=>Self::IronOre,"expedition"=>Self::Expedition,_=>return None,
     })}
-    pub fn label(self)->&'static str{match self{Self::Any=>"Любой сценарий",Self::Grain=>"Зерно",Self::Timber=>"Древесина",Self::Herb=>"Травы",Self::Antitoxin=>"Противоядие",Self::Cloth=>"Ткань",Self::Gearstone=>"Камни снаряжения",Self::IronOre=>"Железная руда (сезон)"}}
+    pub fn label(self)->&'static str{match self{Self::Any=>"Любой сценарий",Self::Grain=>"Зерно",Self::Timber=>"Древесина",Self::Herb=>"Травы",Self::Antitoxin=>"Противоядие",Self::Cloth=>"Ткань",Self::Gearstone=>"Камни снаряжения",Self::IronOre=>"Железная руда (сезон)",Self::Expedition=>"Экспедиции и рейды"}}
+}
+fn expedition_scene(f:&Frame<'_>)->Option<Finding>{
+    let mut hits=[caravan::inspect(f),covert_raid::inspect(f),gold_thieves::inspect(f),auto_gather::inspect(f)].into_iter().flatten();
+    let first=hits.next();if hits.next().is_some(){None}else{first}
 }
 pub fn inspect_focused(f:&Frame<'_>,focus:Focus)->Option<Finding>{
     if !f.valid(){return None;}
-    match focus{Focus::Any=>inspect(f),Focus::Grain=>city_grain::inspect(f),Focus::Timber=>resources::inspect(f),Focus::Herb=>city_other::inspect_herb(f).or_else(||herb_hud::inspect(f)),Focus::Antitoxin=>city_other::inspect_antitoxin(f),Focus::Cloth=>materials::cloth(f),Focus::Gearstone=>materials::gearstone(f),Focus::IronOre=>season_ore::inspect(f)}
+    match focus{Focus::Any=>inspect(f),Focus::Grain=>city_grain::inspect(f),Focus::Timber=>resources::inspect(f),Focus::Herb=>city_other::inspect_herb(f).or_else(||herb_hud::inspect(f)),Focus::Antitoxin=>city_other::inspect_antitoxin(f),Focus::Cloth=>materials::cloth(f),Focus::Gearstone=>materials::gearstone(f),Focus::IronOre=>season_ore::inspect(f),Focus::Expedition=>expedition_scene(f)}
         .filter(|r|r.target.is_none_or(|t|t.x<f.width&&t.y<f.height))
 }
 /// Keep city-HUD evidence as a fallback; never choose between conflicting
@@ -83,7 +94,7 @@ pub fn inspect(f:&Frame<'_>)->Option<Finding>{
     let mut production=[resources::inspect(f),city_grain::inspect(f),city_other::inspect_herb(f),city_other::inspect_antitoxin(f)].into_iter().flatten();
     let first=production.next();
     let city_stock=if production.next().is_some(){Some(Finding {measurement:None,scene:"Город: несколько видов продукции",detail:"Выберите нужный ресурс, чтобы разобрать его отдельно. Ничего не нажато.",target:None})}else{first};
-    let mut found=[materials::cloth(f),daily::inspect(f),world::inspect(f),survivors::inspect(f),season_ore::inspect(f),city_stock].into_iter().flatten();
+    let mut found=[expedition_scene(f),materials::cloth(f),daily::inspect(f),world::inspect(f),survivors::inspect(f),season_ore::inspect(f),city_stock].into_iter().flatten();
     let a=found.next();
     if found.next().is_some(){return None;}
     let c=city::inspect(f);
