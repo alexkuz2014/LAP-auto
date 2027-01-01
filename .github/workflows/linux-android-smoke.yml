@@ -1,0 +1,48 @@
+name: Linux official Android boot smoke
+# The branch-only trigger permits a first verification before this workflow
+# exists on main. Once merged, the smoke is opt-in via workflow_dispatch.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/linux-hosted-boot']
+    paths: ['.github/workflows/linux-android-smoke.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-aosp-boot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  boot:
+    name: Credential-free AOSP on hosted Linux x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Validate KVM on this hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]] || { echo "::error::Not x86_64."; exit 1; }
+          [[ -c /dev/kvm ]] || { echo "::error::KVM device absent; real Android boot not attempted."; exit 1; }
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            # This is the disposable GitHub runner's device node only.
+            sudo chown "$(id -u)" /dev/kvm
+            sudo chmod u+rw /dev/kvm
+          fi
+          [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "::error::KVM device inaccessible to runner."; exit 1; }
+          echo "KVM device accessible to runner."
+      - name: Install official Emulator using runner's SDK licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:?Runner Android SDK is missing}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          [[ -x "$manager" ]] || { echo "::error::Runner sdkmanager missing."; exit 1; }
+          # No automatic acceptance or fabricated SDK license hashes.
+          timeout 300 "$manager" --sdk_root="$sdk" --install emulator </dev/null
+          [[ -x "$sdk/emulator/emulator" ]] || { echo "::error::Official Emulator missing (SDK/license/install failure)."; exit 1; }
+          "$sdk/emulator/emulator" -version
+          "$sdk/emulator/emulator" -accel-check
+          echo "Official Emulator acceleration preflight passed. No guest boot yet."
