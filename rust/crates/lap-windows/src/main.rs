@@ -1125,6 +1125,9 @@ impl LapApp {
                 else if !r.ready { ("Не подтверждён", design::WARN) }
                 else { ("В фоне", design::ACCENT) };
         }
+        if self.incident!=Incident::NoIncident && !self.busy {
+            return if self.incident==Incident::VisibleSessionEnded {("Окно закрыто",design::WARN)} else {("Нужна проверка",design::WARN)};
+        }
         match self.setup {
             SetupState::Installing => ("Установка SDK", design::WARN),
             SetupState::Checking => ("Проверка SDK", design::MUTED),
@@ -1332,13 +1335,14 @@ impl LapApp {
     }
     fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         design::section(ui,"Настройки","Подключение Telegram и редкие параметры.");
+        let must_show=self.bot_state!=BotState::Stopped||self.pairing_stop.is_some()||self.telegram_issue.is_some();
         design::card(ui,|ui|{
             design::title(ui,Icon::Bot,"Telegram");
             let (state,color)=self.telegram_state();design::badge(ui,state,color);
             design::muted(ui,"Необязательно. Android и План работают без Telegram.");
-            if design::action(ui,if self.telegram_open{"Свернуть Telegram"}else{"Настроить Telegram"},Icon::Bot,!self.telegram_open,true).clicked(){self.telegram_open=!self.telegram_open;}
+            if !must_show && design::action(ui,if self.telegram_open{"Свернуть Telegram"}else{"Настроить Telegram"},Icon::Bot,!self.telegram_open,true).clicked(){self.telegram_open=!self.telegram_open;}
         });
-        if self.telegram_open||self.bot_state!=BotState::Stopped||self.pairing_stop.is_some()||self.telegram_issue.is_some(){self.telegram_settings(ui);}
+        if self.telegram_open||must_show{self.telegram_settings(ui);}
         if design::action(ui,if self.advanced_open{"Свернуть дополнительные инструменты"}else{"Дополнительные инструменты"},Icon::Settings,false,true).clicked(){
             self.advanced_open=!self.advanced_open;
             if !self.advanced_open{self.guide.reset();self.local_ui.suspend_lab();}
@@ -1934,3 +1938,4 @@ mod tests {
         assert_eq!(pixel_at(rect,egui::pos2(-10.0,-20.0),1080,1920),(0,0));
     }
 }
+

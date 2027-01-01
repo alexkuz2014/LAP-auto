@@ -31,7 +31,7 @@ impl LapApp {
     pub(super) fn simple_home(&mut self,ui:&mut egui::Ui){
         let step=self.current_step();
         let heading=match step{
-            Step::Ready=>"Android запущен",
+            Step::Ready=>"Управление Android",
             Step::Group=>"Ваши Android-сеансы",
             Step::CloseLogin|Step::LoginEnded=>"Вход в Google",
             _=>"Начните с Android",
@@ -145,7 +145,7 @@ impl LapApp {
                 if matches!(step,Step::Retry|Step::Unconfirmed) && self.status==self.setup_message{ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5));}
                 if ui.button("Копировать код сбоя").clicked(){ui.ctx().copy_text(self.incident.summary(self.detail));self.support_feedback=support_ui::Feedback::SummaryCopied;}
                 if self.support_feedback==support_ui::Feedback::SummaryCopied{design::muted(ui,"Безопасный код сбоя скопирован.");}
-                design::muted(ui,"Журналы доступны в Настройках → Дополнительные инструменты.");
+                design::muted(ui,"Журналы: Настройки, раздел «Дополнительные инструменты».");
             }else if self.status!=INITIAL_HINT && !matches!(step,Step::Checking|Step::Installing|Step::Recheck){
                 design::muted(ui,&self.status);
             }
@@ -154,7 +154,7 @@ impl LapApp {
             design::title(ui,Icon::Bot,"Telegram");
             let (telegram,ink)=self.telegram_state();design::badge(ui,telegram,ink);
             design::muted(ui,"Необязательно. План доступен отдельно, без Android.");
-            if !self.multi.blocks_single()&&self.bot_state==BotState::Stopped {
+            if !self.multi.blocks_single()&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&!self.busy {
                 if ui.link("Подключить Telegram").clicked(){self.telegram_open=true;self.switch_tab(Tab::Settings);}
             }
         });

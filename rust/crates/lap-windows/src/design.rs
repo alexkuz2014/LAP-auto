@@ -290,3 +290,20 @@ pub fn notice(ui:&mut Ui,title:&str,text:&str,color:Color32){
             ui.label(egui::RichText::new(text).size(13.).color(TEXT));
         });
 }
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    #[test]
+    fn main_action_is_keyboard_activated_and_disabled_action_is_not(){
+        let ctx=egui::Context::default();configure(&ctx);
+        for enabled in [true,false]{
+            let mut fired=false;
+            let input=|events|egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(360.,720.))),events,..Default::default()};
+            let _=ctx.run(input(vec![]),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{let r=action(ui,"Настроить Android",Icon::Download,true,enabled);r.request_focus();});});
+            let _=ctx.run(input(vec![egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{fired=action(ui,"Настроить Android",Icon::Download,true,enabled).clicked();});});
+            assert_eq!(fired,enabled);
+            let _=ctx.run(input(vec![egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:egui::Modifiers::NONE}]),|_|{});
+        }
+    }
+}
