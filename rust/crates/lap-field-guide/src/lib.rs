@@ -2,6 +2,7 @@
 //! no input, taps, credentials or network permissions in this crate.
 #![forbid(unsafe_code)]
 mod city;
+pub mod caravan;
 mod daily;
 mod resources;
 mod survivors;
@@ -83,7 +84,7 @@ pub fn inspect(f:&Frame<'_>)->Option<Finding>{
     let mut production=[resources::inspect(f),city_grain::inspect(f),city_other::inspect_herb(f),city_other::inspect_antitoxin(f)].into_iter().flatten();
     let first=production.next();
     let city_stock=if production.next().is_some(){Some(Finding {measurement:None,scene:"Город: несколько видов продукции",detail:"Выберите нужный ресурс, чтобы разобрать его отдельно. Ничего не нажато.",target:None})}else{first};
-    let mut found=[materials::cloth(f),daily::inspect(f),world::inspect(f),survivors::inspect(f),season_ore::inspect(f),city_stock].into_iter().flatten();
+    let mut found=[caravan::inspect(f),materials::cloth(f),daily::inspect(f),world::inspect(f),survivors::inspect(f),season_ore::inspect(f),city_stock].into_iter().flatten();
     let a=found.next();
     if found.next().is_some(){return None;}
     let c=city::inspect(f);
