@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::{thread, time::Duration};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use lap_core::{BotConfig, BotExtension, Control, ExtensionHub, run_bot_with_extension};
+use lap_core::{BotConfig, BotExtension, Control, ExtensionHub, run_bot_with_extension, run_planner_bot};
 use lap_emulator::{EmulatorConfig, ManagedEmulator};
 
 fn run() -> ExitCode {
@@ -54,7 +54,8 @@ fn run() -> ExitCode {
         Err(error) => { eprintln!("{error}"); return ExitCode::from(2); }
     };
     if check {
-        println!("OK: синтаксис конфигурации проверен офлайн. Эмулятор, действительность токена, сеть и устройство не проверялись.");
+        if settings.planner_only { println!("OK: режим планировщика без Android; синтаксис проверен офлайн, токен и сеть не проверялись."); }
+        else { println!("OK: синтаксис конфигурации проверен офлайн. Эмулятор, действительность токена, сеть и устройство не проверялись."); }
         return ExitCode::SUCCESS;
     }
     // A visible session is exclusively local. This branch cannot prompt for a
@@ -94,6 +95,12 @@ fn run() -> ExitCode {
         },
         None=>lap_planner::LocalPlanner::default(),
     };
+    if settings.planner_only {
+        let extensions=Arc::new(ExtensionHub::new(vec![Arc::new(lap_field_guide::telegram::ResourceTools),Arc::new(planner),Arc::new(lap_reminders::LocalReminders::default())]));
+        let (cancelled, _) = match install_cancellation(){Ok(pair)=>pair, Err(exit)=>return exit};
+        println!("LAP-auto: Telegram-планировщик без Android, команд устройства и стороннего трекера. Для завершения Ctrl+C.");
+        return finish_bot(run_planner_bot(BotConfig { token, allowed_user_ids: settings.allowed_user_ids }, cancelled, extensions));
+    }
     let tracker=match settings.tracker_key.take() {
         Some(key)=>match lap_tracker::TrackerExtension::new(&key) {
             Ok(value)=>value,
@@ -146,6 +153,10 @@ fn run() -> ExitCode {
         eprintln!("Остановка контроллера не подтверждена; проверьте только принадлежащий запуску процесс.");
         return ExitCode::from(1);
     }
+    finish_bot(result)
+}
+
+fn finish_bot(result:Result<(),lap_core::ControlError>)->ExitCode {
     if let Err(error) = result {
         let issue = error.telegram_receiver_issue().unwrap_or(lap_core::TelegramReceiverIssue::Other);
         eprintln!("{}", issue.hint_ru());

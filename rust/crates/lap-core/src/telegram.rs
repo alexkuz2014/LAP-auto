@@ -22,6 +22,8 @@ const POLL_TIMEOUT: u32 = 25;
 const MAX_COMMAND_AGE_SECS: i64 = 120;
 const MAX_COORDINATE: u32 = 16_384;
 const DISCOVERY_WINDOW: Duration = Duration::from_secs(120);
+const PLANNER_ONLY: &str = "Режим планировщика: Android не подключён. Команды устройства и снимки экрана отключены.";
+const PLANNER_HELP: &str = "Режим планировщика без Android.\n/menu — клавиатура планировщика\n/status — режим работы\n/help — список команд\nТолько личный чат разрешённого пользователя. Игровые действия недоступны; не присылайте логины, пароли и коды.";
 const HELP: &str = "Управление устройством (вручную):\n/menu — открыть клавиатуру команд\n/status — состояние\n/screen — снимок экрана с размерами\n/tap X Y — касание, например /tap 120 300\n/swipe X1 Y1 X2 Y2 [МС] — свайп, например /swipe 50 400 50 100 350\n/back — назад\n/home — домой\n/start — запустить среду\n/stop — остановить среду\n/help — список команд\nРаботает только в личном чате разрешённого пользователя. Вход в аккаунт выполняется локально: не присылайте логины, пароли и коды в бот.";
 
 /// Explicit configuration. No implicit user registration or discovered chat IDs.
@@ -413,13 +415,13 @@ fn calculator_help(extension: Option<&dyn BotExtension>) -> String {
     if lines.len() == 1 { "Калькуляторы не подключены.".into() } else { lines.join("\n") }
 }
 
-fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
-    let mut rows = vec![vec!["/status", "/screen"], vec!["/start", "/stop"], vec!["/back", "/home"]];
+fn menu_rows(extension: Option<&dyn BotExtension>, device: bool) -> Vec<Vec<&'static str>> {
+    let mut rows = if device { vec![vec!["/status", "/screen"], vec!["/start", "/stop"], vec!["/back", "/home"]] } else { vec![vec!["/status"]] };
     // Parameterized operations appear with syntax in help, not as misleading
     // one-touch actions. Every button is an exact supported command.
     if let Some(ext) = extension {
         for names in [["/inspectgame"].as_slice(), ["/citydemo","/worldplan"].as_slice(), ["/plan", "/profiles", "/profile"].as_slice(), ["/tasks", "/today", "/resources"].as_slice(), ["/report", "/audit", "/tracker"].as_slice(), ["/reminders", "/reminders_due"].as_slice(), ["/reminders_on", "/reminders_off"].as_slice(), ["/linked", "/linked_tasks", "/linked_resources"].as_slice(), ["/linked_today", "/linked_report", "/linked_audit"].as_slice()] {
-            let row = names.iter().copied().filter(|name| ext.accepts(name)).collect::<Vec<_>>();
+            let row = names.iter().copied().filter(|name| (device || *name != "/inspectgame") && ext.accepts(name)).collect::<Vec<_>>();
             if !row.is_empty() { rows.push(row); }
         }
         if CALCULATORS.iter().any(|(name, _)| ext.accepts(name)) { rows.push(vec!["/calc"]); }
@@ -428,8 +430,8 @@ fn menu_rows(extension: Option<&dyn BotExtension>) -> Vec<Vec<&'static str>> {
     rows
 }
 
-fn help_text(extension: Option<&dyn BotExtension>) -> String {
-    let mut text = HELP.to_owned();
+fn help_text(extension: Option<&dyn BotExtension>, device: bool) -> String {
+    let mut text = if device { HELP } else { PLANNER_HELP }.to_owned();
     if extension.is_some_and(|e| CALCULATORS.iter().any(|(name, _)| e.accepts(name))) { text.push_str("\n/calc — справка по калькуляторам"); }
     if let Some(extra) = extension.and_then(|e| e.help()) {
         text.push_str("\n\n");
@@ -438,15 +440,22 @@ fn help_text(extension: Option<&dyn BotExtension>) -> String {
     limited_status(&text)
 }
 
-fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: Command, extension: Option<&dyn BotExtension>) -> TransportResult<()> {
+fn perform(transport: &dyn Transport, control: Option<&dyn Control>, chat: i64, action: Command, extension: Option<&dyn BotExtension>) -> TransportResult<()> {
     // Never return raw adapter errors through Telegram.
     const FAILED: &str = "Не удалось выполнить команду. Проверьте локальное состояние перед повтором.";
+    let device=control.is_some();
+    // No adapter exists in planner-only mode. Even a stale keyboard or an
+    // extension claiming the old inspection command cannot invoke a device.
+    if !device && matches!(action, Command::Devices | Command::Select(_) | Command::Status | Command::Screen | Command::Tap(..) | Command::Swipe(..) | Command::Key(_) | Command::Start | Command::Stop) {
+        return transport.message(chat, PLANNER_ONLY);
+    }
     match action {
-        Command::Help | Command::Devices | Command::Select(_) => transport.message(chat, &help_text(extension)),
-        Command::Menu => transport.menu(chat, &help_text(extension), &menu_rows(extension)),
+        Command::Help | Command::Devices | Command::Select(_) => transport.message(chat, &help_text(extension,device)),
+        Command::Menu => transport.menu(chat, &help_text(extension,device), &menu_rows(extension,device)),
         Command::CalculatorHelp => transport.message(chat, &calculator_help(extension)),
         Command::Extension(text) => {
             let head = text.split_ascii_whitespace().next().unwrap_or_default();
+            if !device && head == "/inspectgame" { return transport.message(chat, PLANNER_ONLY); }
             // Authentication and arbitrary input commands are not an extension
             // route, even if a future adapter claims those names.
             let ext = extension.filter(|e| !matches!(head, "/id" | "/login" | "/signin" | "/sign_in" | "/auth" | "/password" | "/token" | "/secret" | "/otp" | "/code" | "/verify" | "/pin" | "/email" | "/pair" | "/type" | "/shell" | "/exec") && e.accepts(head));
@@ -455,17 +464,18 @@ fn perform(transport: &dyn Transport, control: &dyn Control, chat: i64, action: 
                 if sent.is_none() { sent = Some(transport.message(chat, &limited_status(reply))); }
             }));
             if let Some(result)=sent { result } else if handled { Ok(()) }
-            else { transport.message(chat,&help_text(extension)) }
+            else { transport.message(chat,&help_text(extension,device)) }
         },
-        Command::Status => match control.status() {
+        Command::Status => match control.expect("device dispatch was checked").status() {
             Ok(text) => transport.message(chat, &limited_status(&text)),
             Err(_) => transport.message(chat, FAILED),
         },
-        Command::Screen => match control.screenshot() {
+        Command::Screen => match control.expect("device dispatch was checked").screenshot() {
             Ok(frame) if frame.width > 0 && frame.height > 0 && frame.png.len() <= MAX_PHOTO && frame.png.starts_with(PNG_SIGNATURE) => transport.photo(chat, frame, None),
             _ => transport.message(chat, FAILED),
         },
         action => {
+            let Some(control) = control else { return transport.message(chat, PLANNER_ONLY); };
             let result = match action {
                 Command::Tap(x, y) => control.tap(x, y),
                 Command::Swipe(x1, y1, x2, y2, ms) => control.swipe(x1, y1, x2, y2, ms),
@@ -488,7 +498,7 @@ fn wait_or_stop(stop: &AtomicBool, mut wait: Duration) {
     }
 }
 
-fn run_loop(transport: &dyn Transport, allowed: &BTreeSet<i64>, control: &dyn Control, stop: &AtomicBool, extension: Option<&dyn BotExtension>) -> Result<(), ControlError> {
+fn run_loop(transport: &dyn Transport, allowed: &BTreeSet<i64>, control: Option<&dyn Control>, stop: &AtomicBool, extension: Option<&dyn BotExtension>) -> Result<(), ControlError> {
     poll(transport, allowed, stop, |chat, action| perform(transport, control, chat, action, extension))
 }
 
@@ -611,21 +621,27 @@ where F: FnOnce(&str) {
 /// by a forty-second transport timeout; waits check the flag every 100ms. No
 /// bot method initiates a login or handles passwords/verification codes.
 pub fn run_bot(config: BotConfig, control: Arc<dyn Control>, stop: Arc<AtomicBool>) -> Result<(), ControlError> {
-    run_configured_bot(config, control, stop, None)
+    run_configured_bot(config, Some(control), stop, None)
 }
 
 /// Start the same private manual bot with an optional, explicitly supplied command extension.
 pub fn run_bot_with_extension(config: BotConfig, control: Arc<dyn Control>, stop: Arc<AtomicBool>, extension: Arc<dyn BotExtension>) -> Result<(), ControlError> {
-    run_configured_bot(config, control, stop, Some(extension))
+    run_configured_bot(config, Some(control), stop, Some(extension))
 }
 
-fn run_configured_bot(config: BotConfig, control: Arc<dyn Control>, stop: Arc<AtomicBool>, extension: Option<Arc<dyn BotExtension>>) -> Result<(), ControlError> {
+/// Run the same allowlisted private polling transport with only offline
+/// planner modules. No device handle crosses this entry point.
+pub fn run_planner_bot(config: BotConfig, stop: Arc<AtomicBool>, extension: Arc<dyn BotExtension>) -> Result<(), ControlError> {
+    run_configured_bot(config, None, stop, Some(extension))
+}
+
+fn run_configured_bot(config: BotConfig, control: Option<Arc<dyn Control>>, stop: Arc<AtomicBool>, extension: Option<Arc<dyn BotExtension>>) -> Result<(), ControlError> {
     validate_token(&config.token)?;
     if config.allowed_user_ids.is_empty() || config.allowed_user_ids.iter().any(|id| *id <= 0) {
         return Err(ControlError::new("A nonempty positive Telegram user allowlist is required"));
     }
     let api = TelegramApi::new(config.token)?;
-    run_loop(&api, &config.allowed_user_ids, control.as_ref(), stop.as_ref(), extension.as_deref())
+    run_loop(&api, &config.allowed_user_ids, control.as_deref(), stop.as_ref(), extension.as_deref())
 }
 
 #[cfg(test)]

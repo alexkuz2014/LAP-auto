@@ -9,6 +9,7 @@ pub const HELP: &str = "LAP-auto Linux (без ADB)\n\n\
   --expedition caravan|covert|gather|thieves ...   Стенд: караваны, операции, автосбор и воры\n\
   --world-plan TYPE STOCK GOAL SITE LOAD STATUS SQUAD   Офлайн-расчёт похода, без отправки\n\
   --version               Версия приложения\n\
+  --planner-only          Telegram-планировщик без SDK, AVD и команд устройства\n\
   --check-config          Офлайн-проверка синтаксиса (без токена, сети и эмулятора)\n\
   --config FILE           Явно выбранный локальный конфиг, файл владельца с режимом 0600\n\
   --emulator-path PATH    Путь к официальному Android Emulator\n\
@@ -33,6 +34,7 @@ pub struct Options {
     pub allowed_user_ids: Option<String>,
     pub start: bool,
     pub visible: bool,
+    pub planner_only: bool,
     pub check: bool,
     pub help: bool,
     pub version: bool,
@@ -48,6 +50,7 @@ pub struct Settings {
     pub avd_name: String,
     pub grpc_port: u16,
     pub headless: bool,
+    pub planner_only: bool,
     pub start: bool,
 }
 
@@ -66,6 +69,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
             "--check-config" => opts.check = true,
             "--start" => opts.start = true,
             "--visible" => opts.visible = true,
+            "--planner-only" => opts.planner_only = true,
             "--config" => opts.config = Some(PathBuf::from(argument_value(&mut args)?)),
             "--emulator-path" => opts.emulator_path = Some(argument_value(&mut args)?),
             "--avd-name" => opts.avd_name = Some(argument_value(&mut args)?),
@@ -74,6 +78,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
             // Do not echo unknown input: it might contain an accidental token.
             _ => return Err("Неизвестный параметр. Используйте --help. Токен в командной строке не принимается.".into()),
         }
+    }
+    if opts.planner_only && (opts.visible || opts.start || opts.emulator_path.is_some() || opts.avd_name.is_some() || opts.grpc_port.is_some()) {
+        return Err("--planner-only несовместим с параметрами запуска и устройства: Android не используется.".into());
     }
     if opts.check && opts.start {
         return Err("--check-config несовместим с --start: проверка не запускает эмулятор.".into());
@@ -177,6 +184,7 @@ fn optional_extensions(values: &mut BTreeMap<String,String>, visible:bool) -> Re
 pub fn load_settings(opts: Options) -> Result<Settings, String> {
     let mut values = match opts.config { Some(path) => read_file(&path)?, None => BTreeMap::new() };
     for field in FIELDS {
+        if opts.planner_only && matches!(field, "EMULATOR_PATH" | "AVD_NAME" | "GRPC_PORT" | "TRACKER_API_KEY") { continue; }
         if opts.visible && matches!(field, "BOT_TOKEN" | "ALLOWED_USER_IDS" | "TRACKER_API_KEY" | "PLANNER_STATE_PATH") { continue; }
         if let Some(value) = std::env::var_os(field) {
             let value = value.into_string().map_err(|_| format!("{field}: неверная кодировка."))?;
@@ -200,7 +208,16 @@ pub fn load_settings(opts: Options) -> Result<Settings, String> {
         }
         (token, allowed_user_ids)
     };
+    // Planner-only never reads inherited SDK selectors or instantiates a
+    // network tracker. Existing protected files may be reused: ignore their
+    // device/tracker fields, rather than silently switching modes.
+    if opts.planner_only { values.remove("TRACKER_API_KEY"); }
     let (tracker_key, planner_state) = optional_extensions(&mut values, opts.visible)?;
+    if opts.planner_only {
+        return Ok(Settings { token, tracker_key: None, planner_state, allowed_user_ids,
+            emulator_path: PathBuf::new(), avd_name: String::new(), grpc_port: 0,
+            headless: true, planner_only: true, start: false });
+    }
     let emulator_path = opts.emulator_path.or_else(|| values.remove("EMULATOR_PATH"))
         .map(PathBuf::from).unwrap_or_else(|| {
             std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
@@ -216,7 +233,7 @@ pub fn load_settings(opts: Options) -> Result<Settings, String> {
     }
     let grpc_port = opts.grpc_port.or_else(|| values.remove("GRPC_PORT")).unwrap_or_else(|| "0".into())
         .parse::<u16>().map_err(|_| "GRPC_PORT: ожидается 0–65535 (0 — автообнаружение).".to_string())?;
-    Ok(Settings { token, tracker_key, planner_state, allowed_user_ids, emulator_path, avd_name, grpc_port, headless: !opts.visible, start: opts.start })
+    Ok(Settings { token, tracker_key, planner_state, allowed_user_ids, emulator_path, avd_name, grpc_port, headless: !opts.visible, planner_only: false, start: opts.start })
 }
 
 #[cfg(test)]

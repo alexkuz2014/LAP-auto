@@ -159,7 +159,7 @@ fn runner_discards_backlog_and_duplicates_serially() {
         polls: Mutex::new(vec![]), replies: Mutex::new(vec![]), stop: stop.clone(),
     };
     let control = FakeControl::default();
-    run_loop(&transport, &BTreeSet::from([17]), &control, &stop, None).unwrap();
+    run_loop(&transport, &BTreeSet::from([17]), Some(&control), &stop, None).unwrap();
     assert_eq!(*transport.polls.lock().unwrap(), vec![(Some(-1),0),(Some(51),POLL_TIMEOUT),(Some(55),POLL_TIMEOUT)]);
     assert_eq!(*control.0.lock().unwrap(), vec!["tap 3 4", "screen"]);
     assert_eq!(*transport.replies.lock().unwrap(), vec![(17,"Готово".into()),(17,"PNG".into())]);
@@ -191,7 +191,7 @@ fn extensions_only_receive_authorized_unreserved_slash_commands() {
     };
     let control = FakeControl::default();
     let extension = Extension(Mutex::new(vec![]));
-    run_loop(&transport, &BTreeSet::from([17]), &control, &stop, Some(&extension)).unwrap();
+    run_loop(&transport, &BTreeSet::from([17]), Some(&control), &stop, Some(&extension)).unwrap();
     assert_eq!(*extension.0.lock().unwrap(), vec![(17,"/plan".into())]);
     assert!(control.0.lock().unwrap().is_empty());
     let replies = transport.replies.lock().unwrap();
@@ -202,17 +202,17 @@ fn extensions_only_receive_authorized_unreserved_slash_commands() {
 
 #[test]
 fn menu_exposes_only_installed_features() {
-    assert!(!menu_rows(None).iter().flatten().any(|x| *x == "/plan"));
+    assert!(!menu_rows(None, true).iter().flatten().any(|x| *x == "/plan"));
     struct Planner;
     impl BotExtension for Planner {
         fn handle(&self, _: i64, _: &str) -> Option<String> { None }
     }
-    let rows = menu_rows(Some(&Planner));
+    let rows = menu_rows(Some(&Planner), true);
     for required in ["/status", "/screen", "/start", "/stop", "/back", "/home", "/plan", "/profiles", "/profile", "/tasks", "/report", "/audit", "/calc", "/help", "/menu"] {
         assert!(rows.iter().flatten().any(|x| *x == required), "missing {required}");
     }
     assert!(!rows.iter().flatten().any(|x| *x == "/tap" || *x == "/task_add"));
-    assert!(help_text(Some(&Planner)).contains("Управление устройством"));
+    assert!(help_text(Some(&Planner), true).contains("Управление устройством"));
     let calculators = calculator_help(Some(&Planner));
     assert!(calculators.contains("/calc_time") && calculators.contains("/calc_resources") && calculators.contains("/calc_train"));
     assert_eq!(calculator_help(None), "Калькуляторы не подключены.");
@@ -225,10 +225,10 @@ fn menu_reminders_shown_only_for_installed_module() {
         fn handle(&self, _: i64, _: &str) -> Option<String> { None }
         fn accepts(&self, name: &str) -> bool { matches!(name, "/reminders" | "/reminders_due" | "/reminders_on" | "/reminders_off" | "/reminder_add") }
     }
-    let rows = menu_rows(Some(&Reminders));
+    let rows = menu_rows(Some(&Reminders), true);
     for name in ["/reminders", "/reminders_due", "/reminders_on", "/reminders_off"] {
         assert!(rows.iter().flatten().any(|entry| *entry == name));
-        assert!(!menu_rows(None).iter().flatten().any(|entry| *entry == name));
+        assert!(!menu_rows(None, true).iter().flatten().any(|entry| *entry == name));
     }
     assert!(!rows.iter().flatten().any(|entry| *entry == "/reminder_add"));
 }
@@ -240,10 +240,10 @@ fn menu_linked_profile_buttons_require_module_and_no_parameters() {
         fn handle(&self, _: i64, _: &str) -> Option<String> { None }
         fn accepts(&self,name:&str)->bool { matches!(name, "/linked" | "/linked_tasks" | "/linked_today" | "/linked_resources" | "/linked_report" | "/linked_audit" | "/linked_task_add") }
     }
-    let rows = menu_rows(Some(&Link));
+    let rows = menu_rows(Some(&Link), true);
     for name in ["/linked", "/linked_tasks", "/linked_resources", "/linked_today", "/linked_report", "/linked_audit"] {
         assert!(rows.iter().flatten().any(|entry| *entry == name));
-        assert!(!menu_rows(None).iter().flatten().any(|entry| *entry == name));
+        assert!(!menu_rows(None, true).iter().flatten().any(|entry| *entry == name));
     }
     assert!(!rows.iter().flatten().any(|entry| *entry == "/linked_task_add"));
 }
@@ -358,10 +358,40 @@ fn leased_extension_displays_only_once_during_lease_and_remains_optional() {
     let hold=Arc::new(AtomicBool::new(false));
     let hub=crate::ExtensionHub::new(vec![Arc::new(Leased(hold.clone()))]);
     let tx=Sink(hold,Mutex::new(vec![]));
-    assert!(menu_rows(Some(&hub)).iter().flatten().any(|b|*b=="/inspectgame"));
-    assert!(!menu_rows(None).iter().flatten().any(|b|*b=="/inspectgame"));
+    assert!(menu_rows(Some(&hub), true).iter().flatten().any(|b|*b=="/inspectgame"));
+    assert!(!menu_rows(None, true).iter().flatten().any(|b|*b=="/inspectgame"));
     for c in ["/inspectgame","/inspectgame ru"] {
-        perform(&tx,&FakeControl::default(),23,Command::Extension(c.into()),Some(&hub)).unwrap();
+        perform(&tx,Some(&FakeControl::default()),23,Command::Extension(c.into()),Some(&hub)).unwrap();
     }
     assert_eq!(*tx.1.lock().unwrap(),["fixed-status"]);
+}
+
+#[test]
+fn planner_polling_has_no_device_or_inspection_route() {
+    struct Planner(Mutex<Vec<String>>);
+    impl BotExtension for Planner {
+        fn accepts(&self,name:&str)->bool { matches!(name,"/plan"|"/inspectgame") }
+        fn handle(&self,owner:i64,cmd:&str)->Option<String> {
+            assert_eq!(owner,17); self.0.lock().unwrap().push(cmd.into()); Some("offline-plan".into())
+        }
+        fn help(&self)->Option<&str> {Some("/plan — запись планировщика")}
+    }
+    let extension=Planner(Mutex::new(vec![]));
+    let now=unix_now()+2;
+    let stop=Arc::new(AtomicBool::new(false));
+    let blocked=["/status","/start","/stop","/screen","/tap 1 2","/swipe 1 2 3 4","/back","/home","/devices","/select device-1","/inspectgame en"];
+    let mut batch=blocked.iter().enumerate().map(|(i,c)|msg(i as i64+1,17,17,"private",now,c)).collect::<Vec<_>>();
+    batch.extend([msg(12,17,17,"private",now,"/plan"),msg(13,17,17,"private",now,"/menu"),msg(14,18,18,"private",now,"/plan"),msg(15,17,17,"group",now,"/plan"),msg(16,17,17,"private",now,"/login secret")]);
+    let transport=FakeTransport {batches:Mutex::new(VecDeque::from([vec![],batch])),polls:Mutex::new(vec![]),replies:Mutex::new(vec![]),stop:stop.clone()};
+    run_loop(&transport,&BTreeSet::from([17]),None,&stop,Some(&extension)).unwrap();
+    assert_eq!(*extension.0.lock().unwrap(),["/plan"]);
+    let replies=transport.replies.lock().unwrap();
+    assert_eq!(replies.len(),blocked.len()+3);
+    assert!(replies[0..blocked.len()].iter().all(|(id,text)|*id==17&&text==PLANNER_ONLY));
+    assert_eq!(replies[blocked.len()].1,"offline-plan");
+    let rows=menu_rows(Some(&extension),false);
+    assert!(rows.iter().flatten().any(|b|*b=="/plan"));
+    for disabled in &blocked[1..] { assert!(!rows.iter().flatten().any(|b|*b==disabled.split_whitespace().next().unwrap())); }
+    assert!(!replies[blocked.len()+1].1.contains("/screen"));
+    assert!(!replies.iter().any(|(_,s)|s=="PNG"||s.contains("secret")));
 }
