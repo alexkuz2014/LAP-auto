@@ -917,6 +917,7 @@ impl LapApp {
                             else {
                                 self.setup = SetupState::NeedInstall;
                                 self.setup_message = if plan.managed_platform_tools_missing { "Существующий AVD найден; в управляемом SDK не хватает обязательного пакета Platform-Tools. Подготовьте SDK после подтверждения лицензии. Установщик сохранит существующий образ и данные AVD; команды ADB не используются." }
+                                    else if plan.managed_runtime_needs_repair { "Профиль LAP_Auto сохранён, но для запуска не хватает компонентов SDK. Нажмите «Подготовить Android», чтобы восстановить среду без замены профиля." }
                                     else if self.java_found { "Готовый AVD не найден. Можно подготовить управляемую среду Android." }
                                     else { "Готовый AVD и Java 17+ не найдены. Установщик подготовит приложение с официальным Corretto OpenJDK 17 локально при необходимости." }.into();
                             }
@@ -1583,7 +1584,7 @@ mod tests {
             click_label(&mut app,&ctx,w,"Игра");assert!(app.tab==Tab::Overview,"game unavailable before setup");
             click_label(&mut app,&ctx,w,"Настроить Android");assert!(matches!(calls.try_recv(),Ok(Work::DetectSetup)));assert!(app.setup==SetupState::Checking);
             let provisioned=ProvisionedRuntime{emulator_path:PathBuf::from("fixture-emulator"),avd_name:"Fixture_AVD".into(),avd_root:None};
-            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
+            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
             click_label(&mut app,&ctx,w,"Войти в Google");
             let settings=match calls.try_recv().unwrap(){Work::Reconfigure(_,settings,_)=>settings,_=>panic!("expected visible launch")};assert!(!settings.headless&&app.tab==Tab::Overview);
             app.tx.send(Event::Runtime(app.attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
@@ -1706,11 +1707,21 @@ mod tests {
     fn setup_detected_intact_avd_with_missing_platform_tools_enters_repair() {
         let mut app=LapApp::new();app.busy=true;
         app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
-            managed_platform_tools_missing:true,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
+            managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
         app.drain_events(&egui::Context::default());
         assert!(app.setup==SetupState::NeedInstall);assert!(!app.busy);assert!(app.runtime.is_none());
         assert!(app.setup_message.contains("Platform-Tools"));assert!(app.setup_message.contains("сохранит"));
         assert_eq!(support_class("emu_sdk_root"),DevClass::SdkInvalid);
+    }
+    #[test]
+    fn damaged_owned_sdk_shows_repair_not_google_or_another_account() {
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
+            managed_platform_tools_missing:false,managed_runtime_needs_repair:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+        let page=portrait_frame(&mut app,&ctx,360.,vec![]);
+        assert!(app.setup==SetupState::NeedInstall && app.runtime.is_none());
+        assert!(app.setup_message.contains("без замены профиля"));
+        assert!(text_at(&page,"Подготовить Android").is_some() && text_at(&page,"Войти в Google").is_none());
     }
     #[test]
     fn sdk_repair_is_the_same_single_local_click_path_with_consent() {
@@ -1719,7 +1730,7 @@ mod tests {
             let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
             app.busy=true;
             app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:Some(PathBuf::from("fixture-java")),
-                managed_platform_tools_missing:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+                managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
             let page=portrait_frame(&mut app,&ctx,w,vec![]);
             assert!(app.setup==SetupState::NeedInstall && app.tab==Tab::Overview);
             assert!(app.setup_message.contains("Platform-Tools"));

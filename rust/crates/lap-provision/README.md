@@ -2,7 +2,11 @@
 
 Provisioning is implemented as a blocking Rust worker, not a bundled Android
 emulator or system image. `detect` is read-only and reuses an eligible existing
-SDK with a uniquely identified Google Play AVD, without starting it. `provision`
+SDK with a uniquely identified Google Play AVD, without starting it. If the managed LAP_Auto registration or data directory already
+exists, discovery never switches to an external AVD. Missing managed SDK components
+can be repaired while retaining the profile. A partial or conflicting registration
+stops setup before downloads or license prompts; restore from a known-good backup,
+rather than deleting the AVD or starting another account. `provision`
 installs only into `%LOCALAPPDATA%/LAP-auto` when the user explicitly chooses
 setup and reviews the applicable terms. The portrait desktop wizard now calls this worker.
 
