@@ -67,6 +67,24 @@ fn quote_windows_arg(value: &OsStr) -> Result<Vec<u16>, ControlError> {
     out.push(b'"' as u16);
     Ok(out)
 }
+// Android's Windows launcher locates its own graphics libraries using the native module filename.
+// On real SDK 37.3.10, passing a local verbatim \\?\ drive path as lpApplicationName made its
+// renderer fail before boot. Keep argv[0], the working directory and Job identity unchanged.
+// Never choose another executable, strip UNC, introduce a PATH search or mutate host settings.
+fn official_application_spelling(executable: &Path) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Component, Prefix};
+    let original=|| executable.as_os_str().to_owned();
+    if !matches!(executable.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::VerbatimDisk(_)))
+        || !executable.file_name().is_some_and(|s|s.eq_ignore_ascii_case("emulator.exe"))
+        || !executable.parent().and_then(Path::file_name).is_some_and(|s|s.eq_ignore_ascii_case("emulator"))
+    {return original();}
+    let units:Vec<_>=executable.as_os_str().encode_wide().collect();
+    let prefix:Vec<_>=OsStr::new(r"\\?\").encode_wide().collect();
+    if !units.starts_with(&prefix) || units.len()>=248 {return original();}
+    let plain=OsString::from_wide(&units[prefix.len()..]);
+    if std::fs::canonicalize(Path::new(&plain)).ok().as_deref()==Some(executable){plain}else{original()}
+}
 fn command_line(command: &Command) -> Result<Vec<u16>, ControlError> {
     let mut line = quote_windows_arg(command.get_program())?;
     for arg in command.get_args() {
@@ -140,7 +158,7 @@ impl WindowsOwnedChild {
     pub(super) fn spawn(command: &Command, require_explicit_root:bool) -> Result<Self, ControlError> {
         let executable = Path::new(command.get_program());
         if !executable.is_absolute() { return Err(err("Strict Windows launch requires an absolute SDK executable.")); }
-        let application = wide(executable.as_os_str())?;
+        let application = wide(&official_application_spelling(executable))?;
         let mut line = command_line(command)?;
         let mut environment = environment_block(command,require_explicit_root)?;
         let current = wide(command.get_current_dir().ok_or_else(|| err("Strict Windows launch requires an explicit working directory."))?.as_os_str())?;
@@ -359,5 +377,27 @@ mod tests {
         command.env("BOT_TOKEN", "FAKE_SECRET");
         let error = environment_block(&command,true).unwrap_err();
         assert!(!error.to_string().contains("FAKE_SECRET"));
+    }
+}
+
+#[cfg(test)]
+mod sdk_module_spelling_tests {
+    use super::*;
+    #[test]
+    fn only_a_proved_same_short_local_sdk_executable_gains_normal_drive_spelling() {
+        let temp=tempfile::tempdir().unwrap();
+        let package=temp.path().join("emulator");
+        std::fs::create_dir(&package).unwrap();
+        let exe=package.join("emulator.exe");
+        std::fs::write(&exe,b"not executed").unwrap();
+        let canonical=std::fs::canonicalize(&exe).unwrap();
+        let result=official_application_spelling(&canonical);
+        assert!(Path::new(&result).is_absolute());
+        assert_eq!(std::fs::canonicalize(&result).unwrap(),canonical);
+        assert!(!result.to_string_lossy().starts_with(r"\\?\"));
+        let missing=canonical.with_extension("missing.exe");
+        assert_eq!(official_application_spelling(&missing), missing.as_os_str());
+        let unc=Path::new(r"\\?\UNC\test.invalid\share\emulator\emulator.exe");
+        assert_eq!(official_application_spelling(unc), unc.as_os_str());
     }
 }
