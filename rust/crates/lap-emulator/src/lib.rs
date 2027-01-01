@@ -881,6 +881,14 @@ impl ManagedEmulator {
         }
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
+        #[cfg(windows)]
+        let root = if self.config.headless {
+            // AOSP ConfigDirs::getDiscoveryDirectory looks under LOCALAPPDATA/Temp/avd/running.
+            // Only our child gets this override, anchored in the per-attempt private directory.
+            let private_temp = root.join("Temp");
+            fs::create_dir(&private_temp).map_err(|_| err("Could not prepare private Android runtime directory."))?;
+            private_temp
+        } else { root };
         let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
@@ -891,6 +899,10 @@ impl ManagedEmulator {
         if strict && avd_root.is_none() { return Err(err("Registry AVD parent is required.")); }
         if strict || cfg!(windows) { strict_environment(&mut command,&executable,&root,avd_root.as_deref())?; }
         private_discovery_env(&mut command,&root,self.config.headless);
+        #[cfg(windows)]
+        if self.config.headless {
+            command.env("LOCALAPPDATA", root.parent().ok_or_else(||err("Private Android runtime parent missing."))?);
+        }
         *phase=Stage::Spawn;
         // Both Windows modes must retain the complete native Job, not only
         // the launcher handle. CREATE_NO_WINDOW suppresses the console, not
