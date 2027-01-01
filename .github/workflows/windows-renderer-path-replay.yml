@@ -1,0 +1,157 @@
+name: Windows scoped renderer path replay
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/windows-hosted-acceleration-jan02']
+    paths: ['.github/workflows/windows-renderer-path-replay.yml']
+permissions: { contents: read }
+jobs:
+  measure:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    env: { LAP_DISPOSABLE_BOOT_CI: '1' }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 4eb28fd9e50c10eb86d9f9b79c148f3498e4cb68
+          persist-credentials: false
+      - name: Verify native toolchain and official x86_64 AOSP-only image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+          # Only runner's previously accepted licences. Do not assent to new terms.
+          $image='system-images;android-34;default;x86_64'
+          '' | & $manager "--sdk_root=$sdk" --install emulator platform-tools $image
+          if ($LASTEXITCODE -ne 0) { throw 'SDK installation did not complete' }
+          if (!(Test-Path -LiteralPath (Join-Path $sdk 'system-images/android-34/default/x86_64/system.img'))) { throw 'Official AOSP image missing' }
+          # Hosted SDK lives behind a reparse ancestor; LAP deliberately will not execute it.
+          # Make a fresh ordinary per-user test SDK from only the required official packages.
+          $oldSdk=$sdk
+          $sdk=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('lap-ordinary-sdk-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdk | Out-Null
+          $p=Get-Item -LiteralPath $sdk
+          while ($p) {if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Cannot form ordinary local SDK root'}; $p=$p.Parent}
+          foreach ($item in @('emulator','platform-tools','cmdline-tools/latest','system-images/android-34/default/x86_64')) {
+            $to=Join-Path $sdk $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $oldSdk $item) -Destination $to -Recurse
+          }
+          $env:ANDROID_HOME=$sdk;$env:ANDROID_SDK_ROOT=$sdk
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          "LAP_SDK_SOURCE=$oldSdk" >> $env:GITHUB_ENV
+          Write-Host 'Using ordinary local copies of official SDK packages. Production provenance rules remain in force.'
+          $lines=@(& (Join-Path $sdk 'emulator/emulator-check.exe') accel 2>$null)
+          if ($LASTEXITCODE -ne 0 -or ($lines -join "`n") -notmatch '(?ms)^accel:\s*\n0\s*\n.+?\naccel\s*$') { throw 'Official helper did not confirm acceleration; no real boot attempted.' }
+          $root=Join-Path $env:RUNNER_TEMP ('lap-aosp-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root,(Join-Path $root 'avd'),(Join-Path $root 'user') | Out-Null
+          $env:ANDROID_AVD_HOME=Join-Path $root 'avd'
+          $env:ANDROID_USER_HOME=Join-Path $root 'user'
+          "ANDROID_AVD_HOME=$env:ANDROID_AVD_HOME" >> $env:GITHUB_ENV
+          "ANDROID_USER_HOME=$env:ANDROID_USER_HOME" >> $env:GITHUB_ENV
+          'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Smoke --package $image --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.avd') --device pixel_2
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.ini'))) {throw 'Disposable AOSP AVD not registered'}
+          $names=@(& (Join-Path $sdk 'emulator/emulator.exe') -list-avds)
+          if ($LASTEXITCODE -ne 0 -or $names -notcontains 'LAP_Smoke') {throw 'Official launcher cannot list disposable AVD'}
+          Write-Host 'Official SDK, platform-tools package, disposable AOSP-only AVD and acceleration verified; guest boot not yet verified.'
+      - name: Replay original launch with closed vocabulary in disposable source copy
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $capture=@'
+          
+              let l=String::from_utf8_lossy(line).to_ascii_lowercase();
+              let words:Vec<_>=l.split(|c:char| !c.is_ascii_alphanumeric()).filter(|w|!w.is_empty()).collect();
+              let allow=["failed","fatal","error","panic","warning","unable","cannot","could","not","invalid","unknown","missing","unsupported","exception","avd","whpx","partition","initialize","setup","create","hypervisor","gpu","graphics","renderer","vulkan","qt","gdi","engine","system","image","path","directory","sdk","root","disk","space","memory","ram","enough","lock","locked","config","running","multiple","snapshots","snapshot","quickboot","process","emulator","x86","qemu","backend","dll","file","does","exist","found","launch","argument","command","unrecognized","option","android","fatal","crash","cannot","qwindows","sdk","partition","windows","binary","executable","please","define","hardware","acceleration","init","couldn","missing","build","guest","requested","framework","handling","parameters","supported","valid","location","install","read","write","ini","systemroot","conflicting","more","than","one","running","already","virtualization","require","unable","machine","failure","not","open","default","worked","using","returned","insufficient","resource","native","host","adb","daemon","starting","bootstrap","folder","found","hvf","initialized","exit","terminating","unknown","access","denied","process","error","startup","permission","denied","session","library","product","home","environment","not","is","too","long","invalid","path","temp","kernel","managed","use","out","of","support","codec","register","shader","vulkan","software"];
+              let terms:Vec<_>=words.iter().copied().filter(|w|allow.contains(w)).take(29).collect();
+              if !terms.is_empty() {println!("LAP_CLOSED_LINE: {}",terms.join(" "));}
+              if let Some((before,after))=l.split_once("whpx: failed to ") {
+                  let kind=if before.is_empty() {"bare"} else if before.contains("qemu-system-x86_64-headless.exe: ") {"qemu-headless-exe"} else if before.contains("qemu-system-x86_64.exe: ") {"qemu-exe"} else if before.contains("qemu-system-x86_64: ") {"qemu-no-ext"} else {"other"};
+                  let opt=after.split_once("hr=").map(|(_,x)|x.trim());
+                  println!("LAP_PUBLIC_WHPX_SHAPE origin={kind} drive={} quote={} ansi={} setup={} create={} hr_hex8={} prefixed_hex={} source_match={}", before.as_bytes().get(1)==Some(&b':'),before.contains('"'),before.contains('\u{1b}'),after.starts_with("setup partition"),after.starts_with("create partition"),opt.is_some_and(|x|x.len()==8&&x.bytes().all(|b|b.is_ascii_hexdigit())),opt.is_some_and(|x|x.starts_with("0x")),whpx_partition_failure(line));
+              }
+          
+          '@
+          $test=@'
+          
+          #[cfg(all(test,windows))]
+          #[test]
+          #[ignore="hosted disposable AOSP only"]
+          fn qa_current_product_headless() {
+              assert_eq!(std::env::var("LAP_DISPOSABLE_BOOT_CI").as_deref(),Ok("1"));
+              let root=PathBuf::from(std::env::var_os("ANDROID_AVD_HOME").unwrap());
+              assert!(root.canonicalize().unwrap().starts_with(PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).canonicalize().unwrap()));
+              let emulator=PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap()).join("emulator/emulator.exe");
+              let ctl=ManagedEmulator::new(EmulatorConfig{emulator_path:emulator,avd_name:"LAP_Smoke".into(),avd_root:Some(root),grpc_port:0,headless:true}).unwrap();
+              let out=ctl.start();
+              if let Some(d)=ctl.startup_diagnostic(){println!("LAP_ACTUAL_START code={} output={:?} exit={:?}",d.code(),d.output_state(),d.exit_code());}
+              if out.is_ok(){println!("LAP_ACTUAL_START authenticated but boot not checked.");}
+              ctl.stop().expect("owned cleanup failed");
+              assert!(!ctl.is_owned_running().unwrap());
+          }
+          
+          '@
+          $path='crates/lap-emulator/src/launch_diagnostic.rs'
+          $old=Get-Content -LiteralPath $path -Raw
+          $mark='fn observe(&self, line: &[u8]) {'
+          if(!$old.Contains($mark)){throw 'Capture probe could not be wired'}
+          Set-Content -Encoding utf8 -LiteralPath $path -Value $old.Replace($mark,$mark+$capture)
+          Add-Content -Encoding utf8 -LiteralPath crates/lap-emulator/src/lib.rs -Value $test
+          $path='crates/lap-emulator/src/windows_owned.rs'
+          $old=Get-Content -LiteralPath $path -Raw
+          $helpers=@'
+          
+          fn qa_normal(path:&OsStr, field:&str)->OsString{
+              use std::os::windows::ffi::OsStringExt;
+              let case=std::env::var("LAP_TEST_PATH_CASE").unwrap_or_default();
+              if case!=field && case!="normal_all" {return path.to_owned();}
+              let p=Path::new(path);
+              let units:Vec<_>=path.encode_wide().collect();
+              let prefix:Vec<_>=OsStr::new(r"\\?\").encode_wide().collect();
+              if !units.starts_with(&prefix) {return path.to_owned();}
+              let candidate=OsString::from_wide(&units[prefix.len()..]);
+              assert!(p.is_absolute() && std::fs::canonicalize(Path::new(&candidate)).unwrap()==p);
+              candidate
+          }
+          
+          '@
+          $patched=$old.Replace('fn command_line(command: &Command)', $helpers+"`nfn command_line(command: &Command)")
+          $patched=$patched.Replace('quote_windows_arg(command.get_program())?', 'quote_windows_arg(&qa_normal(command.get_program(),"normal_argv0"))?')
+          $patched=$patched.Replace('wide(executable.as_os_str())?', 'wide(&qa_normal(executable.as_os_str(),"normal_application"))?')
+          $needle='command.get_current_dir().ok_or_else(|| err("Strict Windows launch requires an explicit working directory."))?.as_os_str()'
+          $patched=$patched.Replace($needle,'&qa_normal('+$needle+',"normal_cwd")')
+          if($patched -eq $old) {throw 'Exact isolated SDK path test hook missing'}
+          Set-Content -Encoding utf8 -LiteralPath $path -Value $patched
+          $lib='crates/lap-emulator/src/lib.rs'
+          $old=Get-Content -LiteralPath $lib -Raw
+          $needle='private_discovery_env(&mut command,&root,self.config.headless);'
+          if(!$old.Contains($needle)) {throw 'Renderer hook unavailable'}
+          $patched=$old.Replace($needle,$needle+' if std::env::var("LAP_TEST_PATH_CASE").as_deref()==Ok("software_only"){command.args(["-gpu","software"]);}')
+          Set-Content -Encoding utf8 -LiteralPath $lib -Value $patched
+          rustup toolchain install 1.101.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) {throw 'Rust install failed'}
+          cargo +1.101.0 test --locked -p lap-emulator --lib --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'Compile failed' }
+          foreach ($case in @('baseline','normal_application','normal_argv0','normal_cwd','normal_all','software_only')) {
+            $prefix=$env:ANDROID_HOME.TrimEnd('\')+'\'
+            $end=(Get-Date).AddSeconds(30)
+            do {
+              $owned=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','').StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and $_.Name -match '^(emulator|qemu-system-x86_64.*)\.exe$' })
+              if (!$owned.Count) {break}; Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $end)
+            if ($owned.Count) {throw 'Previous owned guest cleanup not confirmed'}
+            $root=Join-Path $env:RUNNER_TEMP ('lap-'+[Guid]::NewGuid().ToString('N'))
+            $env:ANDROID_AVD_HOME=Join-Path $root 'avd';$env:ANDROID_USER_HOME=Join-Path $root 'user'
+            New-Item -ItemType Directory -Force -Path $env:ANDROID_AVD_HOME,$env:ANDROID_USER_HOME | Out-Null
+            'no' | & (Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Smoke --package 'system-images;android-34;default;x86_64' --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.avd') --device pixel_2
+            if ($LASTEXITCODE -ne 0) {throw 'New AOSP AVD unavailable'}
+            Write-Host "CASE: $case, separate clean AVD, former SDK processes gone."
+            $env:LAP_TEST_PATH_CASE=$case
+            cargo +1.101.0 test --locked -p lap-emulator --lib qa_current_product_headless -- --ignored --exact --nocapture
+            if($LASTEXITCODE -ne 0){throw 'Owned cleanup or probe failed'}
+            if (![IO.Path]::GetFullPath($root).StartsWith([IO.Path]::GetFullPath($env:RUNNER_TEMP)+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'Not a throwaway AVD'}
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
