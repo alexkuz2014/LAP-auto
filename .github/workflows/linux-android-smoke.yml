@@ -33,6 +33,15 @@ jobs:
           fi
           [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "::error::KVM device inaccessible to runner."; exit 1; }
           echo "KVM device accessible to runner."
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install hosted-runner dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libgl1 libx11-xcb1 libxcb-cursor0 libxkbcommon-x11-0
       - name: Install official Emulator using runner's SDK licenses
         shell: bash
         run: |
@@ -46,3 +55,30 @@ jobs:
           "$sdk/emulator/emulator" -version
           "$sdk/emulator/emulator" -accel-check
           echo "Official Emulator acceleration preflight passed. No guest boot yet."
+      - name: Prepare disposable official AOSP system image and AVD
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:?}"
+          package='system-images;android-34;default;x86_64'
+          timeout 300 "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install "$package" </dev/null
+          avd_root="$(mktemp -d "$RUNNER_TEMP/lap-aosp-avd.XXXXXX")"
+          chmod 700 "$avd_root"
+          export ANDROID_AVD_HOME="$avd_root"
+          export ANDROID_USER_HOME="$avd_root"
+          echo "ANDROID_AVD_HOME=$avd_root" >> "$GITHUB_ENV"
+          echo "ANDROID_USER_HOME=$avd_root" >> "$GITHUB_ENV"
+          printf 'no\n' | timeout 60 "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --name LAP_Smoke --package "$package" --path "$avd_root/LAP_Smoke.avd" --device pixel_2
+          [[ -f "$avd_root/LAP_Smoke.ini" && -f "$avd_root/LAP_Smoke.avd/config.ini" ]]
+          # Only the disposable AVD. Enforce cold boot and software renderer,
+          # not a saved ready snapshot or the runner's desktop GPU.
+          sed -i -E '/^(hw\.gpu\.enabled|hw\.gpu\.mode|fastboot\.forceColdBoot|fastboot\.forceFastBoot)=/d' "$avd_root/LAP_Smoke.avd/config.ini"
+          printf '\nhw.gpu.enabled=yes\nhw.gpu.mode=software\nfastboot.forceColdBoot=yes\nfastboot.forceFastBoot=no\n' >> "$avd_root/LAP_Smoke.avd/config.ini"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx LAP_Smoke
+      - name: Install pinned stable Rust
+        run: rustup toolchain install 1.101.0 --profile minimal
+      - name: Boot and inspect through the LAP Rust controller
+        working-directory: rust
+        env:
+          LAP_DISPOSABLE_BOOT_CI: '1'
+        run: cargo +1.101.0 test --locked -p lap-emulator --test linux_hosted_boot -- --ignored --nocapture
