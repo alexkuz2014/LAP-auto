@@ -75,6 +75,18 @@ mod tests{
         let addr=listener.local_addr().unwrap();
         assert_eq!(find(std::process::id(),addr.port()).unwrap(),Some(addr));
     }
+    #[test] fn kernel_mapped_loopback_resolves_to_literal_v4(){
+        let listener=std::net::TcpListener::bind((Ipv4Addr::LOCALHOST.to_ipv6_mapped(),0)).unwrap();
+        let port=listener.local_addr().unwrap().port();
+        assert_eq!(find(std::process::id(),port).unwrap(),Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(),port)));
+    }
+    #[test] fn another_ordinary_process_is_not_accepted_as_socket_owner(){
+        let listener=std::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let mut other=std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let result=find(other.id(),listener.local_addr().unwrap().port());
+        let _=other.kill(); let _=other.wait();
+        assert!(result.is_err());
+    }
     #[test] fn wildcard_and_ambiguous_are_not_credentials_destinations(){
         let row=|ip:&str| format!("0: {ip}:216A 00000000:0000 0A 0 0 0 0 0 1828 0\n");
         assert!(table(row("00000000").as_bytes(),8554,&mut None).is_err());

@@ -6,6 +6,35 @@ use lap_emulator::{EmulatorConfig, EmulatorResources, ManagedEmulator};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+// Independent of the Rust controller's own status bit. Record the PID/birth
+// of the official worker from this disposable invocation's private directory.
+// Do not read or print registration values, credentials, pixels, or host paths.
+fn process_birth(pid:u32) -> std::io::Result<u64> {
+    let stat=std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let bad=|| std::io::Error::other("Unrecognized owned worker metadata.");
+    let (_,fields)=stat.rsplit_once(") ").ok_or_else(bad)?;
+    fields.split_ascii_whitespace().nth(19).and_then(|v|v.parse().ok()).ok_or_else(bad)
+}
+fn observed_guest(temp:&std::path::Path) -> Result<(u32,u64),String> {
+    let root=std::env::temp_dir().canonicalize().map_err(|_|"Missing test temp root.")?;
+    if root==temp || !root.starts_with(temp){return Err("Use a new private TMPDIR under RUNNER_TEMP for this smoke.".into());}
+    let mut guest=None;
+    for entry in std::fs::read_dir(root).map_err(|_|"Missing test temp root.")? {
+        let entry=entry.map_err(|_|"Private root entry unavailable.")?;
+        if !entry.file_name().to_string_lossy().starts_with("lap-emulator-") || !entry.file_type().is_ok_and(|t|t.is_dir()){continue;}
+        let dir=entry.path().join("avd/running");
+        let files=std::fs::read_dir(dir).map_err(|_|"Private SDK registration unavailable.")?;
+        for entry in files {
+            let entry=entry.map_err(|_|"Private registration entry unavailable.")?;
+            let n=entry.file_name();let n=n.to_string_lossy();
+            let Some(id)=n.strip_prefix("pid_").and_then(|s|s.strip_suffix(".ini")) else {continue;};
+            let Some(pid)=id.strip_suffix("_info").unwrap_or(id).parse::<u32>().ok().filter(|n|*n>0) else {continue;};
+            let birth=process_birth(pid).map_err(|_|"Private registered worker could not be witnessed.")?;
+            if guest.replace((pid,birth)).is_some(){return Err("Disposal check requires exactly one worker.".into());}
+        }
+    }
+    guest.ok_or_else(||"Private registered worker was not found.".into())
+}
 #[test]
 #[ignore = "requires a disposable AOSP AVD on an explicitly enabled KVM runner"]
 fn official_aosp_guest_ready_and_owned_cleanup() {
@@ -23,8 +52,10 @@ fn official_aosp_guest_ready_and_owned_cleanup() {
     assert!(!controller.is_owned_running().unwrap());
     // Start requires private registration, a denied unauthenticated RPC and a
     // successful authenticated local RPC before publishing the session.
+    let mut witness = None;
     let boot = (|| -> Result<(), String> {
         controller.start().map_err(|e| e.message().to_owned())?;
+        witness=Some(observed_guest(&temp)?);
         println!("Private authenticated controller started; guest ready not yet established.");
         let deadline = Instant::now() + Duration::from_secs(240);
         loop {
@@ -49,4 +80,15 @@ fn official_aosp_guest_ready_and_owned_cleanup() {
     cleanup.expect("Owned graceful shutdown could not be confirmed");
     println!("Owned process stopped and controller retired.");
     boot.expect("Authenticated headless AOSP boot/screenshot failed");
+    let (pid,birth)=witness.expect("Boot requires an independently witnessed worker.");
+    let deadline=Instant::now()+Duration::from_secs(8);
+    loop {
+        match process_birth(pid) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>break,
+            Ok(other) if other!=birth=>break, // numeric PID reused; original exited
+            Ok(_) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(100)),
+            _=>panic!("Original SDK worker disappearance was not independently confirmed."),
+        }
+    }
+    println!("Independently confirmed the registered SDK worker exited.");
 }
