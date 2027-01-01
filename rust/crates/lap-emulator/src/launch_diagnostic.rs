@@ -39,6 +39,7 @@ enum Reason {
     UnsupportedOption,
     Dependency,
     SdkRoot,
+    WhpxPartition,
 }
 impl Reason {
     fn from_byte(v: u8) -> Option<Self> {
@@ -52,6 +53,7 @@ impl Reason {
             7 => Self::UnsupportedOption,
             8 => Self::Dependency,
             9 => Self::SdkRoot,
+            10 => Self::WhpxPartition,
             _ => return None,
         })
     }
@@ -66,6 +68,7 @@ impl Reason {
             Self::UnsupportedOption => "emu_unsupported_option",
             Self::Dependency => "emu_dependency",
             Self::SdkRoot => "emu_sdk_root",
+            Self::WhpxPartition => "emu_whpx_partition",
         }
     }
     fn message(self) -> &'static str {
@@ -77,6 +80,7 @@ impl Reason {
         Self::Image=>"Android Emulator не нашёл нужные файлы системного образа. Проверьте пакет образа в SDK Manager, не удаляя AVD.",
         Self::Graphics=>"Android Emulator сообщил о сбое графики или Qt. Проверьте драйвер видеокарты и пакет Android Emulator.",
         Self::UnsupportedOption=>"Android Emulator не поддерживает один из параметров запуска. Обновите официальный пакет; защищённый режим не отключён.",
+        Self::WhpxPartition=>"Windows не смогла создать виртуальную машину Android через WHPX. Проверка ускорения может пройти до этого сбоя. На обычном ПК проверьте компонент Windows Hypervisor Platform и перезагрузите ПК после изменений. Если сама Windows работает в ВМ, проверьте у хоста поддержку вложенной виртуализации. Сбрасывать AVD не нужно.",
         Self::SdkRoot=>"Android Emulator не смог найти системный образ по выбранному SDK. Проверьте SDK и обязательный Platform-Tools; не удаляйте AVD.",
         Self::Dependency=>"Android Emulator завершился из-за отсутствующей или недоступной зависимости (код Windows). Проверьте официальный SDK и системные компоненты.",
     }
@@ -151,6 +155,27 @@ impl StartupDiagnostic {
 const MAX_LINE: usize = 2048;
 const MAX_CLASSIFY: usize = 512 * 1024;
 const CLASSIFY_WINDOW:Duration=Duration::from_secs(30);
+// AOSP target/i386/whpx-all.c emits these two error_report formats when
+// creating/setting up the actual VM partition. Never treat a generic WHPX
+// mention, a passed acceleration probe or an unrelated HRESULT as this cause.
+// A local SDK path and HRESULT may prefix/suffix the report: neither is retained.
+fn whpx_partition_failure(line: &[u8]) -> bool {
+    if line.len() < 8 { return false; }
+    let (body, value) = line.split_at(line.len() - 8);
+    if !value.iter().all(u8::is_ascii_hexdigit) { return false; }
+    let Some(origin) = [b"WHPX: Failed to setup partition, hr=".as_slice(),
+                        b"WHPX: Failed to create partition, hr="]
+        .into_iter().find_map(|phrase| body.strip_suffix(phrase)) else { return false; };
+    if origin.is_empty() { return true; }
+    let Some(path) = origin.strip_suffix(b": ") else { return false; };
+    let name = path.rsplit(|b| matches!(b,b'/'|b'\\')).next().unwrap_or_default();
+    if ![b"qemu-system-x86_64.exe".as_slice(), b"qemu-system-x86_64-headless.exe"]
+        .iter().any(|name_ok| name.eq_ignore_ascii_case(name_ok)) { return false; }
+    if name == path { return true; }
+    let drive_path = path.strip_prefix(br"\\?\").unwrap_or(path);
+    matches!(drive_path, [drive,b':',b'\\'|b'/',..] if drive.is_ascii_alphabetic())
+        && !drive_path.iter().any(u8::is_ascii_control)
+}
 fn classify(line: &[u8]) -> Option<Reason> {
     let line = line.trim_ascii();
     let line = line.strip_prefix(b"emulator: ").unwrap_or(line);
@@ -164,6 +189,7 @@ fn classify(line: &[u8]) -> Option<Reason> {
         })
         .unwrap_or(line);
     let line=line.strip_prefix(b"qt.qpa.plugin:").map(<[u8]>::trim_ascii_start).unwrap_or(line);
+    if whpx_partition_failure(line) { return Some(Reason::WhpxPartition); }
     let patterns: &[(Reason, &[u8])] = &[
         // AOSP main-emulator.cpp APANIC branches when getAvdSystemPath fails.
         (Reason::SdkRoot,b"Cannot find AVD system path. Please define ANDROID_SDK_ROOT"),
@@ -331,6 +357,30 @@ mod tests {
             assert!(!diag.message().contains("PRIVATE"));
             assert!(!diag.message().contains("FAKE_TOKEN"));
         }
+    }
+    #[test]
+    fn whpx_partition_is_specific_and_discards_native_details() {
+        for line in [
+            r"C:\PRIVATE\Android SDK\emulator\qemu\windows-x86_64\qemu-system-x86_64.exe: WHPX: Failed to setup partition, hr=80070057",
+            r"\\?\C:\PRIVATE\emulator\qemu\windows-x86_64\qemu-system-x86_64-headless.exe: WHPX: Failed to setup partition, hr=c035001e",
+            "ERROR | qemu-system-x86_64.exe: WHPX: Failed to create partition, hr=80004005",
+            "WHPX: Failed to setup partition, hr=ABcd1234",
+        ] {
+            let capture=Capture::default();capture.drain(line.as_bytes());
+            let diag=StartupDiagnostic::new(Stage::ProcessExit,Some(1),Some(&capture));
+            assert_eq!(diag.code(),"emu_whpx_partition");
+            assert!(diag.message().contains("WHPX"));
+            assert!(!format!("{diag:?} {}",diag.message()).contains("PRIVATE"));
+            assert!(!diag.message().contains("80070057"));
+        }
+        for line in [
+            "WHPX installed and usable", "WHPX: Failed to setup partition",
+            "some report: WHPX: Failed to setup partition, hr=80070057",
+            "notes referencing qemu/qemu-system-x86_64.exe: WHPX: Failed to setup partition, hr=80070057",
+            "WHPX: Failed to setup partition, hr=ZZZZZZZZ",
+            "WHPX: Failed to setup partition, hr=80070057 PRIVATE",
+            "WHPX: Failed to get virtual processor registers, hr=80070057",
+        ] { assert_eq!(classify(line.as_bytes()),None, "unexpected WHPX classification"); }
     }
     #[test]
     fn unrelated_text_long_lines_and_post_boot_messages_are_not_diagnostics() {

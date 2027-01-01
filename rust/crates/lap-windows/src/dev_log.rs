@@ -26,7 +26,7 @@ log_labels! { DevEvent {
 log_labels! { DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
     Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
-    AccelUnavailable, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
+    AccelUnavailable, HypervisorStartFailed, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
     ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
     OutputClassified, OutputEmpty, OutputUnclassified, OutputLimited, OutputIncomplete,
 } }
