@@ -62,6 +62,13 @@ expect_exit() {
 
 expect_exit 0 bin/lap-auto-linux --version
 grep -Eq '^lap-auto-linux [0-9]+\.[0-9]+\.[0-9]+' stdout
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected exact source commit' >&2; exit 1; }
+expect_exit 0 bin/lap-auto-linux "--check-build=$GITHUB_SHA"
+wrong=0000000000000000000000000000000000000000
+[[ "$GITHUB_SHA" != "$wrong" ]] || wrong=1111111111111111111111111111111111111111
+expect_exit 2 bin/lap-auto-linux "--check-build=$wrong"
+expect_exit 2 bin/lap-auto-linux "--check-build=$GITHUB_SHA" --start
+
 expect_exit 0 bin/lap-auto-linux --expedition caravan shard,grain win
 grep -Fq 'Локальный стенд' stdout
 expect_exit 0 bin/lap-auto-linux --expedition covert 244 243 pending

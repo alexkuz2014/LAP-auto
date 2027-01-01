@@ -1,4 +1,5 @@
 mod config;
+mod build_identity;
 mod image_inspect;
 
 use std::io::{self, IsTerminal};
@@ -13,6 +14,10 @@ fn run() -> ExitCode {
         Ok(args) => args,
         Err(_) => { eprintln!("Неверная кодировка параметров. Используйте --help."); return ExitCode::from(2); }
     };
+    // Identity compiled into the binary, never a runtime environment claim.
+    if let Some(expected)=args.first().and_then(|s|s.strip_prefix("--check-build=")) {
+        return if args.len()==1 && build_identity::matches(expected){ExitCode::SUCCESS}else{ExitCode::from(2)};
+    }
     if args.first().is_some_and(|s| s == "--inspect-game-image") {
         return image_inspect::run(&args[1..]);
     }
