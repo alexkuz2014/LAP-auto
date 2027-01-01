@@ -161,13 +161,71 @@ fn band(f:&Frame<'_>, s:&str,x0:u32,x1:u32,y0:u32,y1:u32)->bool{
     f.words.iter().any(|w|{let x=(w.x+w.w/2)*1000/f.width;let y=(w.y+w.h/2)*1000/f.height;
         (x0..=x1).contains(&x)&&(y0..=y1).contains(&y)&&term(w,s)})
 }
+
+fn occluded(f:&Frame<'_>)->bool {
+    f.words.iter().any(|w| w.confidence>=65.0 && {
+        let v = w.text.to_lowercase();
+        let token=v.trim_matches(|c:char|!c.is_alphanumeric());
+        ["shop","buy","purchase","confirm","payment","cancel","upgrade","checkout","price","store",
+            "магазин","купить","покупка","оплата","отмена","подтвердить"].contains(&token)
+            || w.text.contains(['$','€','₽','£','¥'])
+    })
+}
+fn panel(f:&Frame<'_>) -> bool {
+    if !f.valid() || f.width*100 < f.height*139 || f.width*100 > f.height*157 || occluded(f) {return false;}
+    let sample=|x:u32,y:u32|f.pixel(f.width*x/1000,f.height*y/1000);
+    for (x,y) in [(400,830),(600,880)] {
+        let Some([r,g,b])=sample(x,y) else{return false;};
+        if r<145||i16::from(r)-i16::from(g)<70||i16::from(g)-i16::from(b)<10 {return false;}
+    }
+    for (x,y) in [(160,850),(800,920),(900,280),(850,320)] {
+        let Some([r,g,b])=sample(x,y) else{return false;};
+        if r<145||g<155||b<160||r.abs_diff(b)>45||g.abs_diff(b)>25 {return false;}
+    }
+    let position=|w:&crate::Word,x0,x1,y0,y1|{
+        let x=(w.x+w.w/2)*1000/f.width;let y=(w.y+w.h/2)*1000/f.height;
+        (x0..=x1).contains(&x)&&(y0..=y1).contains(&y)
+    };
+    f.words.iter().any(|w|w.confidence>=84.0 && position(w,225,440,148,275)
+        && w.text.strip_prefix('#').is_some_and(|s|!s.is_empty()&&s.len()<=5&&s.bytes().all(|c|c.is_ascii_digit())&&s.parse::<u32>().is_ok_and(|n|n>0)))
+        && f.words.iter().any(|w|w.confidence>=75.0&&position(w,580,830,148,275)
+            && w.text.trim_end_matches('.').to_lowercase()=="ур")
+}
+/// Confirm only the printed button on the observed, cropped Russian manifest.
+/// The black-on-white crop comes from the current pixels, not injected text.
+/// No names, quantities or server claims are extracted from a guessed card.
+pub(crate) fn supplement(f:&Frame<'_>, provider:&lap_screen_text::TesseractProvider)->Vec<crate::Word> {
+    if !panel(f){return vec![];}
+    let x=f.width*390/1000;let y=f.height*815/1000;
+    let cw=f.width*616/1000-x;let ch=f.height*924/1000-y;
+    let ow=cw.saturating_mul(4).min(1000);
+    if cw==0||ch==0||ow==0{return vec![];}
+    let oh=(u64::from(ch)*u64::from(ow)/u64::from(cw)).max(1) as u32;
+    if u64::from(ow)*u64::from(oh)>lap_screen_text::MAX_CROP_PIXELS{return vec![];}
+    let roi=image::RgbaImage::from_fn(ow,oh,|u,v|{
+        let [r,g,b]=f.pixel(x+u*cw/ow,y+v*ch/oh).unwrap_or([0,0,0]);
+        let lum=u32::from(r)*299 + u32::from(g)*587 + u32::from(b)*114;
+        let z=if lum>190_000 {0} else {255};image::Rgba([z,z,z,255])
+    });
+    let Ok(s)=lap_screen_text::Frame::new(1,ow,oh,lap_screen_text::PixelFormat::Rgba8,roi.as_raw())else{return vec![];};
+    let Ok(r)=lap_screen_text::recognize(&s,lap_screen_text::Rect{x:0,y:0,width:ow,height:oh},Some(provider),lap_screen_text::Approval::ReadOneCrop)else{return vec![];};
+    r.lines.into_iter().flat_map(|l|l.words).filter(|w|w.confidence>=80.0&&matches!(w.text.to_lowercase().as_str(),"грабеж"|"грабёж")).map(|w|{
+        let a=w.bounds;let left=a.x*cw/ow;let top=a.y*ch/oh;
+        crate::Word{text:w.text,confidence:w.confidence,x:x+left,y:y+top,
+            w:((a.x+a.width)*cw).div_ceil(ow)-left,h:((a.y+a.height)*ch).div_ceil(oh)-top}
+    }).collect()
+}
 /// English Other's Caravan directory. This is NOT a cargo card or combat result.
 /// Deliberately never concludes ownership/server from the checkbox or wagon color.
 pub(crate) fn inspect(f:&Frame<'_>)->Option<Finding>{
-    if !(f.valid() && f.height>f.width && !f.words.iter().any(|w| {
-        ["shop","buy","purchase","confirm","payment","cancel","upgrade","checkout","price","store"]
-            .iter().any(|s|term(w,s)) || w.text.contains(['$','€','₽','£','¥'])
-    })){return None;}
+    if f.valid() && f.width>f.height {
+        let button=f.words.iter().any(|w|w.confidence>=80.0&&matches!(w.text.to_lowercase().as_str(),"грабеж"|"грабёж")&&{
+            let x=(w.x+w.w/2)*1000/f.width;let y=(w.y+w.h/2)*1000/f.height;
+            (390..=616).contains(&x)&&(815..=924).contains(&y)
+        });
+        return (button && panel(f)).then_some(Finding{measurement:None,scene:"Караван: карточка груза",detail:"Виден префикс сервера и кнопка грабежа. Это предложение груза, не боевой отчёт. Количество и доступность не подтверждены.",target:None});
+    }
+    if !f.valid() || f.height<=f.width || occluded(f){return None;}
     let anchors=band(f,"trade",630,820,20,90)&&band(f,"caravan",790,995,20,90)
         &&band(f,"plunder",25,300,96,178)&&band(f,"attempts",210,470,96,178)
         &&band(f,"exclude",40,250,161,235)&&band(f,"caravans",195,470,161,235)
@@ -261,4 +319,19 @@ mod tests {
         assert!(detect(&words,&wrong_tab).is_none());
         words.pop();assert!(detect(&words,&pixels).is_none());
     }
+    #[test] fn manifest_is_not_a_battle_report_or_a_safe_target() {
+        let (w,h)=(801_u32,540_u32);
+        let mut pixels=vec![200; (w*h*4) as usize];
+        for p in pixels.chunks_exact_mut(4){p[3]=255;}
+        for (x,y) in [(400,830),(600,880)] {
+            let k=4*((h*y/1000)*w+w*x/1000)as usize;pixels[k..k+3].copy_from_slice(&[221,85,57]);
+        }
+        let mut words=vec![word("#243",224,104,69,22),word("Ур.",554,104,35,28),word("Грабеж",340,455,120,31)];
+        let detect=|words:&[crate::Word]|inspect(&Frame{width:w,height:h,rgba:&pixels,words});
+        let found=detect(&words).unwrap();assert_eq!(found.scene,"Караван: карточка груза");assert_eq!(found.target,None);
+        words[0].text="25".into();assert!(detect(&words).is_none());
+        words[0].text="#243".into();words.push(word("Купить",305,250,70,25));assert!(detect(&words).is_none());
+        words.pop();words.pop();assert!(detect(&words).is_none());
+    }
+
 }

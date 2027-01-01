@@ -65,6 +65,8 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
             if let Some(extra)=crate::city::prerequisite_words(&f,provider){words.extend(extra);}
         }else{
             let extra=crate::survivors::supplement(&f,provider);
+            let mut extra=extra;
+            extra.extend(crate::caravan::supplement(&f,provider));
             crate::survivors::merge_supplement(&mut words,extra);
         }
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
