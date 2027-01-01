@@ -1,5 +1,5 @@
 //! Offline scenario router. It has no controller or network access.
-pub const HELP:&str="Стенд: /expedition caravan|covert|gather|thieves. Примеры: /expedition caravan shard,grain win; /expedition covert 244 243 pending; /expedition gather grain:250,timber:150 complete 8; /expedition thieves lost 8. Живые игровые действия выключены.";
+pub const HELP:&str="/expedition caravan|covert|gather|thieves; ручной анализ: covert check|compare|rank. Примеры: /expedition caravan shard,grain win; /expedition covert 244 243 pending; /expedition gather grain:250,timber:150 complete 8; /expedition thieves lost 8. Живые игровые действия выключены.";
 pub fn run(args:&[&str])->Result<String,&'static str>{
     if args.len()>35 || args.iter().any(|a|a.len()>200){return Err(HELP);}
     let (kind,tail)=args.split_first().ok_or(HELP)?;
@@ -10,7 +10,7 @@ pub fn run(args:&[&str])->Result<String,&'static str>{
         "thieves"=>crate::gold_thieves::command(tail),
         _=>return Err(HELP)
     }?;
-    if args.starts_with(&["caravan","rank"]) || args.starts_with(&["covert","check"]) {return Ok(result);}
+    if args.starts_with(&["caravan","rank"]) || args.starts_with(&["covert","check"]) || args.starts_with(&["covert","compare"]) || args.starts_with(&["covert","rank"]) {return Ok(result);}
     Ok(format!("Локальный стенд · без команд игровому аккаунту\n{result}"))
 }
 pub fn smoke()->bool{

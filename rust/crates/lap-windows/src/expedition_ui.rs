@@ -2,6 +2,7 @@
 use crate::design::{self, Icon};
 use eframe::egui;
 use lap_field_guide::expeditions;
+mod covert_result;
 
 const MODES:[(&str,&str,Icon);4]=[("caravan","Караваны",Icon::Caravan),("covert","Тайные операции",Icon::Covert),("gather","Сбор на карте",Icon::Harvest),("thieves","Золотые воры",Icon::Pursuit)];
 const LOOT:[(&str,&str);9]=[("shard","Осколки"),("antitoxin","Противоядие"),("grain","Зерно"),("timber","Древесина"),("herb","Травы"),("resources","Набор ресурсов"),("coin","Монеты"),("order","Приказ"),("gear","Сундук снаряжения")];
@@ -13,10 +14,10 @@ const THIEF_CASES:&[(&str,&str)]=&[("lost","До потери отряда"),("p
 #[derive(Default)]
 struct CargoRow { owner:usize, availability:usize, known:bool, units:[u32;9] }
 pub struct Ui {
-    rows:Vec<CargoRow>, owner_server:String, relation:usize, chest:usize, attempts:String,
+    covert_result:covert_result::Form, rows:Vec<CargoRow>, owner_server:String, relation:usize, chest:usize, attempts:String,
     mode:usize, case:usize, loot:Vec<usize>, home:String, target:String, rounds:u8, goals:[u32;3], order:usize, result:Option<String>,
 }
-impl Default for Ui{fn default()->Self{Self{rows:vec![CargoRow::default(),CargoRow::default()],owner_server:String::new(),relation:0,chest:0,attempts:String::new(),mode:0,case:0,loot:vec![0,1],home:String::new(),target:String::new(),rounds:8,goals:[250,150,50],order:0,result:None}}}
+impl Default for Ui{fn default()->Self{Self{covert_result:Default::default(),rows:vec![CargoRow::default(),CargoRow::default()],owner_server:String::new(),relation:0,chest:0,attempts:String::new(),mode:0,case:0,loot:vec![0,1],home:String::new(),target:String::new(),rounds:8,goals:[250,150,50],order:0,result:None}}}
 fn field(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str,limit:usize){
     design::muted(ui,label);
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).char_limit(limit).desired_width(ui.available_width()));
@@ -109,7 +110,7 @@ impl Ui {
         select(ui,"exp-state",&mut self.case,&labels);
         if self.mode>=2{ui.horizontal_wrapped(|ui|{ui.label("Макс. циклов");ui.add(egui::DragValue::new(&mut self.rounds).range(1..=if self.mode==2{32}else{64}));});}
         let args=self.args();
-        if previous!=args{self.result=None;}
+        if previous!=args{self.result=None;self.covert_result.invalidate();}
         let enabled=self.mode!=0||!self.loot.is_empty();
         let button=design::action(ui,"Выполнить на стенде",Icon::Play,true,enabled);
         if button.clicked(){
@@ -120,7 +121,10 @@ impl Ui {
         if self.mode<=1 {
             ui.separator();
             if self.mode==0{ui.collapsing("Сравнить карточки вручную",|ui|self.compare(ui));}
-            else{ui.collapsing("Проверить операцию вручную",|ui|self.compare_covert(ui));}
+            else{
+                ui.collapsing("Проверить операцию вручную",|ui|self.compare_covert(ui));
+                ui.collapsing("Сверить результат налёта",|ui|self.covert_result.show(ui,&self.home));
+            }
         }
         button
     }
