@@ -93,7 +93,10 @@ impl Hunt {
     /// and facts from a different target/squad cannot schedule the next encounter.
     pub fn observe(&mut self, key: Encounter, fact: Observation) {
         use Observation::*;
-        if self.active != Some(key) || matches!(self.state, State::Ended(_)|State::Paused(_)) { return }
+        if self.active != Some(key) || matches!(self.state, State::Ended(_)) { return }
+        // A late explicit loss may clarify a paused encounter, but a delayed
+        // victory, an idle icon or a timer must never silently resume it.
+        if matches!(self.state, State::Paused(_)) && fact != ConfirmedSquadLost { return }
         match fact {
             ConfirmedSquadLost => self.stop(End::SquadLost),
             Deadline => self.state=State::Paused(Pause::Deadline),
@@ -186,6 +189,9 @@ mod tests{
         }
         assert_eq!(h.state(),State::Returning);assert_eq!(h.resolved(),0);
         h.observe(a,Observation::Deadline);assert_eq!(h.state(),State::Paused(Pause::Deadline));
+        h.observe(a,Observation::Receipt(Outcome::Win));h.observe(a,Observation::AliveAvailable);
+        assert_eq!(h.state(),State::Paused(Pause::Deadline));
+        h.observe(a,Observation::ConfirmedSquadLost);assert_eq!(h.state(),State::Ended(End::SquadLost));
     }
     #[test]fn duplicate_report_counts_once_and_availability_is_separate(){
         let mut h=new(); let a=go(&mut h,1);
