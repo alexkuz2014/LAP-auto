@@ -28,6 +28,15 @@ pub(crate) fn inspect(f: &Frame<'_>) -> Option<Finding> {
         }
         None
     }
+    // Separate RU portrait overview: event header and two rows of story, not
+    // the EN wave screen. Do not infer the meaning of its two visible timers.
+    if f.height > f.width && row(f, &["Поиск", "вора"], 6, 20).is_some()
+        && row(f, &["Королевская","казна"], 60, 82).is_some()
+        && row(f, &["драгоценные","львиные"], 64, 86).is_some() {
+        return Some(Finding { scene: "Поиск вора: обзор события", detail:
+            "Открыта карточка события, а не отчёт боя. Доступность отряда и завершение похода неизвестны.",
+            measurement: None, target: None });
+    }
     let tab = row(f, &["Alliance","Discovery"], 53,82)?;
     let next = row(f, &["Next","wave","of","Gold","Thief","arrives","in"], 64,91)?;
     if next <= tab || next - tab > f.height / 4 { return None; }
