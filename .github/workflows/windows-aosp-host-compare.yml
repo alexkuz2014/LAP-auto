@@ -1,0 +1,107 @@
+name: Disposable Windows official emulator differential
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/windows-hosted-acceleration-jan02']
+    paths: ['.github/workflows/windows-aosp-host-compare.yml']
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - name: Verify native toolchain and official x86_64 AOSP-only image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+          # Only runner's previously accepted licences. Do not assent to new terms.
+          $image='system-images;android-34;default;x86_64'
+          '' | & $manager "--sdk_root=$sdk" --install emulator platform-tools $image
+          if ($LASTEXITCODE -ne 0) { throw 'SDK installation did not complete' }
+          if (!(Test-Path -LiteralPath (Join-Path $sdk 'system-images/android-34/default/x86_64/system.img'))) { throw 'Official AOSP image missing' }
+          # Hosted SDK lives behind a reparse ancestor; LAP deliberately will not execute it.
+          # Make a fresh ordinary per-user test SDK from only the required official packages.
+          $oldSdk=$sdk
+          $sdk=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('lap-ordinary-sdk-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdk | Out-Null
+          $p=Get-Item -LiteralPath $sdk
+          while ($p) {if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Cannot form ordinary local SDK root'}; $p=$p.Parent}
+          foreach ($item in @('emulator','platform-tools','cmdline-tools/latest','system-images/android-34/default/x86_64')) {
+            $to=Join-Path $sdk $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $oldSdk $item) -Destination $to -Recurse
+          }
+          $env:ANDROID_HOME=$sdk;$env:ANDROID_SDK_ROOT=$sdk
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          "LAP_SDK_SOURCE=$oldSdk" >> $env:GITHUB_ENV
+          Write-Host 'Using ordinary local copies of official SDK packages. Production provenance rules remain in force.'
+          $lines=@(& (Join-Path $sdk 'emulator/emulator-check.exe') accel 2>$null)
+          if ($LASTEXITCODE -ne 0 -or ($lines -join "`n") -notmatch '(?ms)^accel:\s*\n0\s*\n.+?\naccel\s*$') { throw 'Official helper did not confirm acceleration; no real boot attempted.' }
+          $root=Join-Path $env:RUNNER_TEMP ('lap-aosp-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root,(Join-Path $root 'avd'),(Join-Path $root 'user') | Out-Null
+          $env:ANDROID_AVD_HOME=Join-Path $root 'avd'
+          $env:ANDROID_USER_HOME=Join-Path $root 'user'
+          "ANDROID_AVD_HOME=$env:ANDROID_AVD_HOME" >> $env:GITHUB_ENV
+          "ANDROID_USER_HOME=$env:ANDROID_USER_HOME" >> $env:GITHUB_ENV
+          'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Smoke --package $image --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.avd') --device pixel_2
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.ini'))) {throw 'Disposable AOSP AVD not registered'}
+          $names=@(& (Join-Path $sdk 'emulator/emulator.exe') -list-avds)
+          if ($LASTEXITCODE -ne 0 -or $names -notcontains 'LAP_Smoke') {throw 'Official launcher cannot list disposable AVD'}
+          Write-Host 'Official SDK, platform-tools package, disposable AOSP-only AVD and acceleration verified; guest boot not yet verified.'
+      - name: Observe only known public diagnostic terms (never publish raw emulator output)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sdk=$env:ANDROID_HOME
+          $exe=Join-Path $sdk 'emulator/emulator.exe'
+          $temp=$env:RUNNER_TEMP
+          $root=Join-Path $temp ('lap-classifier-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $allow=('whpx whv hypervisor hyper v hyper-v windows hypervisorplatform platform partition capabilities failed failure error fatal panic invalid parameter unsupported inaccessible denied unavailable not missing enabled disabled requires hardware acceleration accel vm vmx svm slat nesting nested virtualization cpu emulator x86 x86_64 kvm software emulation qemu qemu2 create initialize initialization setup internal vcpu RAM memory insufficient allocation allocate backend renderer graphics gpu vulkan opengl gles angle swiftshader host guest requested display frame qt qt.qpa.plugin plugin context screen window native libraries library dll found load loaded loading cannot could unable open read write drive directory avd system image config userdata data disk space already running shared lock locked permission permissiondenied access filesystem network address server grpc auth jwt token secure adb daemon boot complete completed booted framebuffer service process killed stopped exit exited code success operation supported version platform-tools sdk root broken folder path device acceleration device emulator accelerator hypervisor virtualization process incompatible driver dll process mandatory fatal startup options failed initializing cannot selected cpu hotplug snapshot quickboot launch instance requested initialization crash detect module setup partition released reset hypervisorplatform virtioopengles incompatible invalid readonly setup throw return current extension feature switch unhandled exception unknown assert WHvSetupPartition WHvCreatePartition WHvCreateVirtualProcessor HRESULT capacity space memory ram insufficient memory available failed system disk qt_platform_plugin').ToLowerInvariant().Split(' ') | Select-Object -Unique
+          $vocab=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach($word in $allow){[void]$vocab.Add($word)}
+          function Observe($name,$verbatim,$software) {
+            $discovery=Join-Path $root ($name+'-discovery')
+            New-Item -ItemType Directory -Path $discovery | Out-Null
+            $si=[Diagnostics.ProcessStartInfo]::new()
+            $si.FileName=$exe;$si.WorkingDirectory=(Split-Path -Parent $exe)
+            $si.UseShellExecute=$false;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true;$si.CreateNoWindow=$true
+            $si.Environment.Clear()
+            foreach($key in @('SYSTEMROOT','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PATHEXT','PATH','USERNAME','USERDOMAIN','COMSPEC','HOME','USER','LANG','TZ')) {
+              $v=[Environment]::GetEnvironmentVariable($key);if($v){$si.Environment[$key]=$v}
+            }
+            $si.Environment['ANDROID_HOME']=$sdk;$si.Environment['ANDROID_SDK_ROOT']=$sdk
+            $pre=if($verbatim){'\\?\'}else{''}
+            $si.Environment['ANDROID_AVD_HOME']=$pre+$env:ANDROID_AVD_HOME
+            $si.Environment['ANDROID_EMULATOR_DISCOVERY_DIR']=$pre+$discovery
+            foreach($arg in @('-avd','LAP_Smoke','-grpc-use-token','-grpc-use-jwt','-no-window')){[void]$si.ArgumentList.Add($arg)}
+            if($software){[void]$si.ArgumentList.Add('-gpu');[void]$si.ArgumentList.Add('software')}
+            $p=[Diagnostics.Process]::Start($si)
+            $o=$p.StandardOutput.ReadToEndAsync();$e=$p.StandardError.ReadToEndAsync()
+            $early=$p.WaitForExit(35000)
+            # Restrict cleanup to this one disposable per-user SDK; no user processes.
+            $prefix=$sdk.TrimEnd('\')+'\'
+            $owned=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','').StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and $_.Name -match '^(emulator|qemu-system-x86_64.*)\.exe$' })
+            $live=($owned.Count -gt 0)
+            foreach($child in $owned){$os=Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue;if($os){try{$os.Kill($true)}catch{}}}
+            if(!$p.HasExited){$p.Kill($true)};if(!$p.WaitForExit(5000)){throw 'bounded cleanup failed'}
+            if(!$o.Wait(5000) -or !$e.Wait(5000)){throw 'bounded output drain failed'}
+            $report=$o.Result+"`n"+$e.Result
+            Write-Host "CASE $name early=$early exit=$($p.ExitCode) owned_live_at_35s=$live"
+            $seen=[Collections.Generic.HashSet[string]]::new()
+            foreach($line in ($report -split '[\r\n]+')) {
+              if($line -notmatch '(?i)error|fatal|panic|fail|whpx|hypervisor|unsupported|cannot|could not|unable|invalid|not found|emulator:|graphics backend|no space|boot completed') {continue}
+              $mapped=@([regex]::Matches($line.ToLowerInvariant(),'[a-z][a-z0-9._-]*') | ForEach-Object {$_.Value} | Where-Object {$vocab.Contains($_)})
+              if($mapped.Count -eq 0){continue}
+              $safe=($mapped|Select-Object -First 22) -join ' '
+              if($seen.Count -lt 28 -and $seen.Add($safe)){Write-Host "Closed-vocabulary $($name): $safe"}
+            }
+            if($report -match '(?i)Not enough disk space'){ Write-Host 'Fixed diagnostic: AVD disk capacity' }
+          }
+          Observe 'exact-environment' $true $false
+          Observe 'normal-drive-paths' $false $false
+          Observe 'normal-software-graphics' $false $true
