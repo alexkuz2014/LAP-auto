@@ -21,7 +21,7 @@ const DEADLINE: Duration = Duration::from_secs(35);
 pub struct ResourceTools;
 impl BotExtension for ResourceTools {
     fn accepts(&self,name:&str)->bool{matches!(name,"/worldplan"|"/citydemo"|"/expedition")}
-    fn help(&self)->Option<&str>{Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — только локальный стенд. /worldplan — расчёт похода. /expedition caravan|covert|gather|thieves — стенд экспедиций без Android.")}
+    fn help(&self)->Option<&str>{Some("/citydemo all|workshops|grain|timber|herb|antitoxin|cloth|gearstone — только локальный стенд. /worldplan — расчёт похода. /expedition caravan|covert|gather|thieves — стенд без Android. covert compare — ручная сверка результата; covert rank — сравнение введённых карточек.")}
     fn handle(&self,owner:i64,command:&str)->Option<String>{
         if owner<=0 || command.len()>512{return None;}
         let (cmd,args)=command.split_ascii_whitespace().collect::<Vec<_>>().split_first().map(|(h,t)|(*h,t.to_vec()))?;
@@ -177,6 +177,7 @@ fn safe_label(finding: Option<Finding>) -> String {
         "Мировой сбор · карточка точки" => "Карточка ресурсной точки",
         "Чужие караваны: список" => "Список чужих караванов",
         "Карта королевства: добыча тайной операции" => "Карта добычи тайных операций",
+        "Тайная операция: фрагмент карточки добычи" => "Карточка предлагаемой добычи тайной операции (без результата)",
         "Охота на воров: экран поиска" => "Охота на воров: экран поиска",
         "Ежедневные задания" => "Ежедневные задания",
         "Ледниковая эпоха: железная руда в мастерских" => "Сезонные железные мастерские",
@@ -233,6 +234,12 @@ mod tests {
         assert!(tools.accepts("/expedition"));
         assert!(tools.handle(1,"/expedition thieves pending 3").unwrap().starts_with("Локальный стенд"));
         assert!(tools.handle(0,"/expedition caravan").is_none());
+        let comparison=tools.handle(1,"/expedition covert compare 244 243/243/17/allowed/other/5/1/fresh/new/ready 243/243/17/4/fresh/receipt:gearstone:20").unwrap();
+        assert!(comparison.starts_with("Сверка записей пользователя") && comparison.contains("Указанная добыча"));
+        let rank=tools.handle(1,"/expedition covert rank 244 gearstone 243/243/17/allowed/other/5/1/fresh/new/ready/gearstone:20").unwrap();
+        assert!(rank.starts_with("Сверка карточек") && rank.contains("операция #17"));
+        assert!(tools.handle(0,"/expedition covert compare").is_none());
+        assert!(!tools.handle(1,"/expedition covert compare PRIVATE").unwrap().contains("PRIVATE"));
         let s=tools.handle(1,"/citydemo all").unwrap();
         for r in ["Зерно","Древесина","Травы"]{assert!(s.contains(r));}
         assert!(tools.handle(1,"/worldplan herb 100 200 60 50 free idle").unwrap().contains("50"));
