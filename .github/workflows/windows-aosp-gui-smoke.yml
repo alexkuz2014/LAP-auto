@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['qa/windows-hosted-acceleration-jan02']
-    paths: ['.github/workflows/windows-aosp-gui-smoke.yml', 'qa/windows-hosted/native_app_probe.rs']
+    paths: ['.github/workflows/windows-aosp-gui-smoke.yml', 'qa/windows-hosted/ordinary_sdk_probe.rs']
 permissions: { contents: read }
 jobs:
   measured:
@@ -33,6 +33,23 @@ jobs:
           '' | & $manager "--sdk_root=$sdk" --install emulator platform-tools $image
           if ($LASTEXITCODE -ne 0) { throw 'SDK installation did not complete' }
           if (!(Test-Path -LiteralPath (Join-Path $sdk 'system-images/android-34/default/x86_64/system.img'))) { throw 'Official AOSP image missing' }
+          # Hosted SDK lives behind a reparse ancestor; LAP deliberately will not execute it.
+          # Make a fresh ordinary per-user test SDK from only the required official packages.
+          $oldSdk=$sdk
+          $sdk=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('lap-ordinary-sdk-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdk | Out-Null
+          $p=Get-Item -LiteralPath $sdk
+          while ($p) {if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Cannot form ordinary local SDK root'}; $p=$p.Parent}
+          foreach ($item in @('emulator','platform-tools','cmdline-tools/latest','system-images/android-34/default/x86_64')) {
+            $to=Join-Path $sdk $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $oldSdk $item) -Destination $to -Recurse
+          }
+          $env:ANDROID_HOME=$sdk;$env:ANDROID_SDK_ROOT=$sdk
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          "LAP_SDK_SOURCE=$oldSdk" >> $env:GITHUB_ENV
+          Write-Host 'Using ordinary local copies of official SDK packages. Production provenance rules remain in force.'
           $lines=@(& (Join-Path $sdk 'emulator/emulator-check.exe') accel 2>$null)
           if ($LASTEXITCODE -ne 0 -or ($lines -join "`n") -notmatch '(?ms)^accel:\s*\n0\s*\n.+?\naccel\s*$') { throw 'Official helper did not confirm acceleration; no real boot attempted.' }
           $root=Join-Path $env:RUNNER_TEMP ('lap-aosp-'+[Guid]::NewGuid().ToString('N'))
@@ -52,7 +69,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $src='stable/rust/crates/lap-windows/src'
-          Copy-Item -LiteralPath 'qa/windows-hosted/native_app_probe.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
+          Copy-Item -LiteralPath 'qa/windows-hosted/ordinary_sdk_probe.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
           Add-Content -Encoding utf8 -LiteralPath (Join-Path $src 'main.rs') -Value "`n#[cfg(all(test,windows))] mod lap_hosted_probe;"
           cd stable/rust
           rustup toolchain install 1.101.0 --profile minimal
@@ -69,6 +86,34 @@ jobs:
         shell: pwsh
         working-directory: stable/rust
         env: { LAP_SMOKE_MODE: headless }
+        run: cargo +1.101.0 test --locked -p lap-windows --bin lap-auto lap_hosted_probe::windows_hosted_real_app_launch -- --ignored --exact --nocapture
+      - name: Prepare exact production Play image only on the disposable runner
+        id: play
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sdk=$env:ANDROID_HOME
+          $source=$env:LAP_SDK_SOURCE
+          $package='system-images;android-35;google_apis_playstore;x86_64'
+          # Use existing official SDK licences only; never assent automatically.
+          '' | & (Join-Path $source 'cmdline-tools/latest/bin/sdkmanager.bat') "--sdk_root=$source" --install $package
+          if ($LASTEXITCODE -ne 0) {throw 'Exact production package unavailable under existing runner licences'}
+          $rel='system-images/android-35/google_apis_playstore/x86_64'
+          $dst=Join-Path $sdk $rel; New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+          Copy-Item -LiteralPath (Join-Path $source $rel) -Destination $dst -Recurse
+          $playRoot=Join-Path $env:RUNNER_TEMP ('lap-play-'+[Guid]::NewGuid().ToString('N'))
+          $env:ANDROID_AVD_HOME=Join-Path $playRoot 'avd';$env:ANDROID_USER_HOME=Join-Path $playRoot 'user'
+          New-Item -ItemType Directory -Force -Path $env:ANDROID_AVD_HOME,$env:ANDROID_USER_HOME | Out-Null
+          "ANDROID_AVD_HOME=$env:ANDROID_AVD_HOME" >> $env:GITHUB_ENV
+          "ANDROID_USER_HOME=$env:ANDROID_USER_HOME" >> $env:GITHUB_ENV
+          'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Smoke --package $package --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.avd') --device pixel_2
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Smoke.ini'))) {throw 'Play AVD missing'}
+      - name: Verify ordinary setup and observable owned Play emulator window (never enter account)
+        if: ${{ !cancelled() && steps.play.outcome == 'success' }}
+        shell: pwsh
+        working-directory: stable/rust
+        env: { LAP_SMOKE_MODE: visible, LAP_EXACT_PLAY_CI: '1' }
         run: cargo +1.101.0 test --locked -p lap-windows --bin lap-auto lap_hosted_probe::windows_hosted_real_app_launch -- --ignored --exact --nocapture
       - name: Check that the isolated SDK has no remaining test guest processes
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
