@@ -25,3 +25,15 @@ fn russian_overview_is_not_a_battle_outcome() {
     assert_eq!(result.scene,"Поиск вора: обзор события");
     assert_eq!((result.measurement,result.target),(None,None));
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires two public RU leader references and LAP_TEST_RU_DATA_DIR"]
+fn leader_map_and_group_report_are_not_solo_thief_panels() {
+    let provider=reader::provider("/usr/bin/tesseract".into(),std::env::var_os("LAP_TEST_RU_DATA_DIR").unwrap().into(),reader::Language::Russian).unwrap();
+    for var in ["LAP_TEST_LEADER_MAIL_PNG","LAP_TEST_LEADER_PANEL_PNG"] {
+        let path=std::env::var_os(var).expect("supply the public leader reference");
+        let result=reader::read_png_focused(std::path::Path::new(&path),&provider,Focus::Any).unwrap();
+        assert!(result.is_none_or(|r| r.target.is_none() && !matches!(r.scene, "Поиск вора: обзор события"|"Охота на воров: экран поиска")));
+    }
+}
