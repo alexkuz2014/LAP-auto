@@ -210,3 +210,72 @@ mod tests {
         }
     }
 }
+
+/// Recognizes the measured layout of a *world node detail card*, not a march.
+/// The original player screenshot is documented in docs/gameplay/auto-gather.md.
+/// A ratio, level, or timer in another panel is insufficient. No OCR free text
+/// is echoed, no resource balance is inferred and no action target is returned.
+pub fn inspect(f: &crate::Frame<'_>) -> Option<crate::Finding> {
+    if !f.valid() || f.width < 225 || f.height < f.width || f.height > 3*f.width ||
+        f.words.iter().any(|w| w.confidence >= 60. && matches!(w.text.to_ascii_lowercase().as_str(),
+            "purchase"|"checkout"|"login"|"buy"|"password"|"confirm"|"depart")) { return None; }
+    let fraction = |s: &str| {
+        let Some((a,b))=s.split_once('/') else {return false;};
+        let num=|n:&str| n.len()>=3 && n.len()<=10 && n.bytes().all(|c| c.is_ascii_digit());
+        num(a) && num(b) && a.parse::<u64>().unwrap_or(u64::MAX)<=b.parse::<u64>().unwrap_or(0)
+            && b.parse::<u64>().unwrap_or(0)>0
+    };
+    let mut hits=0;
+    for lv in f.words.iter().filter(|w| w.confidence >= 68. && w.text.to_ascii_lowercase().strip_prefix("lv.").is_some_and(|s| {
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|n|(1..=10).contains(&n))
+    })) {
+        let (lx,ly)=(lv.x+lv.w/2, lv.y+lv.h/2);
+        for bar in f.words.iter().filter(|w| w.confidence >= 59. && fraction(&w.text)) {
+            let (qx,qy)=(bar.x+bar.w/2,bar.y+bar.h/2);
+            let d=qy.saturating_sub(ly);
+            if !(f.width*65/1000..=f.width*16/100).contains(&d) ||
+                !(d..=4*d).contains(&qx.saturating_sub(lx)) {continue;}
+            let col=|x,y| f.pixel(x,y).unwrap_or([0;3]);
+            let (bx,by)=(lx+3*d/4,qy+32*d/10);
+            if bx>=f.width || by>=f.height {continue;}
+            let mut green=0; let mut pale=0; let mut blue=0; let mut white=0;
+            for k in 0..10 {
+                // Pixel samples on the filled portion left of the printed ratio.
+                let [r,g,b]=col(bar.x.saturating_sub((k+1)*d/8),qy);
+                if g>110 && g>r.saturating_add(38) && g>b.saturating_add(35){green+=1;}
+                // Blank margin below the reserve strip, inside the node card.
+                let [r,g,b]=col(lx+(k+1)*d/8,qy+d*3/4);
+                if r>130 && g>=r && b>=g && b-r<80 {pale+=1;}
+            }
+            // Blue circular hammer glyph below the card, with pale internal strokes.
+            for iy in -5..=5 {for ix in -5..=5 {
+                let x=(bx as i32+ix*d as i32/12).max(0) as u32;
+                let y=(by as i32+iy*d as i32/12).max(0) as u32;
+                let [r,g,b]=col(x,y);
+                if b>120 && g>r.saturating_add(35) && b>g.saturating_add(35) {blue+=1;}
+                if r>168 && g>=r && b>=g && b-r<75 {white+=1;}
+            }}
+            if green>=5 && pale>=4 && blue>=16 && white>=3 {hits+=1;}
+        }
+    }
+    (hits==1).then_some(crate::Finding{scene:"Мировой сбор · карточка точки",
+        detail:"Видна карточка точки с уровнем и полосой остатка. Это не доказательство отправки, окончания сбора, возвращения отряда или начисления ресурсов.", target:None,measurement:None})
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+    use crate::{Frame, Word};
+    #[test]
+    fn level_and_capacity_are_not_sufficient_evidence() {
+        let w = 400;
+        let h = 620;
+        let px = vec![255; w*h*4];
+        let words = [
+            Word {text: "Lv.10".into(), x:155, y:200, w:42, h:12,confidence:95.},
+            Word {text: "2160000/2160000".into(), x:220, y:249, w:105, h:12,confidence:96.},
+        ];
+        let f=Frame {width:w as u32,height:h as u32,rgba:&px,words:&words};
+        assert!(inspect(&f).is_none());
+    }
+}
