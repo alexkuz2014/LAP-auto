@@ -1,0 +1,95 @@
+name: Publish verified 7812bb4 preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-7812bb4']
+    paths: ['.github/workflows/publish-preview-7812bb4.yml']
+permissions: {}
+concurrency:
+  group: lap-release-7812bb4
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-7812bb4'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: '7812bb493a4552f145af110d608f29e4fb1cd96a'
+      SOURCE_RUN: '53147261506'
+      RELEASE_TAG: 'v0.2.0-preview.20270101.7812bb4'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18404333749 lap-auto-rust-windows-x64 66afc9247e15317b9e1461d4d1ddb8707e2ed7b73df076dac65e9afa7b417c3e 12139184 LAP-auto-Windows-x64-7812bb4.zip
+          fetch_archive 18404951572 lap-auto-rust-linux-x64 723d47338892f4a45690f3ec53542d2caf1b2d95ef6278b2a288422b7c95b75c 4074337 LAP-auto-Linux-x64-7812bb4.zip
+          fetch_archive 18405290860 lap-auto-rust-linux-arm64 691903cc6a2f6a8de52731326b1181bcec4413e399e32d2d0355b45f0c4c9053 4027327 LAP-auto-Linux-arm64-7812bb4.zip
+          sha256sum LAP-auto-Linux-arm64-7812bb4.zip LAP-auto-Linux-x64-7812bb4.zip LAP-auto-Windows-x64-7812bb4.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          ## Предварительная сборка LAP-auto / 1 января 2027
+
+          Исходный коммит: [7812bb493a4552f145af110d608f29e4fb1cd96a](https://github.com/alexkuz2014/LAP-auto/commit/7812bb493a4552f145af110d608f29e4fb1cd96a). Архивы — точные ZIP из [успешной нативной сборки](https://github.com/alexkuz2014/LAP-auto/actions/runs/53147261506), без пересборки.
+
+          ### Что в обновлении
+
+          - Компактный интерфейс Windows: Экран → Локальные инструменты → Экспедиции · стенд, четыре плитки, ручная сверка результата тайной операции, отдельное распознавание экрана.
+          - Проверки чужого королевства, допустимой группы, свежести наблюдений, лимитов, квитанции и приоритетов ресурсов; автономные стенды караванов, сбора и охоты.
+          - Linux: `--planner-only` для локальных расчётов и Telegram-планировщика без Android, SDK, AVD и KVM. `--planner-only --check-config` проверяет синтаксис офлайн.
+          - Нативные пакеты Windows x64, Linux x64 и ARM64 прошли CI и повторный запуск извлечённых бинарников; Windows включает EN/RU OCR. Проверено соответствие исходному коммиту. Групповая маршрутизация Telegram прошла тесты с фиктивными устройствами, но **не включена в обычный ZIP**.
+
+          ### Перед запуском
+
+          - На Windows скачайте и **распакуйте весь ZIP в отдельную папку**, запустите `lap-auto.exe`. Сохраняйте папку OCR рядом. При замене версии уже установленный SDK и AVD переустанавливать не надо; важные данные локального плана сначала перенесите вручную по инструкции.
+          - На Linux выберите правильную архитектуру, распакуйте ZIP и при необходимости выполните `chmod u+x lap-auto-linux lap-multi-check`. Для планировщика Android не требуется. Для реального Android нужен совместимый официальный SDK и принятые пользователем лицензии.
+          - `SHA256SUMS` в разделе загрузок относится ко всему ZIP каждого релизного файла. Внутри каждого ZIP есть отдельный манифест файлов. Они обнаруживают повреждения, не являются цифровой подписью.
+
+          ### Ограничения
+
+          Это **предварительная**, а не подтверждённая production-версия. Реальные автоматические нападения/фарм на игровом аккаунте не включены, прохождение входа Google не подтверждено. Разрешения группового Telegram для нескольких настоящих AVD пока экспериментальные. Реальный тест Linux x64 показал KVM, официальный AOSP и приватное обнаружение, но не готовность гостевой ОС: локальный gRPC-сокет не стал доступен; дочерний процесс остановлен.
+
+          Инструкции: [запуск и лицензии SDK](https://github.com/alexkuz2014/LAP-auto/blob/7812bb493a4552f145af110d608f29e4fb1cd96a/docs/RUST-RUNTIME.md), [экспедиции](https://github.com/alexkuz2014/LAP-auto/blob/7812bb493a4552f145af110d608f29e4fb1cd96a/docs/gameplay/expeditions.md), [перенос профиля](https://github.com/alexkuz2014/LAP-auto/blob/7812bb493a4552f145af110d608f29e4fb1cd96a/docs/PLAN-TRANSFER.md), [условия издателя 37GAMES](https://gpassport.37games.com/center/servicePrivacy/service).
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — 7812bb4" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-7812bb4.zip LAP-auto-Linux-x64-7812bb4.zip LAP-auto-Linux-arm64-7812bb4.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-7812bb4.zip","LAP-auto-Linux-x64-7812bb4.zip","LAP-auto-Windows-x64-7812bb4.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-7812bb4.zip" and .size == 12139184) and any(.assets[]; .name == "LAP-auto-Linux-x64-7812bb4.zip" and .size == 4074337) and any(.assets[]; .name == "LAP-auto-Linux-arm64-7812bb4.zip" and .size == 4027327)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-7812bb4.zip LAP-auto-Linux-x64-7812bb4.zip LAP-auto-Linux-arm64-7812bb4.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
