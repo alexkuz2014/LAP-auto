@@ -13,3 +13,15 @@ fn event_next_wave_is_not_a_battle_outcome() {
     assert_eq!(result.scene,"Охота на воров: экран поиска");
     assert_eq!((result.measurement,result.target),(None,None));
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires LAP_TEST_THIEF_RU_PNG and LAP_TEST_RU_DATA_DIR"]
+fn russian_overview_is_not_a_battle_outcome() {
+    let path=std::env::var_os("LAP_TEST_THIEF_RU_PNG").expect("public RU Thief Hunt reference");
+    let provider=reader::provider("/usr/bin/tesseract".into(),std::env::var_os("LAP_TEST_RU_DATA_DIR").unwrap().into(),reader::Language::Russian).unwrap();
+    let result=reader::read_png_focused(std::path::Path::new(&path),&provider,Focus::Any)
+        .unwrap().expect("public RU event reference");
+    assert_eq!(result.scene,"Поиск вора: обзор события");
+    assert_eq!((result.measurement,result.target),(None,None));
+}
