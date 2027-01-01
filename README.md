@@ -4,9 +4,9 @@
 
 ## Готовые загрузки
 
-[Предварительный релиз 0.2.0 Preview · 7812bb4](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.7812bb4) — Windows x64, Linux x64 и ARM64, включая отдельный файл контрольных сумм `SHA256SUMS`. Архивы опубликованы без пересборки и соответствуют [проверенному исходному коммиту 7812bb4](https://github.com/alexkuz2014/LAP-auto/commit/7812bb493a4552f145af110d608f29e4fb1cd96a). Ищите следующие опубликованные сборки на странице [GitHub Releases](https://github.com/alexkuz2014/LAP-auto/releases).
+[Предварительный релиз 0.2.0 Preview · b2d99eb (Windows hotfix)](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.b2d99eb) — Windows x64, Linux x64 и ARM64, включая контрольные суммы целых ZIP `SHA256SUMS`. Архивы опубликованы без пересборки и соответствуют [проверенному исходному коммиту b2d99eb](https://github.com/alexkuz2014/LAP-auto/commit/b2d99eb1e275f2793805d19ae7a84022934fb657). Ранее опубликованный [7812bb4](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.7812bb4) сохранён. Другие сборки на странице [GitHub Releases](https://github.com/alexkuz2014/LAP-auto/releases).
 
-Известная проблема: на одном Windows-хосте безоконный запуск Android завершился преждевременно с кодом 1 после проверки ускорения. Причина ещё не установлена; эта сборка не является production-релизом.
+Новая версия упрощает главную и исправляет воспроизведённый дефект состава SDK без переустановки существующего AVD. Причина конкретного выхода 1 на пользовательском Windows-хосте пока не доказана; реальный запуск и вход Google требуют проверки. Это предварительная сборка.
 
 ## Быстрый старт на Windows
 
