@@ -24,7 +24,7 @@ use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
-use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleProcessStatus};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleProcessStatus, StartupDiagnostic, StartupOutput};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
 use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
@@ -198,7 +198,7 @@ enum Event {
     LaunchCheckFailed(u64, String, Detail),
     StartupFeedback(u64, Incident, String),
     Status(String),
-    VisibleStatus(u64, Option<VisibleProcessStatus>),
+    VisibleStatus(u64, Option<VisibleProcessStatus>, Option<StartupDiagnostic>),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
@@ -209,9 +209,9 @@ enum Event {
     LocalResult { text:String, tracker_enabled:bool, persistent:bool },
 }
 
-fn visible_detail(observation: Option<VisibleProcessStatus>) -> Detail {
+fn visible_detail(observation: Option<VisibleProcessStatus>,diagnostic:Option<StartupDiagnostic>) -> Detail {
     let (class, code) = match observation {
-        Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (DevClass::ExitObserved, launcher_exit_code),
+        Some(VisibleProcessStatus::Exited { launcher_exit_code }) => (diagnostic.filter(|d|d.has_reason()).map_or(DevClass::ExitObserved,|d|support_class(d.code())), launcher_exit_code),
         Some(VisibleProcessStatus::NotRunning) => (DevClass::NoOwnedProcess, None),
         Some(VisibleProcessStatus::Running) => (DevClass::ProcessLive, None),
         None => (DevClass::Unavailable, None),
@@ -249,11 +249,20 @@ fn support_class(code: &str) -> DevClass {
         "emu_disk_space" => DevClass::ResourceLimit,
         "emu_acceleration" => DevClass::AccelUnavailable,
         "emu_graphics" => DevClass::Graphics,
-        "emu_dependency" | "emu_unsupported_option" | "emu_preflight" => DevClass::SdkInvalid,
+        "emu_dependency" | "emu_sdk_root" | "emu_unsupported_option" | "emu_preflight" => DevClass::SdkInvalid,
         "emu_spawn" => DevClass::Spawn, "emu_private_discovery" => DevClass::PrivateChannel,
         "emu_auth" => DevClass::AuthUnavailable, "emu_process_exit" => DevClass::ExitedEarly,
         _ => DevClass::Unknown,
     }
+}
+fn report_startup_output(log:&SharedDev,diagnostic:Option<StartupDiagnostic>){
+    let Some(d)=diagnostic else{return;};
+    let class=match d.output_state(){
+        StartupOutput::Unavailable=>DevClass::Unavailable,StartupOutput::Empty=>DevClass::OutputEmpty,
+        StartupOutput::Unclassified=>DevClass::OutputUnclassified,StartupOutput::Limited=>DevClass::OutputLimited,
+        StartupOutput::Incomplete=>DevClass::OutputIncomplete,StartupOutput::Classified=>DevClass::OutputClassified,
+    };
+    report(log,DevEvent::StartupOutput,class,None);
 }
 fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev) {
     let mut runtime: Option<RuntimeInfo> = None;
@@ -327,6 +336,13 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                                 avd_name: settings.avd.clone(),
                                 avd_root: settings.avd_root.clone(),
                             };
+                            report(&dev,DevEvent::SdkPrerequisite,DevClass::Started,None);
+                            if let Err(error)=lap_provision::check_runtime_sdk_dependency(&candidate){
+                                let detail=Detail(DevEvent::SdkPrerequisite,DevClass::SdkInvalid,None);
+                                report(&dev,detail.0,detail.1,detail.2);
+                                let _=tx.send(Event::LaunchCheckFailed(attempt,error.to_string(),detail));continue;
+                            }
+                            report(&dev,DevEvent::SdkPrerequisite,DevClass::Succeeded,None);
                             report(&dev, DevEvent::AccelerationCheck, DevClass::Started, None);
                             if let Err(error) = lap_provision::check_runtime_acceleration(&candidate, &cancel) {
                                 let detail=Detail(DevEvent::AccelerationCheck,if cancel.load(Ordering::Acquire) { DevClass::Cancelled } else { DevClass::Failed },None);
@@ -357,6 +373,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                                 |d| format!("{} [{}]",d.message(),d.code()));
                             let detail=Detail(DevEvent::LaunchFinished,diagnostic.map_or(DevClass::Unknown,|d|support_class(d.code())),diagnostic.and_then(|d|d.exit_code()));
                             report(&dev,detail.0,detail.1,detail.2);
+                            report_startup_output(&dev,diagnostic);
                             if ctl.stop().is_err() {
                                 runtime = Some(RuntimeInfo { control: ctl, settings, ready: false });
                             }
@@ -381,7 +398,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
             }
             Work::VisibleStatus(epoch) => {
                 let Ok(_guard) = privacy.gate.lock() else {
-                    let _ = tx.send(Event::VisibleStatus(epoch, None));
+                    let _ = tx.send(Event::VisibleStatus(epoch, None, None));
                     continue;
                 };
                 if privacy.epoch() != epoch || privacy.mode() != LOGIN { continue; }
@@ -390,12 +407,14 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                     None => Some(VisibleProcessStatus::NotRunning),
                     Some(_) => None,
                 };
-                let detail=visible_detail(observation);
+                let diagnostic=if matches!(observation,Some(VisibleProcessStatus::Exited{..})){runtime.as_ref().and_then(|r|r.control.startup_diagnostic())}else{None};
+                let detail=visible_detail(observation,diagnostic);
                 report(&dev,detail.0,detail.1,detail.2);
+                report_startup_output(&dev,diagnostic);
                 if matches!(observation, Some(VisibleProcessStatus::Exited { .. } | VisibleProcessStatus::NotRunning)) {
                     runtime = None;
                 }
-                let _ = tx.send(Event::VisibleStatus(epoch, observation));
+                let _ = tx.send(Event::VisibleStatus(epoch, observation, diagnostic));
             }
             Work::Status => {
                 let status = match privacy.gate.lock() {
@@ -892,7 +911,8 @@ impl LapApp {
                             if let Some(runtime) = plan.existing_runtime { self.accept_provisioned_runtime(runtime); }
                             else {
                                 self.setup = SetupState::NeedInstall;
-                                self.setup_message = if self.java_found { "Готовый AVD не найден. Можно подготовить управляемую среду Android." }
+                                self.setup_message = if plan.managed_platform_tools_missing { "Существующий AVD найден; в управляемом SDK не хватает обязательного пакета Platform-Tools. Подготовьте SDK после подтверждения лицензии. Установщик сохранит существующий образ и данные AVD; команды ADB не используются." }
+                                    else if self.java_found { "Готовый AVD не найден. Можно подготовить управляемую среду Android." }
                                     else { "Готовый AVD и Java 17+ не найдены. Установщик подготовит приложение с официальным Corretto OpenJDK 17 локально при необходимости." }.into();
                             }
                         }
@@ -951,10 +971,10 @@ impl LapApp {
                         }
                     }
                 }
-                Event::VisibleStatus(epoch, observed) => {
+                Event::VisibleStatus(epoch, observed, diagnostic) => {
                     // A late reply must not erase a replacement session or private inputs.
                     if self.privacy.epoch() != epoch || self.privacy.mode() != LOGIN { continue; }
-                    self.detail = Some(visible_detail(observed));
+                    self.detail = Some(visible_detail(observed,diagnostic));
                     match observed {
                         Some(VisibleProcessStatus::Running) => {
                             self.status = "Процесс Android работает. Появление окна, загрузка Android и вход в Google не проверены.".into();
@@ -970,7 +990,8 @@ impl LapApp {
                             self.status = if let VisibleProcessStatus::Exited { launcher_exit_code } = result {
                                 self.incident = Incident::VisibleSessionEnded;
                                 let code = launcher_exit_code.map(|n|format!(" Код процесса запуска: {n}.")).unwrap_or_default();
-                                format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена. Если вы закрыли окно после входа, нажмите «Запустить Android». Если оно исчезло само, откройте «Папка журналов».")
+                                if let Some(d)=diagnostic.filter(|d|d.has_reason()) {format!("Видимый сеанс Android завершился после запуска.{code} {} [{}]",d.message(),d.code())}
+                                else {format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена. Если вы закрыли окно после входа, нажмите «Запустить Android». Если оно исчезло само, откройте «Папка журналов».")}
                             } else { "Управляемого процесса Android сейчас нет. Можно выбрать режим запуска снова.".into() };
                         }
                     }
@@ -1558,6 +1579,9 @@ fn main() -> std::process::ExitCode {
             let result=lap_field_guide::reader::default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs(std::path::Path::new(before),std::path::Path::new(after),&p));
             return match result{Ok(report)=>{println!("{}",report.message);std::process::ExitCode::SUCCESS},Err(reason)=>{eprintln!("{reason}");std::process::ExitCode::FAILURE}};
         }
+        [arg] if arg == "--check-sdk-repair" => {
+            return if lap_provision::sdk_repair_smoke(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
+        }
         [arg] if arg == "--check-diagnostics" => {
             return if dev_log::check_fixture() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE };
         }
@@ -1676,14 +1700,14 @@ mod tests {
         assert!(text_at(&portrait_frame(&mut app, &ctx, 414., vec![]), LOGIN_DONE).is_some());
         click_label(&mut app, &ctx, 414., "Проверить состояние Android");
         assert!(matches!(calls.try_recv().unwrap(), Work::VisibleStatus(e) if e == epoch));
-        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Running))).unwrap();
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Running), None)).unwrap();
         app.drain_events(&ctx);
         assert!(app.status.contains("не проверены") && app.runtime.is_some());
         let next = app.privacy.set(LOGIN);
-        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.tx.send(Event::VisibleStatus(epoch, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}), None)).unwrap();
         app.drain_events(&ctx);
         assert!(app.runtime.is_some());
-        app.tx.send(Event::VisibleStatus(next, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}))).unwrap();
+        app.tx.send(Event::VisibleStatus(next, Some(VisibleProcessStatus::Exited {launcher_exit_code: Some(23)}), None)).unwrap();
         app.drain_events(&ctx);
         assert!(app.runtime.is_none() && app.privacy.mode() == IDLE && app.setup_open);
         assert!(app.status.contains("23") && app.status.contains("Причина не определена"));
@@ -1740,6 +1764,17 @@ mod tests {
         app.drain_events(&ctx);
         assert_eq!((app.detail,app.incident),(None,Incident::NoIncident));
         assert!(!app.incident.summary(app.detail).contains("exit="));
+    }
+
+    #[test]
+    fn setup_detected_intact_avd_with_missing_platform_tools_enters_repair() {
+        let mut app=LapApp::new();app.busy=true;
+        app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
+            managed_platform_tools_missing:true,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
+        app.drain_events(&egui::Context::default());
+        assert!(app.setup==SetupState::NeedInstall);assert!(!app.busy);assert!(app.runtime.is_none());
+        assert!(app.setup_message.contains("Platform-Tools"));assert!(app.setup_message.contains("сохранит"));
+        assert_eq!(support_class("emu_sdk_root"),DevClass::SdkInvalid);
     }
 
     #[test]

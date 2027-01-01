@@ -30,7 +30,7 @@ use tonic::{Code, Request, Status};
 
 mod registry_binding;
 mod launch_diagnostic;
-pub use launch_diagnostic::StartupDiagnostic;
+pub use launch_diagnostic::{StartupDiagnostic,StartupOutput};
 use launch_diagnostic::Stage;
 #[cfg(windows)]
 mod windows_owned;
@@ -417,6 +417,35 @@ const STRICT_ENV: &[&str] = &["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFIL
 fn strict_env_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| STRICT_ENV.contains(&name.to_ascii_uppercase().as_str()))
 }
+// AOSP ConfigDirs checks ANDROID_HOME/SDK_ROOT before the launcher's
+// directory. Pin the verified selected Windows SDK, never a stale external
+// Android Studio environment. Do not change the host or AVD.
+#[cfg(windows)]
+fn pin_selected_windows_sdk(command:&mut Command,executable:&Path)->Result<(),ControlError>{
+    let Some(package)=executable.parent().filter(|p|p.file_name().is_some_and(|n|n.eq_ignore_ascii_case("emulator"))) else {return Ok(());};
+    if !executable.file_name().is_some_and(|n|n.eq_ignore_ascii_case("emulator.exe")){return Ok(());}
+    let root=package.parent().ok_or_else(||err("Selected Android SDK root is unavailable."))?;
+    if !ordinary_metadata(root).is_some_and(|m|m.is_dir()) || !ordinary_metadata(&root.join("platform-tools")).is_some_and(|m|m.is_dir()) || !ordinary_metadata(&root.join("platform-tools/source.properties")).is_some_and(|m|m.is_file()) {
+        return Err(err("Selected official Windows SDK lacks the required Platform-Tools package. Repair SDK prerequisites without recreating the AVD."));
+    }
+    use std::os::windows::ffi::{OsStrExt,OsStringExt};
+    use std::path::{Component,Prefix};
+    // For ordinary local drive paths, only strip the Win32 verbatim prefix
+    // after proving that the short DOS spelling resolves to the same root.
+    let normal=if matches!(root.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::VerbatimDisk(_))) {
+        let units:Vec<_>=root.as_os_str().encode_wide().collect();
+        let prefix:Vec<_>=OsStr::new("\\\\?\\").encode_wide().collect();
+        if units.starts_with(&prefix) && units.len()<248 {
+            let normal=PathBuf::from(std::ffi::OsString::from_wide(&units[prefix.len()..]));
+            (fs::canonicalize(&normal).ok().as_deref()==Some(root)).then_some(normal)
+        }else{None}
+    }else{None};
+    let selected=normal.as_deref().unwrap_or(root);
+    let stale:Vec<_>=command.get_envs().filter(|(k,_)|k.eq_ignore_ascii_case("ANDROID_HOME")||k.eq_ignore_ascii_case("ANDROID_SDK_ROOT")).map(|(k,_)|k.to_owned()).collect();
+    for key in stale {command.env_remove(key);}
+    command.env("ANDROID_HOME",selected).env("ANDROID_SDK_ROOT",selected);
+    Ok(())
+}
 fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path, parent: Option<&Path>) -> Result<(), ControlError> {
     command.env_clear();
     for (key,value) in std::env::vars_os() {
@@ -426,6 +455,8 @@ fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path
             && !(parent.is_some() && ["ANDROID_AVD_HOME","ANDROID_USER_HOME","ANDROID_EMULATOR_HOME","ANDROID_SDK_HOME"].iter().any(|name|key.eq_ignore_ascii_case(name))) { command.env(key,value); }
     }
     if let Some(parent)=parent { command.env("ANDROID_AVD_HOME",parent); }
+    #[cfg(windows)]
+    pin_selected_windows_sdk(command,executable)?;
     command.env("ANDROID_EMULATOR_DISCOVERY_DIR",discovery);
     command.current_dir(executable.parent().ok_or_else(|| err("SDK executable has no directory."))?);
     Ok(())
@@ -794,6 +825,12 @@ impl ManagedEmulator {
         if !owned.visible_only { return Err(err("Not a visible-only local session.")); }
         if !owned.has_exited()? { return Ok(VisibleProcessStatus::Running); }
         let launcher_exit_code = owned.child.launcher_exit_code();
+        // Process liveness after the short grace does not imply guest boot.
+        // On nonzero exit retain only the observed owned typed diagnostic.
+        if launcher_exit_code.is_some_and(|code|code!=0) {
+            let diagnostic=owned.child.startup_diagnostic(Stage::ProcessExit);
+            if let Ok(mut last)=self.last_startup.lock(){*last=Some(diagnostic);}
+        }
         *state = None;
         Ok(VisibleProcessStatus::Exited { launcher_exit_code })
     }
@@ -875,9 +912,11 @@ impl ManagedEmulator {
             owned.session = None;
             let _ = owned.close();
             if owned.exited { *state = None; }
-        } else {
+        } else if !owned.visible_only {
             owned.child.stop_classifying();
         }
+        // Visible process grace is not boot. Keep the bounded startup
+        // classifier active until its own byte/time limits; never store text.
         result
     }
     fn await_startup(&self, owned:&mut Owned, root:&Path, phase:&mut Stage, timeout:Duration, visible_grace:Duration) -> Result<(),ControlError> {
@@ -1042,7 +1081,11 @@ mod tests {
         let Some(root)=std::env::var_os("ANDROID_EMULATOR_DISCOVERY_DIR").map(PathBuf::from).filter(|p|p.join("lap-live-fixture.marker").is_file()) else{return};
         let deadline=Instant::now()+Duration::from_secs(8);
         while Instant::now()<deadline && !root.join("lap-live-fixture.closed").is_file() {
-            if root.join("lap-live-fixture.nonzero").is_file() { std::process::exit(23); }
+            if root.join("lap-live-fixture.nonzero").is_file() {
+                use std::io::Write;
+                eprintln!("PANIC: Broken AVD system path. Check your ANDROID_SDK_ROOT value [FAKE_PRIVATE_PATH]!");
+                std::io::stderr().flush().unwrap();std::process::exit(23);
+            }
             thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1051,7 +1094,7 @@ mod tests {
         let discovery=private_discovery().unwrap();
         fs::write(discovery.path().join("lap-live-fixture.marker"),b"fixture only").unwrap();
         let mut command=Command::new(std::env::current_exe().unwrap());
-        command.args(["--ignored","--exact","tests::private_live_process_fixture"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.args(["--ignored","--exact","tests::private_live_process_fixture","--nocapture"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // Match production: Windows canonicalization uses a verbatim path prefix.
         let root=fs::canonicalize(discovery.path()).unwrap();
         strict_environment(&mut command,&std::env::current_exe().unwrap(),&root,None).unwrap();
@@ -1113,6 +1156,12 @@ mod tests {
                 }
             }
             assert_eq!(service.visible_process_status().unwrap(), VisibleProcessStatus::NotRunning);
+            if code==0{assert!(service.startup_diagnostic().is_none());}
+            #[cfg(windows)]
+            if code!=0{
+                let diag=service.startup_diagnostic().unwrap();assert_eq!(diag.code(),"emu_sdk_root");
+                assert_eq!(diag.output_state(),StartupOutput::Classified);assert!(!format!("{diag:?} {}",diag.message()).contains("FAKE_PRIVATE_PATH"));
+            }
         }
         assert!(ManagedEmulator::new(config()).unwrap().visible_process_status().is_err());
     }
@@ -1308,3 +1357,21 @@ mod tests {
 
 #[cfg(test)]
 mod rpc_tests;
+
+#[cfg(all(test,windows))]
+#[test]
+fn selected_windows_sdk_root_overrides_stale_environment_child_only(){
+    let temp=tempfile::tempdir().unwrap();let sdk=temp.path().join("SDK with spaces");
+    fs::create_dir_all(sdk.join("emulator")).unwrap();
+    let exe=sdk.join("emulator/emulator.exe");fs::write(&exe,b"fixture only").unwrap();
+    let exe=fs::canonicalize(exe).unwrap();
+    let mut command=Command::new(&exe);command.env_clear().env("ANDROID_HOME","stale").env("ANDROID_SDK_ROOT","stale");
+    assert!(pin_selected_windows_sdk(&mut command,&exe).is_err());
+    fs::create_dir(sdk.join("platform-tools")).unwrap();
+    fs::write(sdk.join("platform-tools/source.properties"),b"Pkg.Revision=37.0.1\n").unwrap();
+    pin_selected_windows_sdk(&mut command,&exe).unwrap();
+    for key in ["ANDROID_HOME","ANDROID_SDK_ROOT"]{
+        let value=command.get_envs().find(|(k,_)|*k==key).and_then(|(_,v)|v).unwrap();
+        assert_eq!(fs::canonicalize(value).unwrap(),fs::canonicalize(&sdk).unwrap());
+    }
+}

@@ -21,13 +21,14 @@ macro_rules! log_labels {
 log_labels! { DevEvent {
     AppStart, SetupDetect, Provision, AccelerationCheck, LaunchRequested,
     LaunchFinished, StopRequested, StopFinished, WorkerExit, AppExit,
-    ConsoleSuppression, VisibleStatus,
+    ConsoleSuppression, VisibleStatus, SdkPrerequisite, StartupOutput,
 } }
 log_labels! { DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
     Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
     AccelUnavailable, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
     ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
+    OutputClassified, OutputEmpty, OutputUnclassified, OutputLimited, OutputIncomplete,
 } }
 
 const HEADER: &[u8] = b"LAP-auto developer diagnostics v1\n";

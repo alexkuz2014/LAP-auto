@@ -38,6 +38,7 @@ enum Reason {
     Graphics,
     UnsupportedOption,
     Dependency,
+    SdkRoot,
 }
 impl Reason {
     fn from_byte(v: u8) -> Option<Self> {
@@ -50,6 +51,7 @@ impl Reason {
             6 => Self::Graphics,
             7 => Self::UnsupportedOption,
             8 => Self::Dependency,
+            9 => Self::SdkRoot,
             _ => return None,
         })
     }
@@ -63,6 +65,7 @@ impl Reason {
             Self::Graphics => "emu_graphics",
             Self::UnsupportedOption => "emu_unsupported_option",
             Self::Dependency => "emu_dependency",
+            Self::SdkRoot => "emu_sdk_root",
         }
     }
     fn message(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Reason {
         Self::Image=>"Android Emulator не нашёл нужные файлы системного образа. Проверьте пакет образа в SDK Manager, не удаляя AVD.",
         Self::Graphics=>"Android Emulator сообщил о сбое графики или Qt. Проверьте драйвер видеокарты и пакет Android Emulator.",
         Self::UnsupportedOption=>"Android Emulator не поддерживает один из параметров запуска. Обновите официальный пакет; защищённый режим не отключён.",
+        Self::SdkRoot=>"Android Emulator не смог найти системный образ по выбранному SDK. Проверьте SDK и обязательный Platform-Tools; не удаляйте AVD.",
         Self::Dependency=>"Android Emulator завершился из-за отсутствующей или недоступной зависимости (код Windows). Проверьте официальный SDK и системные компоненты.",
     }
     }
@@ -82,10 +86,14 @@ impl Reason {
 /// Stable support code, operation stage and numeric **launcher** exit code;
 /// no path, account, process ID, AVD name, credential or free-form tool output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupOutput { Unavailable, Empty, Unclassified, Limited, Incomplete, Classified }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartupDiagnostic {
     stage: Stage,
     reason: Option<Reason>,
     exit: Option<i32>,
+    output: StartupOutput,
 }
 impl StartupDiagnostic {
     pub fn stage(self) -> &'static str {
@@ -111,6 +119,8 @@ impl StartupDiagnostic {
         Stage::VisibleStartup=>"Не удалось подтвердить принадлежащий приложению процесс видимого Android.",
     })
     }
+    pub fn output_state(self)->StartupOutput{self.output}
+    pub fn has_reason(self)->bool{self.reason.is_some()}
     pub fn exit_code(self) -> Option<i32> {
         self.exit
     }
@@ -130,6 +140,7 @@ impl StartupDiagnostic {
             stage,
             reason,
             exit,
+            output: output.map_or(StartupOutput::Unavailable,Capture::output_state),
         }
     }
 }
@@ -139,10 +150,11 @@ impl StartupDiagnostic {
 // contain private data: no allocation proportional to lines or stream length.
 const MAX_LINE: usize = 2048;
 const MAX_CLASSIFY: usize = 512 * 1024;
+const CLASSIFY_WINDOW:Duration=Duration::from_secs(30);
 fn classify(line: &[u8]) -> Option<Reason> {
     let line = line.trim_ascii();
     let line = line.strip_prefix(b"emulator: ").unwrap_or(line);
-    let line = [b"ERROR".as_slice(), b"FATAL"]
+    let line = [b"ERROR".as_slice(), b"FATAL", b"PANIC"]
         .into_iter()
         .find_map(|p| {
             let rest = line.strip_prefix(p)?.trim_ascii_start();
@@ -151,7 +163,11 @@ fn classify(line: &[u8]) -> Option<Reason> {
                 .map(<[u8]>::trim_ascii_start)
         })
         .unwrap_or(line);
+    let line=line.strip_prefix(b"qt.qpa.plugin:").map(<[u8]>::trim_ascii_start).unwrap_or(line);
     let patterns: &[(Reason, &[u8])] = &[
+        // AOSP main-emulator.cpp APANIC branches when getAvdSystemPath fails.
+        (Reason::SdkRoot,b"Cannot find AVD system path. Please define ANDROID_SDK_ROOT"),
+        (Reason::SdkRoot,b"Broken AVD system path. Check your ANDROID_SDK_ROOT"),
         (Reason::AvdMissing, b"Unknown AVD name"),
         (
             Reason::AvdBusy,
@@ -188,11 +204,16 @@ fn classify(line: &[u8]) -> Option<Reason> {
         .find_map(|(reason, p)| line.starts_with(p).then_some(*reason))
 }
 
-#[derive(Default)]
 pub(super) struct Capture {
     stopped: AtomicBool,
     complete: AtomicBool,
     reason: AtomicU8,
+    seen: AtomicBool,
+    limited: AtomicBool,
+    deadline: Instant,
+}
+impl Default for Capture {
+    fn default()->Self {Self{stopped:AtomicBool::new(false),complete:AtomicBool::new(false),reason:AtomicU8::new(0),seen:AtomicBool::new(false),limited:AtomicBool::new(false),deadline:Instant::now()+CLASSIFY_WINDOW}}
 }
 impl Capture {
     pub(super) fn start(reader: impl Read + Send + 'static) -> std::io::Result<Arc<Self>> {
@@ -214,6 +235,13 @@ impl Capture {
     }
     fn reason(&self) -> Option<Reason> {
         Reason::from_byte(self.reason.load(Ordering::Acquire))
+    }
+    fn output_state(&self)->StartupOutput {
+        if self.reason().is_some(){StartupOutput::Classified}
+        else if !self.complete.load(Ordering::Acquire){StartupOutput::Incomplete}
+        else if !self.seen.load(Ordering::Acquire){StartupOutput::Empty}
+        else if self.limited.load(Ordering::Acquire){StartupOutput::Limited}
+        else{StartupOutput::Unclassified}
     }
     fn observe(&self, line: &[u8]) {
         if let Some(reason) = classify(line) {
@@ -237,8 +265,10 @@ impl Capture {
             };
             // Continue draining after startup or budget exhaustion so logging
             // never blocks the guest, but ignore all post-start bytes.
-            if !self.stopped.load(Ordering::Acquire) && budget > 0 {
+            self.seen.store(true,Ordering::Release);
+            if !self.stopped.load(Ordering::Acquire) && budget > 0 && Instant::now()<self.deadline {
                 let take = n.min(budget);
+                if take<n {self.limited.store(true,Ordering::Release);}
                 budget -= take;
                 for &b in &chunk[..take] {
                     if b == b'\n' {
@@ -252,17 +282,16 @@ impl Capture {
                         line[len] = b;
                         len += 1;
                     } else {
-                        over = true;
+                        over = true;self.limited.store(true,Ordering::Release);
                     }
                 }
-            } else if len > 0 {
-                line[..len].fill(0);
-                len = 0;
-                over = true;
+            } else {
+                if !self.stopped.load(Ordering::Acquire){self.limited.store(true,Ordering::Release);}
+                if len>0 {line[..len].fill(0);len=0;over=true;}
             }
             chunk[..n].fill(0);
         }
-        if !self.stopped.load(Ordering::Acquire) && budget > 0 && !over && len > 0 {
+        if !self.stopped.load(Ordering::Acquire) && budget > 0 && Instant::now()<self.deadline && !over && len > 0 {
             self.observe(&line[..len]);
         }
         line[..len].fill(0);
@@ -277,6 +306,9 @@ mod tests {
     fn support_codes_are_fixed_and_never_contain_host_details() {
         for (text, code) in [
             ("ERROR | Unknown AVD name [SECRET_USER]", "emu_avd_missing"),
+            ("PANIC: Broken AVD system path. Check your ANDROID_SDK_ROOT value [SECRET_USER]!", "emu_sdk_root"),
+            ("PANIC: Cannot find AVD system path. Please define ANDROID_SDK_ROOT", "emu_sdk_root"),
+            ("qt.qpa.plugin: Could not load the Qt platform plugin windows in PRIVATE", "emu_graphics"),
             (
                 "emulator: ERROR: Not enough disk space to run AVD 'private'",
                 "emu_disk_space",
@@ -327,5 +359,15 @@ mod tests {
         .unwrap();
         capture.wait_for_drain();
         assert_eq!(capture.reason(), Some(Reason::Image));
+    }
+}
+
+#[cfg(test)]
+mod output_tests {use super::*;
+    #[test] fn reports_only_bounded_capture_quality(){
+        let empty=Capture::default();empty.drain(&b""[..]);assert_eq!(empty.output_state(),StartupOutput::Empty);
+        let unknown=Capture::default();unknown.drain(&b"PRIVATE fixture noise"[..]);assert_eq!(unknown.output_state(),StartupOutput::Unclassified);
+        let mut expired=Capture::default();expired.deadline=Instant::now();expired.drain(&b"PANIC: Cannot find AVD system path. Please define ANDROID_SDK_ROOT"[..]);assert_eq!(expired.reason(),None);assert_eq!(expired.output_state(),StartupOutput::Limited);
+        let limited=Capture::default();limited.drain(vec![b'x';MAX_CLASSIFY+1].as_slice());assert_eq!(limited.output_state(),StartupOutput::Limited);
     }
 }
