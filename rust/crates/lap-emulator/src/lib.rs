@@ -34,6 +34,10 @@ pub use launch_diagnostic::{StartupDiagnostic,StartupOutput};
 use launch_diagnostic::Stage;
 #[cfg(windows)]
 mod windows_owned;
+// Native evidence component. Product selection remains gated on a real SDK smoke.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod windows_listener;
 use registry_binding::{RegistryIdentity, StrictEvidence};
 
 mod proto {
