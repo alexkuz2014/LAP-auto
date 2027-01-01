@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod scoped;
 pub use scoped::{run_scoped_bot, DeviceAction, DeviceResponse, ScopedDeviceControl};
+#[cfg(feature="scoped-fixture")]
+pub use scoped::run_scoped_fixture;
 
 const API: &str = "https://api.telegram.org";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;

@@ -3,6 +3,8 @@
 //! verifying the real factory. Planning is read-only and always available.
 use crate::{design::{self,Icon},instance_selector::{InstanceCard,InstanceIntent,InstanceOperation,InstanceSelector,OwnerSnapshot,ViewportTicket},PreviewPixels,pixel_at};
 use eframe::egui;
+#[path="multi_telegram.rs"]
+mod group;
 use lap_core::ControlKey;
 use lap_multi_config::{plan_multi_config,BudgetConfig,HostAssessment,HostCapacity,InstanceSpec,MultiConfig,MultiPlan,MultiSummary,RegistryInput,CONFIG_VERSION};
 use lap_provision::{estimate_managed_avds,plan_managed_avds,probe_managed_disk,provision_managed_avds_with_disk_fallback,ManagedDiskSpace,ManagedAvdAction,ManagedAvdInstance,ManagedAvdPlan,ManagedAvdSpec,ProvisionConfig,ProvisionEvent,ProvisionedRuntime};
@@ -35,6 +37,8 @@ enum Work {
     Approve(Vec<String>),
     Instance(InstanceIntent,u64),
     Manual(ViewportTicket,Manual),
+    Telegram(group::Intent),
+    #[cfg(test)] FixtureRegistry(Arc<SessionRegistry>,RegistryLimits),
     StopAll,Release,Shutdown,
 }
 enum Event {
@@ -47,6 +51,7 @@ enum Event {
     Frame(ViewportTicket,Result<PreviewPixels,String>),
     Manual(ViewportTicket,bool),
     Released(bool,String),
+    Telegram(group::State),
 }
 fn msg<T:std::fmt::Display>(error:T)->String{error.to_string().chars().filter(|c|!c.is_control()).take(350).collect()}
 fn local_owner()->OwnerId{OwnerId::new(1).expect("fixed local-only owner")}
@@ -73,12 +78,23 @@ fn stop_owned(registry:&SessionRegistry)->bool{
     }confirmed_stopped(registry)
 }
 fn permit(gate:&Mutex<Option<ViewportTicket>>,ticket:&ViewportTicket)->bool{gate.lock().map(|v|v.as_ref()==Some(ticket)).unwrap_or(false)}
-fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gate:Arc<Mutex<Option<ViewportTicket>>>) {
+fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gate:Arc<Mutex<Option<ViewportTicket>>>,runner:Option<group::Runner>) {
     let mut prepared:Option<(Vec<ManagedAvdInstance>,MultiPlan)>=None;
     let mut active:Option<(Arc<SessionRegistry>,RegistryLimits)>=None;
-    let mut seq=0_u64;
-    while let Ok(work)=rx.recv(){match work{
-        Work::Shutdown=>{if let Some((registry,_))=&active{let _=stop_owned(registry);}break;}
+    let mut seq=0_u64; let mut telegram=group::Group::default();
+    loop {
+      if let Some(state)=telegram.reap(){let _=tx.send(Event::Telegram(state));}
+      let work=match rx.recv_timeout(std::time::Duration::from_millis(100)){Ok(work)=>work,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(mpsc::RecvTimeoutError::Disconnected)=>break};
+      match work{
+        Work::Shutdown=>{let _=telegram.stop();if let Some((registry,_))=&active{let _=stop_owned(registry);}break;}
+        #[cfg(test)] Work::FixtureRegistry(r,limits)=>{let view=snapshot(&r,limits,&mut seq);active=Some((r,limits));let _=tx.send(Event::Registry{snapshot:Some(view),message:"fixture".into()});}
+        Work::Telegram(intent)=>{
+            let state=match intent {
+                group::Intent::Start(request)=>match &active {Some((registry,_))=>telegram.start(runner.as_ref(),registry.clone(),local_owner(),request,gate.lock().is_ok_and(|g|g.is_none())),None=>telegram.state("Сначала подключите реестр AVD.")},
+                group::Intent::Revoke(id)=>telegram.revoke(&id),
+                group::Intent::Stop=>telegram.stop(),
+            };let _=tx.send(Event::Telegram(state));
+        }
         Work::Plan(specs)=>{
             let result=if active.is_some(){Err("Сначала завершите текущую группу AVD.".into())}else{ProvisionConfig::managed().map_err(msg).and_then(|config|{let disk=probe_managed_disk(&config).map_err(msg)?;let plan=plan_managed_avds(&config,&specs).map_err(msg)?;Ok((plan,disk))})};
             let _=tx.send(Event::Plan(result));
@@ -116,14 +132,19 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
             let Some((registry,limits))=&active else {let _=tx.send(Event::Registry{snapshot:None,message:"Нет проверенного реестра.".into()});continue;};
             let owner=local_owner();let id=intent.target.as_str();
             if intent.operation==InstanceOperation::OpenPrivatePreview{
-                let ok=registry.selected(owner).ok().flatten().as_ref()==Some(&intent.target)&&registry.status(owner,Some(id))==Ok(InstanceStatus::Running(lap_session_registry::Readiness::Ready));
+                let private=telegram.private(&intent.target);
+                let _=tx.send(Event::Telegram(telegram.state(if private {"Этот AVD приватный."}else{"Отзыв доступа не подтверждён."})));
+                let ok=private&&registry.selected(owner).ok().flatten().as_ref()==Some(&intent.target)&&registry.status(owner,Some(id))==Ok(InstanceStatus::Running(lap_session_registry::Readiness::Ready));
                 let _=tx.send(Event::Preview{snapshot:snapshot(registry,*limits,&mut seq),target:intent.target,ok,generation});continue;
             }
             let result=match intent.operation{
                 InstanceOperation::Select=>registry.select(owner,id),
                 InstanceOperation::RefreshStatus=>registry.status(owner,Some(id)).map(|_|()),
                 InstanceOperation::Start=>registry.start(owner,Some(id)),
-                InstanceOperation::Stop=>registry.stop(owner,Some(id)),
+                InstanceOperation::Stop=>{
+                    let private=telegram.private(&intent.target);let _=tx.send(Event::Telegram(telegram.state("Доступ к останавливаемому AVD отозван.")));
+                    if private{registry.stop(owner,Some(id))}else{Err(lap_session_registry::RegistryError::StateUnavailable)}
+                },
                 InstanceOperation::OpenPrivatePreview=>unreachable!(),
             };
             let _=tx.send(Event::Registry{snapshot:Some(snapshot(registry,*limits,&mut seq)),message:result.map_or_else(msg,|_|"Операция завершена; показан проверенный статус.".into())});
@@ -142,10 +163,12 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
             }
         }
         Work::StopAll=>{
+            let _=tx.send(Event::Telegram(telegram.stop()));
             let ok=active.as_ref().map_or(true,|(r,_)|stop_owned(r));let view=active.as_ref().map(|(r,l)|snapshot(r,*l,&mut seq));
             let _=tx.send(Event::StoppedAll{snapshot:view,message:if ok{"Все принадлежащие приложению сеансы остановлены."}else{"Не все остановки подтверждены; безопасный реестр сохранён."}.into()});
         }
         Work::Release=>{
+            let _=tx.send(Event::Telegram(telegram.stop()));
             let ok=active.as_ref().map_or(true,|(r,_)|confirmed_stopped(r));if ok{active=None;}
             let _=tx.send(Event::Released(ok,if ok{"Реестр закрыт. Можно снова использовать одиночный режим."}else{"Не все сеансы остановлены; реестр остаётся активным."}.into()));
         }
@@ -161,21 +184,25 @@ pub struct MultiUi {
     cancel:Option<Arc<AtomicBool>>,busy:bool,mutating:bool,stopping:bool,registry_active:bool,
     selector:InstanceSelector,preview_generation:u64,gate:Arc<Mutex<Option<ViewportTicket>>>,display:Option<Display>,drag_start:Option<(u32,u32)>,manual_busy:bool,
     stage:String,status:String,login_request:Option<ProvisionedRuntime>,
+    telegram:group::Panel, telegram_busy:bool, telegram_stop:Option<Arc<AtomicBool>>,
 }
 fn default_spec(i:usize)->ManagedAvdSpec{ManagedAvdSpec{name:format!("LAP_Session_{}",i+1),memory_mb:3072,cpu_cores:2}}
 fn optional<T:std::str::FromStr>(raw:&str)->Result<Option<T>,()> {let raw=raw.trim();if raw.is_empty(){Ok(None)}else{raw.parse().map(Some).map_err(|_|())}}
 impl MultiUi {
-    pub fn new(builder:Option<RegistryBuilder>)->Self{
-        let available=builder.is_some();let (tx,work_rx)=mpsc::channel();let(event_tx,rx)=mpsc::channel();let gate=Arc::new(Mutex::new(None));let worker_gate=gate.clone();
-        let join=thread::spawn(move||worker(work_rx,event_tx,builder,worker_gate));
-        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None}
+    pub fn new(builder:Option<RegistryBuilder>)->Self{Self::with_runner(builder,group::production_runner())}
+    fn with_runner(builder:Option<RegistryBuilder>,runner:Option<group::Runner>)->Self{
+        let telegram_available=runner.is_some();let available=builder.is_some();let (tx,work_rx)=mpsc::channel();let(event_tx,rx)=mpsc::channel();let gate=Arc::new(Mutex::new(None));let worker_gate=gate.clone();
+        let join=thread::spawn(move||worker(work_rx,event_tx,builder,worker_gate,runner));
+        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None,telegram:group::Panel::new(telegram_available),telegram_busy:false,telegram_stop:None}
     }
     pub fn owns_registry(&self)->bool{self.registry_active}
+    pub fn telegram_pending_or_running(&self)->bool{self.telegram_busy||self.telegram.running()}
     pub fn blocks_single(&self)->bool{self.registry_active||self.mutating||self.stopping}
     pub fn take_login_request(&mut self)->Option<ProvisionedRuntime>{self.login_request.take()}
     pub fn close_preview(&mut self){self.preview_generation=self.preview_generation.wrapping_add(1);self.selector.close_preview();if let Ok(mut gate)=self.gate.lock(){*gate=None;}self.display=None;self.drag_start=None;self.manual_busy=false;}
     pub fn cancel(&mut self){if let Some(cancel)=&self.cancel{cancel.store(true,Ordering::Release);}}
-    pub fn stop_all(&mut self){self.close_preview();self.cancel();if (self.registry_active||self.mutating)&&!self.stopping{self.stopping=true;let _=self.tx.send(Work::StopAll);}}
+    fn request_telegram_stop(&self){if let Some(stop)=&self.telegram_stop{stop.store(true,Ordering::Release);}}
+    pub fn stop_all(&mut self){self.request_telegram_stop();self.close_preview();self.cancel();if (self.registry_active||self.mutating)&&!self.stopping{self.stopping=true;let _=self.tx.send(Work::StopAll);}}
     fn post(&mut self,work:Work,mutating:bool){if self.busy||self.stopping{return;}if self.tx.send(work).is_ok(){self.busy=true;self.mutating=mutating;}else{self.status="Многосеансовый рабочий поток недоступен.".into();}}
     fn host(&self)->Result<HostCapacity,()> {
         let host=HostCapacity{ram_mib:optional(&self.host_ram)?,logical_cpu_cores:optional(&self.host_cpu)?,free_disk_gib:self.disk.as_ref().and_then(|d| d.available_gib).or(self.manual_disk()?)};
@@ -205,10 +232,11 @@ impl MultiUi {
             Ok(frame)=>{let image=egui::ColorImage::from_rgba_unmultiplied([frame.width as usize,frame.height as usize],&frame.rgba);self.display=Some(Display{texture:ctx.load_texture("multi-manual-preview",image,egui::TextureOptions::LINEAR),width:frame.width,height:frame.height});self.status="Получен один приватный кадр.".into();},Err(error)=>{self.display=None;self.status=error;}
         }}}
         Event::Manual(ticket,ok)=>{if self.selector.accepts_frame(&ticket){self.manual_busy=false;self.status=if ok{"Действие выполнено. Обновите кадр вручную."}else{"Действие не подтверждено; проверьте сеанс."}.into();}}
-        Event::Released(ok,message)=>{self.busy=false;self.mutating=false;self.status=message;if ok{self.registry_active=false;self.selector=InstanceSelector::default();self.approved.clear();self.registry_consent=false;}}
+        Event::Released(ok,message)=>{self.busy=false;self.mutating=false;self.status=message;if ok{self.registry_active=false;self.selector=InstanceSelector::default();self.approved.clear();self.registry_consent=false;self.telegram.reset();self.telegram_busy=false;self.telegram_stop=None;}}
+        Event::Telegram(state)=>{self.telegram.apply(state);self.telegram_busy=false;}
     }}}
     fn manual(&mut self,action:Manual){
-        if self.manual_busy||self.busy||self.stopping{return;}
+        if self.manual_busy||self.busy||self.stopping||self.telegram_busy{return;}
         let Some(ticket)=self.selector.preview_ticket().cloned()else{return;};if !permit(&self.gate,&ticket){return;}
         self.display=None;self.drag_start=None;if self.tx.send(Work::Manual(ticket,action)).is_ok(){self.manual_busy=true;}
     }
@@ -243,12 +271,20 @@ impl MultiUi {
         if !can_mutate&&!self.registry_active{design::muted(ui,"Для подготовки группы остановите одиночный Android и Telegram.");}
         if self.registry_active {
             if self.selector.preview_ticket().is_some(){self.preview(ui,ctx);}else if let Some(intent)=self.selector.draw(ui,can_mutate){
-                if !self.busy&&!self.stopping{self.close_preview();self.selector.begin_intent(intent.clone());self.post(Work::Instance(intent,self.preview_generation),true);}
+                if !self.busy&&!self.stopping&&!self.telegram_busy{self.close_preview();self.selector.begin_intent(intent.clone());self.post(Work::Instance(intent,self.preview_generation),true);}
+            }
+            let rows=self.selector.telegram_rows();
+            if self.selector.preview_ticket().is_none(){
+                let can_change=can_mutate&&!self.busy&&!self.stopping&&!self.telegram_busy;
+                if let Some(intent)=self.telegram.draw(ui,&rows,can_change){
+                    match &intent {group::Intent::Start(request)=>self.telegram_stop=Some(request.stop.clone()),group::Intent::Stop=>self.request_telegram_stop(),_=>{}}
+                    if self.tx.send(Work::Telegram(intent)).is_ok(){self.telegram_busy=true;}else{self.request_telegram_stop();}
+                }
             }
             design::card(ui,|ui|{
                 if design::action(ui,"Остановить все принадлежащие AVD",Icon::Stop,false,!self.stopping).clicked(){self.stop_all();}
-                if design::action(ui,"Закрыть реестр",Icon::Close,false,!self.busy&&!self.stopping).clicked(){self.close_preview();self.post(Work::Release,true);}
-                design::muted(ui,"Одиночный режим и Telegram недоступны, пока этот реестр активен.");
+                if design::action(ui,"Закрыть реестр",Icon::Close,false,!self.busy&&!self.stopping&&!self.telegram_busy).clicked(){self.request_telegram_stop();self.close_preview();self.post(Work::Release,true);}
+                design::muted(ui,"Одиночный Android и его Telegram недоступны, пока реестр активен.");
             });
         }else if self.prepared.is_some(){
             design::card(ui,|ui|{
@@ -331,7 +367,7 @@ impl MultiUi {
         });
     }
 }
-impl Drop for MultiUi {fn drop(&mut self){self.close_preview();self.cancel();let _=self.tx.send(Work::Shutdown);if let Some(join)=self.join.take(){let _=join.join();}}}
+impl Drop for MultiUi {fn drop(&mut self){self.request_telegram_stop();self.close_preview();self.cancel();let _=self.tx.send(Work::Shutdown);if let Some(join)=self.join.take(){let _=join.join();}}}
 
 #[cfg(test)]
 mod tests{
@@ -386,4 +422,118 @@ mod tests{
         assert!(matches!(requests.try_recv(),Ok(Work::Provision{manual_disk:None,host,..}) if host.free_disk_gib==Some(45)));
     }
     #[test]fn narrow_multi_configuration_renders_without_runtime_or_network(){let mut panel=MultiUi::new(None);let ctx=egui::Context::default();design::configure(&ctx);for count in [2,5]{while panel.specs.len()<count{panel.specs.push(default_spec(panel.specs.len()));}let mut used=(0.0_f32,0.0_f32);let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(360.,800.))),..Default::default()},|ctx|{egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(14))).show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{let available=ui.available_width();ui.set_min_width(available);panel.draw(ui,ctx,true);used=(available,ui.min_rect().width());});});});assert!(!output.shapes.is_empty());assert!(used.0.is_finite()&&used.1<=used.0+4.0,"{} overflows: {:?}",count,used);}}
+}
+
+#[cfg(test)]
+mod telegram_ui_tests {
+    use super::*;
+    use lap_core::{Control, ControlError, Frame};
+    use lap_session_registry::{InstanceBackend, InstanceConfig, LiveBinding, ResourceBudget, ValidatedInstance};
+    use std::{num::NonZeroU64, sync::atomic::AtomicUsize, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+    struct Fake { binding:LiveBinding, ready:AtomicBool, touches:AtomicUsize, marker:u32 }
+    impl Control for Fake {
+        fn status(&self)->Result<String,ControlError>{Ok("ready".into())}
+        fn screenshot(&self)->Result<Frame,ControlError>{Ok(Frame{png:b"\x89PNG\r\n\x1a\n".to_vec(),width:self.marker,height:1})}
+        fn tap(&self,_:u32,_:u32)->Result<(),ControlError>{self.touches.fetch_add(1,Ordering::SeqCst);Ok(())}
+        fn swipe(&self,_:u32,_:u32,_:u32,_:u32,_:u32)->Result<(),ControlError>{self.tap(0,0)}
+        fn key(&self,_:ControlKey)->Result<(),ControlError>{self.tap(0,0)}
+        fn start(&self)->Result<(),ControlError>{self.ready.store(true,Ordering::SeqCst);Ok(())}
+        fn stop(&self)->Result<(),ControlError>{self.ready.store(false,Ordering::SeqCst);Ok(())}
+    }
+    impl InstanceBackend for Fake {
+        fn is_owned_process_running(&self)->Result<bool,ControlError>{Ok(self.ready.load(Ordering::SeqCst))}
+        fn live_binding(&self)->Result<LiveBinding,ControlError>{Ok(self.binding.clone())}
+    }
+    type Poll=(Option<i64>,mpsc::Sender<Option<String>>);
+    type Reply=(i64,String,Option<u32>);
+    fn recv<T>(rx:&mpsc::Receiver<T>)->T{rx.recv_timeout(Duration::from_secs(8)).expect("fixture timed out")}
+    fn update(id:u64,user:i64,chat_type:&str,text:&str,date:i64)->String{
+        format!(r#"{{"update_id":{id},"message":{{"date":{date},"chat":{{"id":{user},"type":"{chat_type}"}},"from":{{"id":{user},"is_bot":false}},"text":"{text}"}}}}"#)
+    }
+    fn batch(rows:Vec<String>)->String{format!("[{}]",rows.join(","))}
+    #[test]
+    fn group_transport_remains_separately_gated(){assert_eq!(group::production_runner().is_some(),cfg!(feature="multi-telegram-preview"));}
+    #[test]
+    fn actual_multi_panel_grants_revokes_and_drains_private_preview_with_real_scoped_parser() {
+        let owner=local_owner();let root=tempfile::tempdir().unwrap();
+        let devices:Vec<_>=(1..=3).map(|i|InstanceId::parse(&format!("device-{i}")).unwrap()).collect();
+        let limits=RegistryLimits{max_slots:3,budget:ResourceBudget{ram_mib:9000,cpu_millicores:6000}};
+        let configs=devices.iter().map(|id|{
+            let avd_root=root.path().join(id.as_str());std::fs::create_dir(&avd_root).unwrap();
+            InstanceConfig{owner,id:id.as_str().into(),avd_name:id.as_str().into(),avd_root,expected_grpc_port:None,resources:ResourceBudget{ram_mib:3000,cpu_millicores:2000}}
+        }).collect();
+        let backends=Mutex::new(Vec::new());
+        let factory=|spec:&ValidatedInstance|->Result<Arc<dyn InstanceBackend>,ControlError>{
+            let marker=spec.id().as_str().chars().last().unwrap().to_digit(10).unwrap();
+            let number=NonZeroU64::new(u64::from(marker)).unwrap();
+            let backend=Arc::new(Fake{binding:LiveBinding{instance_id:spec.id().clone(),avd_name:spec.avd_name().into(),canonical_avd_root:spec.avd_root().into(),owned_process_instance:number,local_grpc_port:8500+marker as u16,opaque_auth_scope:number,process_owned:true,loopback_only:true,authenticated:true},marker,ready:AtomicBool::new(false),touches:AtomicUsize::new(0)});
+            backends.lock().unwrap().push(backend.clone());Ok(backend)
+        };
+        let registry=Arc::new(SessionRegistry::new(limits,configs,&factory).unwrap());
+        let backends=backends.into_inner().unwrap();
+        for id in &devices{registry.start(owner,Some(id.as_str())).unwrap();}
+        registry.select(owner,devices[1].as_str()).unwrap();
+        let (poll_tx,polls)=mpsc::channel::<Poll>();let (reply_tx,replies)=mpsc::channel::<Reply>();
+        let (finish_tx,finish_rx)=mpsc::channel::<()>();let finish_rx=Arc::new(Mutex::new(finish_rx));
+        let block=Arc::new(AtomicBool::new(false));let block_reply=block.clone();
+        let runner:group::Runner=Arc::new(move|config,devices,stop|{
+            let stop_poll=stop.clone();let block_reply=block_reply.clone();let finish_rx=finish_rx.clone();
+            lap_core::run_scoped_fixture(config,devices,stop,|offset,_|{
+                let (send,wait)=mpsc::channel();if poll_tx.send((offset,send)).is_err(){return None;}
+                loop{match wait.recv_timeout(Duration::from_millis(10)){Ok(response)=>return response,Err(mpsc::RecvTimeoutError::Disconnected)=>return None,Err(mpsc::RecvTimeoutError::Timeout) if stop_poll.load(Ordering::Acquire)=>return None,Err(_)=>{}}}
+            },|chat,text,frame|{
+                let marker=frame.map(|f|f.width);let _=reply_tx.send((chat,text.into(),marker));
+                // Bound fixture waits even on failed assertions; no hanging native test.
+                if marker.is_some()&&block_reply.swap(false,Ordering::AcqRel){let _=finish_rx.lock().unwrap().recv_timeout(Duration::from_secs(8));}
+            })
+        });
+        let mut panel=MultiUi::with_runner(None,Some(runner));
+        panel.tx.send(Work::FixtureRegistry(registry.clone(),limits)).unwrap();
+        let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let wait=|p:&mut MultiUi, predicate:&dyn Fn(&MultiUi)->bool|{
+            let deadline=Instant::now()+Duration::from_secs(8);
+            loop {p.drain(&ctx);if predicate(p){break;}assert!(Instant::now()<deadline,"UI worker timed out");thread::sleep(Duration::from_millis(5));}
+        };
+        wait(&mut panel,&|p|p.owns_registry());
+        let frame=|p:&mut MultiUi,events|ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(414.,2200.))),events,..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|u|p.draw(u,ctx,true));});
+        let click=|p:&mut MultiUi,label:&str,n:usize|{
+            let at=frame(p,vec![]).shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None}).nth(n).unwrap_or_else(||panic!("missing control {label}"));
+            for pressed in [true,false]{frame(p,vec![egui::Event::PointerMoved(at),egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        };
+        panel.telegram.test_enter("123:fixture",&[(devices[0].clone(),17),(devices[1].clone(),18),(devices[2].clone(),17)]);
+        click(&mut panel,"Запустить групповой Telegram",0);assert!(!panel.telegram_pending_or_running());assert!(polls.try_recv().is_err());
+        for i in [0,1]{click(&mut panel,"Разрешаю ручное управление и снимки этого AVD",i);}
+        click(&mut panel,"Запустить групповой Telegram",0);
+        wait(&mut panel,&|p|!p.telegram_busy&&p.telegram.running());
+        assert_eq!(panel.telegram.test_grants(),[(devices[0].clone(),17),(devices[1].clone(),18)]);
+        let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64+2;
+        let upd=|seq,user,text|update(seq,user,"private",text,now);
+        let (offset,send)=recv(&polls);assert_eq!(offset,Some(-1));send.send(Some(batch(vec![upd(1,17,"/tap 1 1")]))).unwrap();
+        let (offset,send)=recv(&polls);assert_eq!(offset,Some(2));
+        send.send(Some(batch(vec![upd(2,17,"/devices"),upd(3,17,"/select device-2"),upd(4,17,"/select device-3"),upd(5,17,"/select device-1"),upd(6,18,"/select device-2"),upd(7,19,"/tap 1 1"),update(8,17,"group","/tap 1 1",now),upd(9,17,"/tap 1 1"),upd(10,18,"/screen")]))).unwrap();
+        let first=recv(&replies);assert_eq!(first.0,17);assert!(first.1.contains("device-1")&&!first.1.contains("device-2")&&!first.1.contains("device-3"));
+        for _ in 0..5{let (user,text,marker)=recv(&replies);assert!([17,18].contains(&user));assert!(marker.is_none());assert!(!text.contains("fixture"));}
+        assert_eq!(recv(&replies),(18,"device-2".into(),Some(2)));
+        assert_eq!(backends[0].touches.load(Ordering::SeqCst),1);assert_eq!(backends[1].touches.load(Ordering::SeqCst),0);assert_eq!(backends[2].touches.load(Ordering::SeqCst),0);
+        let (_,send)=recv(&polls);block.store(true,Ordering::Release);send.send(Some(batch(vec![upd(11,17,"/screen")]))).unwrap();
+        assert_eq!(recv(&replies),(17,"device-1".into(),Some(1)));
+        click(&mut panel,"Отозвать доступ",0);thread::sleep(Duration::from_millis(30));panel.drain(&ctx);assert!(panel.telegram_busy); // already-started upload must be drained before local confirmation
+        finish_tx.send(()).unwrap();wait(&mut panel,&|p|!p.telegram_busy);assert_eq!(panel.telegram.test_grants(),[(devices[1].clone(),18)]);
+        let (_,send)=recv(&polls);send.send(Some(batch(vec![upd(12,17,"/tap 9 9"),upd(13,18,"/status")]))).unwrap();
+        assert_eq!(recv(&replies).0,17);let (user,status,_)=recv(&replies);assert_eq!(user,18);assert!(status.contains("device-2"));assert_eq!(backends[0].touches.load(Ordering::SeqCst),1);
+        // Clicking local private screen for the selected B drains B without
+        // consulting Telegram selections. A cannot be restored by closing UI.
+        let (_,send)=recv(&polls);block.store(true,Ordering::Release);send.send(Some(batch(vec![upd(14,18,"/screen")]))).unwrap();assert_eq!(recv(&replies).2,Some(2));
+        click(&mut panel,"Локальный экран",0);thread::sleep(Duration::from_millis(30));panel.drain(&ctx);assert!(panel.selector.preview_ticket().is_none());
+        finish_tx.send(()).unwrap();wait(&mut panel,&|p|p.selector.preview_ticket().is_some());assert!(panel.telegram.test_grants().is_empty());
+        let (_,send)=recv(&polls);send.send(Some(batch(vec![upd(15,18,"/screen")]))).unwrap();assert_eq!(recv(&replies).2,None);
+        panel.close_preview();click(&mut panel,"Остановить групповой Telegram",0);wait(&mut panel,&|p|!p.telegram_pending_or_running());assert!(panel.telegram.test_grants().is_empty());
+        // No restart from old local grants; explicit consent must be supplied anew.
+        click(&mut panel,"Запустить групповой Telegram",0);assert!(!panel.telegram_pending_or_running());
+        click(&mut panel,"Разрешаю ручное управление и снимки этого AVD",1);click(&mut panel,"Запустить групповой Telegram",0);wait(&mut panel,&|p|p.telegram.running());
+        // Drain any queued empty poll from previous stopped worker.
+        let deadline=Instant::now()+Duration::from_secs(8);loop{let (offset,send)=recv(&polls);if offset==Some(-1)&&send.send(None).is_ok(){break;}assert!(Instant::now()<deadline);}
+        wait(&mut panel,&|p|!p.telegram_pending_or_running());assert!(panel.telegram.test_message().contains("409"));assert!(panel.telegram.test_grants().is_empty());
+        panel.stop_all();wait(&mut panel,&|p|!p.stopping);assert!(backends.iter().all(|b|!b.ready.load(Ordering::Acquire)));
+    }
 }

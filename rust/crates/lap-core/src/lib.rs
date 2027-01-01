@@ -5,6 +5,9 @@ pub use extensions::ExtensionHub;
 
 pub use telegram::{discover_user_id, parse_allowlist, run_bot, run_bot_with_extension, run_scoped_bot, DeviceAction, DeviceResponse, ScopedDeviceControl, validate_token, BotConfig, BotExtension};
 
+#[cfg(feature="scoped-fixture")]
+pub use telegram::run_scoped_fixture;
+
 use std::fmt;
 
 /// A read-only screenshot from the device, with its current dimensions.
