@@ -84,6 +84,9 @@ jobs:
       - name: Test Windows experimental multi UI (owned-process fixtures only)
         if: runner.os == 'Windows'
         run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-windows --features multi-runtime --all-targets
+      - name: Test Windows scoped multi-AVD Telegram privacy preview (fake transport)
+        if: runner.os == 'Windows'
+        run: cargo +${{ env.RUST_VERSION }} test --locked -p lap-windows --features multi-telegram-preview --all-targets
       - name: Build native Windows GUI
         if: runner.os == 'Windows'
         run: cargo +${{ env.RUST_VERSION }} build --locked -p lap-windows --features multi-runtime --bin lap-auto

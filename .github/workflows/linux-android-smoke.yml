@@ -5,7 +5,10 @@ on:
   workflow_dispatch:
   push:
     branches: ['feature/linux-hosted-boot']
-    paths: ['.github/workflows/linux-android-smoke.yml']
+    paths:
+      - '.github/workflows/linux-android-smoke.yml'
+      - 'rust/crates/lap-emulator/src/lib.rs'
+      - 'rust/crates/lap-emulator/tests/linux_hosted_boot.rs'
 
 permissions:
   contents: read

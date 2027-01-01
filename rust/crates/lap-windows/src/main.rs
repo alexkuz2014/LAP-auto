@@ -743,6 +743,7 @@ impl LapApp {
         });
     }
     fn start_pairing(&mut self) {
+        if self.multi.blocks_single(){return;}
         if self.bot_state != BotState::Stopped || self.busy || self.privacy.mode() != IDLE
             || self.pairing_stop.is_some() { return; }
         self.telegram_issue = None;
@@ -849,7 +850,7 @@ impl LapApp {
         }
         if let Some(tray)=self.tray.as_mut(){
             let android=if self.multi.owns_registry(){"Группа AVD"}else if self.runtime.is_some(){"AVD-сеанс"}else{"Android остановлен"};
-            let telegram=match self.bot_state{BotState::Stopped=>"TG выкл",BotState::Running=>"TG поток",BotState::Stopping=>"TG остановка"};
+            let telegram=if self.multi.telegram_pending_or_running(){"TG группа / переход"}else{match self.bot_state{BotState::Stopped=>"TG выкл",BotState::Running=>"TG поток",BotState::Stopping=>"TG остановка"}};
             tray.update_status(&format!("LAP-auto · {android} · {telegram}"));
         }
     }
@@ -1128,6 +1129,7 @@ impl LapApp {
         }
     }
     fn telegram_state(&self) -> (&'static str, egui::Color32) {
+        if self.multi.telegram_pending_or_running(){return ("Группа / переход", design::WARN);}
         match self.bot_state {
             BotState::Running if self.privacy.mode()==REMOTE => ("Ручной доступ", design::VIOLET),
             BotState::Running | BotState::Stopping => ("Остановка", design::WARN),
@@ -1412,6 +1414,7 @@ impl LapApp {
         design::section(ui,"Настройки","Telegram, дополнительные подключения и работа в фоне.");
         design::card(ui,|ui| {
             design::title(ui,Icon::Bot,"Telegram-бот");
+            if self.multi.blocks_single(){design::muted(ui,"Для группы откройте Android → Сеансы 2–5. Одиночный Telegram отключён до закрытия реестра.");return;}
             design::muted(ui,"Создайте отдельного бота через @BotFather. Не отправляйте токен в чат.");
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
                 design::muted(ui,"Токен бота");
@@ -1420,7 +1423,7 @@ impl LapApp {
                 ui.add(egui::TextEdit::singleline(&mut self.allowed).hint_text("Числовые user ID").desired_width(ui.available_width()));
             });
             if let Some(issue) = self.telegram_issue { ui.label(egui::RichText::new(issue.hint_ru()).color(design::WARN)); }
-            let can_pair=!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
+            let can_pair=!self.multi.blocks_single()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
             if design::action(ui,"Узнать свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
             if let Some(command)=&self.pairing_command {
                 design::muted(ui,"Отправьте одноразовую команду своему боту в личном чате:");

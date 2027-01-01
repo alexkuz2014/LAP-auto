@@ -156,10 +156,10 @@ pub fn command(args:&[&str])->Result<String,&'static str>{
         // or a target key issued to the game. It creates no session and cannot dispatch.
         let card=Card {home,map,key:owner_server.map(|server|Key{server,operation:NonZeroU32::MIN}),owner,availability,remaining};
         let verdict=match gate(card) {
-            Err(why)=>text(Phase::Blocked(why)), Ok((_,Availability::Ready))=>"По введённым данным: цель на чужом сервере, доступна для ручной проверки.",
+            Err(why)=>text(Phase::Blocked(why)), Ok((_,Availability::Ready))=>"По введённым данным: базовые условия совпали; допуск не доказан.",
             Ok(_)=>text(Phase::WaitForTimer),
         };
-        return Ok(format!("Проверка условий без Android. {verdict} Ничего не отправлено. Это базовая проверка, без текущей группы, лимита коробки и истории её взятия. Для сверки результата используйте compare."));
+        return Ok(format!("Проверка условий без Android. {verdict} Ничего не отправлено. Проверьте текущую разрешённую группу, свежесть, общий лимит коробки и историю её взятия. Для сверки результата используйте compare."));
     }
     if args.first()==Some(&"check") {return Err(CHECK_USAGE);}
     let [a,b,c]=args else{return Err(USAGE)};
@@ -169,7 +169,8 @@ pub fn command(args:&[&str])->Result<String,&'static str>{
 /// RU map view only. Header kingdom and map legend are independent from loot-card
 /// OCR and geometry. No inferred home kingdom, enemy ownership or ready status.
 pub(crate) fn inspect(f:&crate::Frame<'_>)->Option<crate::Finding>{
-    if f.width < 220 || f.height < 270 || f.width>f.height || !f.valid(){return None;}
+    if f.width>f.height { return inspect_gold_crop(f); }
+    if f.width < 220 || f.height < 270 || !f.valid(){return None;}
     let zone=|w:&crate::Word,left:u32,top:u32,right:u32,bottom:u32|{
         let x=(w.x+w.w/2)*1000/f.width;let y=(w.y+w.h/2)*1000/f.height;
         (left..=right).contains(&x)&&(top..=bottom).contains(&y)&&w.confidence>=76.
@@ -194,6 +195,35 @@ pub(crate) fn inspect(f:&crate::Frame<'_>)->Option<crate::Finding>{
     Some(crate::Finding{scene:"Карта королевства: добыча тайной операции",
         detail:"Видна карточка добычи на карте. Номер карты не подтверждает сервер владельца, готовность или получение награды.",
         target:None,measurement})
+}
+
+/// Cropped original guide frame shows a five-star tan-header loot panel over a
+/// map, one purple and three green item tiles. It lacks a reliable map header.
+/// Do not infer the contents from icons, quest readiness, ownership or receipt.
+fn inspect_gold_crop(f: &crate::Frame<'_>)->Option<crate::Finding> {
+    if !f.valid() || f.width*100 < f.height*162 || f.width*100 > f.height*172 {return None;}
+    if !f.words.iter().any(|w| {
+        let x=(w.x+w.w/2)*1000/f.width;let y=(w.y+w.h/2)*1000/f.height;
+        (45..=220).contains(&x) && (240..=330).contains(&y) && w.confidence>=86. && w.text.to_lowercase()=="добыча"
+    }) {return None;}
+    // Payment/receipt/dialog text vetoes a match, even if part of the old card
+    // remains visible. In particular no generic loot label proves a result.
+    if f.words.iter().any(|w|w.confidence>=65. && matches!(w.text.to_lowercase().as_str(),
+        "купить"|"магазин"|"оплата"|"подтвердить"|"получено"|"отчёт"|"отчет"|"победа"|"reward"|"victory"|"report"|"purchase"|"confirm")) {
+        return None;
+    }
+    let p=|x:u32,y:u32|f.pixel(f.width*x/1000,f.height*y/1000);
+    let tan=|[r,g,b]:[u8;3]|r>=210&&g>=185&&b>=145&&r>g&&g>=b&&r-b>=18;
+    let blue=|[r,g,b]:[u8;3]|r>=159&&r<=208&&g>r&&b>g&&b-r>=18&&b-r<=54;
+    let purple=|[r,g,b]:[u8;3]|r>=105&&g<=115&&b>r&&b-r>=20&&r-g>=45;
+    let green=|[r,g,b]:[u8;3]|g>=120&&g>r&&g>b&&g-r>=35&&r.abs_diff(b)<=55;
+    for xy in [(447,159),(666,171)] {if !p(xy.0,xy.1).is_some_and(tan){return None;}}
+    for xy in [(812,259),(860,416),(180,600)] {if !p(xy.0,xy.1).is_some_and(blue){return None;}}
+    if !p(210,405).is_some_and(purple) {return None;}
+    for xy in [(252,412),(421,412),(584,412)] {if !p(xy.0,xy.1).is_some_and(green){return None;}}
+    Some(crate::Finding{scene:"Тайная операция: фрагмент карточки добычи",
+        detail:"Видна панель предлагаемой добычи. Номер карты, владелец, доступность и получение награды не подтверждены.",
+        target:None,measurement:None})
 }
 
 #[cfg(test)]
@@ -267,9 +297,9 @@ mod tests{
     }
 
     #[test]fn check_home_map_and_owner_separately(){
-        assert!(command(&["check","112","137","137","other","ready","1"]).unwrap().contains("доступна для ручной проверки"));
+        assert!(command(&["check","112","137","137","other","ready","1"]).unwrap().contains("базовые условия совпали"));
         for (map,owner,rel,state,n) in [("137","112","other","ready","1"),("112","137","other","ready","1"),("137","342","other","ready","1"),("137","?","other","ready","1"),("137","137","?","ready","1"),("137","137","other","?","1"),("137","137","other","ready","0"),("137","137","other","ready","?")] {
-            assert!(!command(&["check","112",map,owner,rel,state,n]).unwrap().contains("доступна для ручной проверки"));
+            assert!(!command(&["check","112",map,owner,rel,state,n]).unwrap().contains("базовые условия совпали"));
         }
         assert!(command(&["check","112","137","137","other","timer","1"]).unwrap().contains("Таймер"));
         assert!(command(&["check","112","137","137","other","ready","-3"]).is_err());

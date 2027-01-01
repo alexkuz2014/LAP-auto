@@ -20,7 +20,7 @@ trap 'rm -rf -- "$scratch"' EXIT
     required=(SHA256SUMS lap-auto-linux lap-multi-check README.md
         docs/RUST-RUNTIME.md docs/SAAS-ARCHITECTURE.md docs/MULTI-RUNTIME.md
         docs/AUTOMATION.md docs/RESOURCE-SOURCES.md docs/GAMEPLAY.md
-        docs/TELEGRAM-SETUP.md docs/PLAN-TRANSFER.md)
+        docs/TELEGRAM-SETUP.md docs/PLAN-TRANSFER.md docs/multi-telegram-preview.md)
     # Exact expected reference files from the same commit, never from untrusted artifact paths.
     for src in "$repo_root"/docs/gameplay/*.md; do
         [[ -f $src ]] || exit 1
@@ -72,6 +72,14 @@ expect_exit 2 bin/lap-auto-linux "--check-build=$GITHUB_SHA" --start
 expect_exit 0 bin/lap-auto-linux --expedition caravan shard,grain win
 grep -Fq 'Локальный стенд' stdout
 expect_exit 0 bin/lap-auto-linux --expedition covert 244 243 pending
+expect_exit 0 bin/lap-auto-linux --expedition covert compare 244 243/243/17/allowed/other/5/1/fresh/new/ready 243/243/17/4/fresh/receipt:gearstone:20
+grep -Fq 'получена квитанция чужой операции #17' stdout
+expect_exit 0 bin/lap-auto-linux --expedition covert compare 243 243/243/17/allowed/other/5/1/fresh/new/ready 243/243/17/4/fresh/receipt:gearstone:20
+grep -Fq 'Не подтверждено' stdout
+! grep -Fq 'получена квитанция' stdout
+expect_exit 0 bin/lap-auto-linux --expedition covert rank 244 gearstone,grain 243/243/17/allowed/other/5/1/fresh/new/ready/gearstone:20+grain:10 243/243/19/allowed/other/5/0/fresh/new/ready/gearstone:10+grain:90
+grep -Fq 'операция #17' stdout
+
 expect_exit 0 bin/lap-auto-linux --expedition thieves lost 8
 expect_exit 0 bin/lap-auto-linux --expedition gather grain:60,timber:35 complete 8
 expect_exit 2 bin/lap-auto-linux --expedition invalid

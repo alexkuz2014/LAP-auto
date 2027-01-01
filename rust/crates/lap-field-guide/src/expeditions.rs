@@ -16,6 +16,9 @@ pub fn run(args:&[&str])->Result<String,&'static str>{
 pub fn smoke()->bool{
     [["caravan","shard,grain","win"].as_slice(), &["covert","244","243","success"], &["gather","grain:60,timber:35","complete","8"], &["thieves","lost","8"]]
        .into_iter().all(|args|run(args).is_ok_and(|s|s.lines().count()>1))
+    &&run(&["covert","compare","244","243/243/17/allowed/other/5/1/fresh/new/ready","243/243/17/4/fresh/receipt:gearstone:20"]).is_ok_and(|s|s.contains("получена квитанция чужой операции #17"))
+    &&run(&["covert","compare","243","243/243/17/allowed/other/5/1/fresh/new/ready","243/243/17/4/fresh/receipt:gearstone:20"]).is_ok_and(|s|!s.contains("получена квитанция") && s.contains("Не подтверждено"))
+    &&run(&["covert","rank","244","gearstone,grain","243/243/17/allowed/other/5/1/fresh/new/ready/gearstone:20+grain:10","243/243/19/allowed/other/5/0/fresh/new/ready/gearstone:10+grain:90"]).is_ok_and(|s|s.contains("операция #17"))
     &&run(&["not-a-scenario"]).is_err()
 }
 #[cfg(test)]mod tests{

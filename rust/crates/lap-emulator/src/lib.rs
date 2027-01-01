@@ -431,6 +431,19 @@ fn strict_environment(command: &mut Command, executable: &Path, discovery: &Path
     Ok(())
 }
 
+// AOSP ConfigDirs.cpp (emu-master-dev) chooses XDG_RUNTIME_DIR on Linux
+// and writes <root>/avd/running. Some SDK versions honour the dedicated
+// override as well. In headless mode set *both* on the child only, never the
+// user's session or visible Android login window. The same 0700 owned root
+// is read by find_registration; there is still no host-wide discovery scan.
+fn private_discovery_env(command: &mut Command, discovery: &Path, headless: bool) {
+    command.env("ANDROID_EMULATOR_DISCOVERY_DIR", discovery);
+    #[cfg(target_os = "linux")]
+    if headless { command.env("XDG_RUNTIME_DIR", discovery); }
+    #[cfg(not(target_os = "linux"))]
+    let _ = headless;
+}
+
 fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path, avd_root: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
     command.args(["-avd", config.avd_name.as_str(), "-grpc-use-token", "-grpc-use-jwt"]);
@@ -439,8 +452,8 @@ fn emulator_command(config: &EmulatorConfig, executable: &Path, discovery: &Path
     if config.headless {
         command.arg("-no-window");
     }
-    command.env("ANDROID_EMULATOR_DISCOVERY_DIR", discovery)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    private_discovery_env(&mut command,discovery,config.headless);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     remove_sensitive_env(&mut command);
     if let Some(root) = avd_root { command.env("ANDROID_AVD_HOME", root); }
     command
@@ -805,6 +818,7 @@ impl ManagedEmulator {
         let visible_only = !strict && !self.config.headless;
         if strict && avd_root.is_none() { return Err(err("Registry AVD parent is required.")); }
         if strict || cfg!(windows) { strict_environment(&mut command,&executable,&root,avd_root.as_deref())?; }
+        private_discovery_env(&mut command,&root,self.config.headless);
         *phase=Stage::Spawn;
         // Both Windows modes must retain the complete native Job, not only
         // the launcher handle. CREATE_NO_WINDOW suppresses the console, not
@@ -1180,6 +1194,28 @@ mod tests {
         let mut c = c; c.headless = false;
         let cmd = emulator_command(&c, Path::new("emulator"), Path::new("private"), None);
         assert!(!cmd.get_args().any(|v| v == "-no-window"));
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn headless_uses_owned_xdg_discovery_without_changing_parent_or_visible() {
+        let private = private_discovery().unwrap();
+        let root = private.path();
+        let parent = std::env::var_os("XDG_RUNTIME_DIR");
+        let mut c = config();
+        let mut cmd=emulator_command(&c,Path::new("emulator"),root,None);
+        assert_eq!(cmd.get_envs().find(|(k,_)|*k=="XDG_RUNTIME_DIR").and_then(|(_,v)|v),Some(root.as_os_str()));
+        // The strict launcher clears the child env; apply the private root
+        // again afterwards so a copied host XDG value cannot change binding.
+        strict_environment(&mut cmd,&std::env::current_exe().unwrap(),root,None).unwrap();
+        private_discovery_env(&mut cmd,root,true);
+        for k in ["ANDROID_EMULATOR_DISCOVERY_DIR","XDG_RUNTIME_DIR"] {
+            assert_eq!(cmd.get_envs().find(|(name,_)|*name==k).and_then(|(_,v)|v),Some(root.as_os_str()));
+        }
+        c.headless=false;
+        let visible=emulator_command(&c,Path::new("emulator"),root,None);
+        assert!(!visible.get_envs().any(|(k,_)|k=="XDG_RUNTIME_DIR"));
+        assert_eq!(std::env::var_os("XDG_RUNTIME_DIR"),parent);
     }
 
     #[test]

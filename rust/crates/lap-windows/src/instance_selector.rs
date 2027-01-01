@@ -60,6 +60,7 @@ impl InstanceSelector {
     }
     pub fn accepts_frame(&self,ticket:&ViewportTicket)->bool{self.preview.as_ref()==Some(ticket)}
     pub fn preview_ticket(&self)->Option<&ViewportTicket>{self.preview.as_ref()}
+    pub fn telegram_rows(&self)->Vec<(InstanceId,bool)>{self.snapshot.as_ref().map(|s|s.instances.iter().map(|r|(r.summary.id.clone(),r.status==Some(InstanceStatus::Running(Readiness::Ready)))).collect()).unwrap_or_default()}
     pub fn begin_intent(&mut self,intent:InstanceIntent){
         // Clear potentially sensitive prior frames at dispatch, NOT at response.
         if intent.operation!=InstanceOperation::RefreshStatus{self.close_preview();}
