@@ -1,0 +1,47 @@
+name: Windows Android acceleration measurement
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/windows-hosted-acceleration-jan02']
+    paths: ['.github/workflows/windows-hosted-acceleration.yml']
+permissions: { contents: read }
+jobs:
+  preflight:
+    name: Official Android Emulator preflight on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Measure, do not enable or bypass acceleration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $dir = Join-Path $sdk 'emulator'
+          $helper = Join-Path $dir 'emulator-check.exe'
+          if (!(Test-Path -LiteralPath $helper -PathType Leaf)) {
+            $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+            if (!(Test-Path -LiteralPath $manager -PathType Leaf)) { throw 'No official SDK manager' }
+            # This ephemeral host owns its existing SDK licences. Do not assent to new terms.
+            '' | & $manager "--sdk_root=$sdk" --install emulator
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Official emulator package unavailable' }
+          }
+          $exe = Join-Path $dir 'emulator.exe'
+          $ver = Get-Content -LiteralPath (Join-Path $dir 'source.properties') | Select-String '^Pkg.Revision\s*=\s*([0-9.]+)'
+          if (!$ver) { throw 'Cannot determine SDK emulator version' }
+          $revision = $ver.Matches[0].Groups[1].Value
+          # Exactly the helper and argument LAP's Windows preflight invokes.
+          $lines = @(& $helper accel 2>$null)
+          $code = $LASTEXITCODE
+          $report = ($lines -join "`n").Trim()
+          if ($report -notmatch '(?ms)^accel:\s*\n(\d+)\s*\n(.+?)\naccel\s*$' -or [int]$matches[1] -ne $code) { throw 'Unconfirmed acceleration report' }
+          # Only known categories. No raw diagnostics, paths or environment data.
+          $capability = if ($code -eq 0) { 'usable' } else { 'unavailable' }
+          $line = "Windows $env:ImageOS; official Emulator $revision; LAP preflight numeric code=$code; hardware acceleration=$capability. No Android guest or Google session tested."
+          Write-Host $line
+          $line >> $env:GITHUB_STEP_SUMMARY
+          exit 0
