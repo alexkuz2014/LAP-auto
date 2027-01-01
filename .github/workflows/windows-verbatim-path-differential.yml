@@ -1,0 +1,97 @@
+name: Official launcher verbatim path differential
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/windows-verbatim-path-differential']
+    paths: ['.github/workflows/windows-verbatim-path-differential.yml']
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Compare ordinary and verbatim spellings on one local SDK and registration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $source=$env:ANDROID_HOME
+          if (!(Test-Path -LiteralPath (Join-Path $source 'emulator/emulator.exe'))) {
+            '' | & (Join-Path $source 'cmdline-tools/latest/bin/sdkmanager.bat') "--sdk_root=$source" --install emulator
+            if ($LASTEXITCODE -ne 0) {throw 'Official emulator unavailable'}
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $source 'platform-tools/source.properties'))) {throw 'Runner platform-tools unavailable'}
+          $root=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('lap-path-probe-'+[Guid]::NewGuid().ToString('N').Substring(0,8))
+          New-Item -ItemType Directory -Path $root,(Join-Path $root 'sdk'),(Join-Path $root 'avd'),(Join-Path $root 'user'),(Join-Path $root 'discovery') | Out-Null
+          $sdk=Join-Path $root 'sdk';$avd=Join-Path $root 'avd'
+          foreach($package in @('emulator','platform-tools')) {
+            Copy-Item -LiteralPath (Join-Path $source $package) -Destination $sdk -Recurse
+          }
+          $exe=Join-Path $sdk 'emulator/emulator.exe'
+          $profile=Join-Path $avd 'LAP_PathProbe.avd'
+          New-Item -ItemType Directory -Path $profile | Out-Null
+          # Just a sterile AVD registration to test inventory discovery. Neither guest nor images are allocated.
+          @("path=$profile",'path.rel=avd/LAP_PathProbe.avd','target=android-34') | Set-Content -Encoding ascii -LiteralPath (Join-Path $avd 'LAP_PathProbe.ini')
+          @('AvdId=LAP_PathProbe','image.sysdir.1=system-images/android-34/default/x86_64/','abi.type=x86_64','tag.id=default') | Set-Content -Encoding ascii -LiteralPath (Join-Path $profile 'config.ini')
+          foreach($path in @($exe,(Join-Path $sdk 'platform-tools/source.properties'),(Join-Path $avd 'LAP_PathProbe.ini'),$profile,(Join-Path $root 'discovery'),(Join-Path $root 'user'))) {
+            $p=Get-Item -LiteralPath $path
+            if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Local probe path was not ordinary'}
+            if (!$p.PSIsContainer) {$p=$p.Directory}
+            while($p) {
+              if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Local probe ancestor was not ordinary'}
+              $p=$p.Parent
+            }
+          }
+          $pre='\\?\'
+          function StripLocalPrefix([string]$path) {
+            if ($path.StartsWith($pre)){return $path.Substring(4)}
+            return $path
+          }
+          function Probe([string]$label,[bool]$sdkVerbatim,[bool]$avdVerbatim,[bool]$discoveryVerbatim,[bool]$exeVerbatim,[string]$test) {
+            $si=[Diagnostics.ProcessStartInfo]::new()
+            $si.FileName=if($exeVerbatim){$pre+$exe}else{$exe}
+            $si.WorkingDirectory=if($exeVerbatim){$pre+(Split-Path -Parent $exe)}else{Split-Path -Parent $exe}
+            $si.UseShellExecute=$false;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true;$si.CreateNoWindow=$true
+            $si.Environment.Clear()
+            foreach($key in @('SYSTEMROOT','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PATHEXT','PATH','USERNAME','USERDOMAIN','COMSPEC','HOME','USER','LANG','TZ')) {
+              $v=[Environment]::GetEnvironmentVariable($key);if($v){$si.Environment[$key]=$v}
+            }
+            $sdkValue=if($sdkVerbatim){$pre+$sdk}else{$sdk}
+            $si.Environment['ANDROID_HOME']=$sdkValue
+            $si.Environment['ANDROID_SDK_ROOT']=$sdkValue
+            $si.Environment['ANDROID_AVD_HOME']=if($avdVerbatim){$pre+$avd}else{$avd}
+            $si.Environment['ANDROID_USER_HOME']=Join-Path $root 'user'
+            $si.Environment['ANDROID_EMULATOR_DISCOVERY_DIR']=if($discoveryVerbatim){$pre+(Join-Path $root 'discovery')}else{Join-Path $root 'discovery'}
+            if($test -eq 'sdk') {foreach($arg in @('-launcher-test','sdkCheck')){[void]$si.ArgumentList.Add($arg)}}else{[void]$si.ArgumentList.Add('-list-avds')}
+            try{$p=[Diagnostics.Process]::Start($si)}catch{return [pscustomobject]@{test=$test;label=$label;started=$false;exit=-1;observed=$false}}
+            $o=$p.StandardOutput.ReadToEndAsync();$e=$p.StandardError.ReadToEndAsync()
+            if (!$p.WaitForExit(15000)) {$p.Kill($true);throw 'Read-only official probe timeout'}
+            if(!$o.Wait(5000) -or !$e.Wait(5000)){throw 'Read-only output drain timeout'}
+            $report=$o.Result+[Environment]::NewLine+$e.Result
+            if($test -eq 'sdk'){
+              $observed=$false
+              if($report -match '(?m)^Android SDK location: (.+?)\. \(exists\)\s*$'){
+                $observed=(StripLocalPrefix ($matches[1])).Equals($sdk,[StringComparison]::OrdinalIgnoreCase)
+              }
+            }else{
+              $observed=($report -split '[\r\n]+' -contains 'LAP_PathProbe')
+            }
+            return [pscustomobject]@{test=$test;label=$label;started=$true;exit=$p.ExitCode;observed=$observed}
+          }
+          $results=@(
+            (Probe 'normal' $false $false $false $false 'sdk'),
+            (Probe 'sdk-verbatim' $true $false $false $false 'sdk'),
+            (Probe 'exe-verbatim' $false $false $false $true 'sdk'),
+            (Probe 'all-verbatim' $true $true $true $true 'sdk'),
+            (Probe 'normal' $false $false $false $false 'avd'),
+            (Probe 'avd-verbatim' $false $true $false $false 'avd'),
+            (Probe 'discovery-verbatim' $false $false $true $false 'avd'),
+            (Probe 'exe-verbatim' $false $false $false $true 'avd'),
+            (Probe 'sdk-verbatim' $true $false $false $false 'avd'),
+            (Probe 'exact-production-physical-path-spellings' $false $true $true $true 'avd'),
+            (Probe 'all-verbatim' $true $true $true $true 'avd')
+          )
+          foreach($r in $results){$summary="test=$($r.test) case=$($r.label) started=$($r.started) exit=$($r.exit) observed=$($r.observed)";Write-Host $summary;$summary >> $env:GITHUB_STEP_SUMMARY}
+          $baseline=@($results|Where-Object label -eq normal)
+          if(@($baseline|Where-Object {!$_.started -or !$_.observed}).Count){throw 'Ordinary path baseline failed; path comparison inconclusive'}
+          Write-Host 'No guest, ADB invocation, Google account, or raw path diagnostic was used.'
