@@ -489,6 +489,19 @@ pub fn sdk_repair_smoke()->bool {
         }).ok()?;
         let after=detect(&c).ok()?;
         if after.managed_platform_tools_missing||after.existing_runtime.is_none()||!multi::required_managed_packages(&c).is_empty()||fs::read(image.join("system.img")).ok()?!=b"preserve-image"||fs::read(owned.join("userdata-qemu.img")).ok()?!=b"preserve-owned-data"{return None;}
+        // Exercise the new recovery contract in the shipped executable, too.
+        // Rename only files created above in this disposable fixture.
+        let system = image.join("system.img");
+        let saved = image.join("fixture-saved.img");
+        fs::rename(&system, &saved).ok()?;
+        let missing_image = detect(&c).ok()?;
+        if !missing_image.managed_runtime_needs_repair || missing_image.existing_runtime.is_some() { return None; }
+        fs::rename(&saved, &system).ok()?;
+        let restored = detect(&c).ok()?.existing_runtime?;
+        if restored.avd_name != MANAGED_AVD || restored.avd_root.as_ref() != Some(&avd) { return None; }
+        let registration = avd.join("LAP_Auto.ini");
+        fs::rename(&registration, avd.join("fixture-saved.ini")).ok()?;
+        if detect(&c).is_ok() || fs::read(owned.join("userdata-qemu.img")).ok()? != b"preserve-owned-data" { return None; }
         Some(())
     })();
     result.is_some()
