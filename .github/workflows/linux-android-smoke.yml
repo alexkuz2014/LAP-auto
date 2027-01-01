@@ -87,6 +87,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo +1.101.0 test --locked -p lap-emulator --lib
           cargo +1.101.0 test --locked -p lap-emulator --test linux_hosted_boot --no-run
           # Never inspect a host-global registration. This is a new private
           # child temp root for precisely one disposable Rust test. Print only

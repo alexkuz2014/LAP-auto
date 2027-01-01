@@ -177,7 +177,7 @@ fn parse_strict(text: &str, config: &EmulatorConfig, identity: &RegistryIdentity
     let mut authorization = MetadataValue::<Ascii>::try_from(format!("Bearer {token}"))
         .map_err(|_| err("Invalid registry authentication metadata."))?;
     authorization.set_sensitive(true);
-    Ok((Session { port, authorization }, StrictEvidence { pid, writable_root: data, registration: record.to_path_buf(), jwks, port, fingerprint: auth_scope }))
+    Ok((Session { port, authorization, #[cfg(target_os = "linux")] listener:None }, StrictEvidence { pid, writable_root: data, registration: record.to_path_buf(), jwks, port, fingerprint: auth_scope }))
 }
 
 /// Only scan this invocation's private root (or its documented nested running
