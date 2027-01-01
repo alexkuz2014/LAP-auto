@@ -126,14 +126,36 @@ pub fn demo(home:Option<u32>,target:Option<u32>,case:DemoCase)->String {
     format!("Стенд: чужая тайная операция. Основной сервер {}, сервер цели {}. {} Модельных попыток: {}; подтверждений добычи: {}. В игре действий нет.",id(card.home),id(server),text(run.phase),run.inputs,run.credits)
 }
 pub const USAGE:&str="Стенд: covert <свой сервер или ?> <сервер операции или ?> <ready|timer|pending|success|lost|missing|cancel|limit|ally|mine|unknown-owner|unknown-state>";
+pub const CHECK_USAGE:&str="covert check <дом|?> <карта|?> <сервер владельца|?> <other|self|ally|?> <ready|timer|?> <остаток попыток|?>";
 pub fn command(args:&[&str])->Result<String,&'static str>{
-    let [a,b,c]=args else{return Err(USAGE)};
+    
     fn parse(s:&str)->Result<Option<u32>,&'static str> {
         if s=="?" {return Ok(None);}
         let s=s.strip_prefix('#').unwrap_or(s);
         if s.is_empty() || s.len()>10 || !s.bytes().all(|b|b.is_ascii_digit()) {return Err(USAGE);}
         s.parse::<NonZeroU32>().ok().map(|n|Some(n.get())).ok_or(USAGE)
     }
+    if let ["check",home,map,owner_server,relation,state,attempts]=args {
+        let home=parse(home)?.and_then(NonZeroU32::new);
+        let map=parse(map)?.and_then(NonZeroU32::new);
+        let owner_server=parse(owner_server)?.and_then(NonZeroU32::new);
+        let owner=match *relation {"other"=>Owner::Other,"self"=>Owner::SelfPlayer,"ally"=>Owner::Ally,"?"=>Owner::Unknown,_=>return Err(CHECK_USAGE)};
+        let availability=match *state {"ready"=>Availability::Ready,"timer"=>Availability::Running,"?"=>Availability::Unknown,_=>return Err(CHECK_USAGE)};
+        let remaining=if *attempts=="?" {None} else {
+            if attempts.is_empty() || attempts.len()>5 || !attempts.bytes().all(|b|b.is_ascii_digit()) {return Err(CHECK_USAGE);}
+            Some(attempts.parse::<u16>().map_err(|_|CHECK_USAGE)?)
+        };
+        // This is a one-shot advisory check of supplied data, not a trusted observation
+        // or a target key issued to the game. It creates no session and cannot dispatch.
+        let card=Card {home,map,key:owner_server.map(|server|Key{server,operation:NonZeroU32::MIN}),owner,availability,remaining};
+        let verdict=match gate(card) {
+            Err(why)=>text(Phase::Blocked(why)), Ok((_,Availability::Ready))=>"По введённым данным: цель на чужом сервере, доступна для ручной проверки.",
+            Ok(_)=>text(Phase::WaitForTimer),
+        };
+        return Ok(format!("Проверка условий без Android. {verdict} Ничего не отправлено. Ввод не доказывает результат налёта."));
+    }
+    if args.first()==Some(&"check") {return Err(CHECK_USAGE);}
+    let [a,b,c]=args else{return Err(USAGE)};
     Ok(demo(parse(a)?,parse(b)?,DemoCase::parse(c).ok_or(USAGE)?))
 }
 
@@ -235,5 +257,14 @@ mod tests{
         words[0].confidence=84.;assert_eq!(classify(&words).unwrap().measurement,None);
         words[0].text="O889".into();assert_eq!(classify(&words),None);
         words[0].text="#889".into();words.push(word("#998",130,11,45,13));assert_eq!(classify(&words),None);
+    }
+
+    #[test]fn check_home_map_and_owner_separately(){
+        assert!(command(&["check","112","137","137","other","ready","1"]).unwrap().contains("доступна для ручной проверки"));
+        for (map,owner,rel,state,n) in [("137","112","other","ready","1"),("112","137","other","ready","1"),("137","342","other","ready","1"),("137","?","other","ready","1"),("137","137","?","ready","1"),("137","137","other","?","1"),("137","137","other","ready","0"),("137","137","other","ready","?")] {
+            assert!(!command(&["check","112",map,owner,rel,state,n]).unwrap().contains("доступна для ручной проверки"));
+        }
+        assert!(command(&["check","112","137","137","other","timer","1"]).unwrap().contains("Таймер"));
+        assert!(command(&["check","112","137","137","other","ready","-3"]).is_err());
     }
 }
