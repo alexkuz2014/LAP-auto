@@ -1402,6 +1402,7 @@ impl LapApp {
                 if design::action(ui,"Обновить кадр",Icon::Refresh,true,!self.preview_busy).clicked(){self.request_frame();}
             }
         });
+        self.guide.models(ui,self.preview_busy);
         self.status_card(ui);
     }
     fn tools_view(&mut self,ui:&mut egui::Ui){
