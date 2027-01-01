@@ -2,6 +2,7 @@
 //! emulator, transport, coordinates or input capability. The displayed manifest
 //! is a ranking signal; winning does not guarantee any particular cargo.
 use crate::{Finding, Frame};
+mod history;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Good { Shard, Antitoxin, Grain, Timber, Herb, Resources, Coin, Order, Gear }
@@ -226,6 +227,7 @@ pub(crate) fn inspect(f:&Frame<'_>)->Option<Finding>{
         return (button && panel(f)).then_some(Finding{measurement:None,scene:"Караван: карточка груза",detail:"Виден префикс сервера и кнопка грабежа. Это предложение груза, не боевой отчёт. Количество и доступность не подтверждены.",target:None});
     }
     if !f.valid() || f.height<=f.width || occluded(f){return None;}
+    if let Some(history)=history::inspect(f){return Some(history);}
     let anchors=band(f,"trade",630,820,20,90)&&band(f,"caravan",790,995,20,90)
         &&band(f,"plunder",25,300,96,178)&&band(f,"attempts",210,470,96,178)
         &&band(f,"exclude",40,250,161,235)&&band(f,"caravans",195,470,161,235)
