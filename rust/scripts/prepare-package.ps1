@@ -64,6 +64,7 @@ $packageDocs = @(
     'docs/SAAS-ARCHITECTURE.md'
     'docs/MULTI-RUNTIME.md'
     'docs/multi-telegram-preview.md'
+    'docs/windows-sdk-repair.md'
     'docs/GAMEPLAY.md'
     'docs/TELEGRAM-SETUP.md'
     'docs/PLAN-TRANSFER.md'

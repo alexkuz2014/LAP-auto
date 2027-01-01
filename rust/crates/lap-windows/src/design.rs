@@ -221,14 +221,14 @@ pub fn icon_button(ui:&mut Ui,icon:Icon,tip:&str,enabled:bool)->Response {
     if response.has_focus(){ui.painter().rect_stroke(rect,9,Stroke::new(2.0,VIOLET),egui::StrokeKind::Inside);}
     response.on_hover_text(tip)
 }
-pub fn tab_item(ui:&mut Ui,tab:Tab,selected:Tab,width:f32)->Response {
-    let (label,icon)=match tab {Tab::Overview=>("Обзор",Icon::Overview),Tab::Device=>("Экран",Icon::Device),Tab::Tools=>("План",Icon::Planner),Tab::Settings=>("Настройки",Icon::Settings)};
-    let (rect,response)=ui.allocate_exact_size(Vec2::new(width.max(60.0),53.0),Sense::click());
+pub fn tab_item(ui:&mut Ui,tab:Tab,selected:Tab,width:f32,enabled:bool)->Response {
+    let (label,icon)=match tab {Tab::Overview=>("Главная",Icon::Overview),Tab::Device=>("Игра",Icon::Device),Tab::Tools=>("План",Icon::Planner),Tab::Settings=>("Настройки",Icon::Settings)};
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(width.max(60.0),53.0),if enabled{Sense::click()}else{Sense::hover()});
     let active=tab==selected;
-    if active || response.hovered() {ui.painter().rect_filled(rect,10,if active{ACCENT_DARK}else{CARD});}
-    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,true,active,label));
+    if enabled&&(active || response.hovered()) {ui.painter().rect_filled(rect,10,if active{ACCENT_DARK}else{CARD});}
+    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,enabled,active,label));
     if response.has_focus(){ui.painter().rect_stroke(rect,10,Stroke::new(2.0,VIOLET),egui::StrokeKind::Inside);}
-    let color=if active{ACCENT}else{MUTED};
+    let color=if !enabled{Color32::from_rgb(112,105,117)}else if active{ACCENT}else{MUTED};
     let ir=Rect::from_center_size(egui::pos2(rect.center().x,rect.top()+16.0),egui::vec2(21.0,21.0));
     paint_icon(ui.painter(),ir,icon,color);
     ui.painter().text(egui::pos2(rect.center().x,rect.bottom()-10.0),Align2::CENTER_CENTER,label,FontId::proportional(11.5),color);
@@ -289,4 +289,21 @@ pub fn notice(ui:&mut Ui,title:&str,text:&str,color:Color32){
             ui.label(egui::RichText::new(title).size(12.).strong().color(color));
             ui.label(egui::RichText::new(text).size(13.).color(TEXT));
         });
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    #[test]
+    fn main_action_is_keyboard_activated_and_disabled_action_is_not(){
+        let ctx=egui::Context::default();configure(&ctx);
+        for enabled in [true,false]{
+            let mut fired=false;
+            let input=|events|egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(360.,720.))),events,..Default::default()};
+            let _=ctx.run(input(vec![]),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{let r=action(ui,"Настроить Android",Icon::Download,true,enabled);r.request_focus();});});
+            let _=ctx.run(input(vec![egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{fired=action(ui,"Настроить Android",Icon::Download,true,enabled).clicked();});});
+            assert_eq!(fired,enabled);
+            let _=ctx.run(input(vec![egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:egui::Modifiers::NONE}]),|_|{});
+        }
+    }
 }

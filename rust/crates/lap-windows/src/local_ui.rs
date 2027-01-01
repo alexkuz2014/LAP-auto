@@ -14,7 +14,8 @@ pub enum LocalCommand { Execute(LocalAction), SetTracker(Option<String>) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section { Tasks, Resources, Calculators, Reminders, Tracker, Journal, Transfer, Lab }
 impl Section {
-    const ALL:[Self;8]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal,Self::Transfer,Self::Lab];
+    const BASIC:[Self;5]=[Self::Tasks,Self::Resources,Self::Reminders,Self::Journal,Self::Transfer];
+    #[cfg(test)] const ALL:[Self;8]=[Self::Tasks,Self::Resources,Self::Calculators,Self::Reminders,Self::Tracker,Self::Journal,Self::Transfer,Self::Lab];
     fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка",Self::Transfer=>"Перенос профиля",Self::Lab=>"Лаборатория"}}
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -24,6 +25,7 @@ impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время �
 pub struct LocalUi {
     transfer: transfer::TransferUi,
     routine:RoutineUi,
+    lab_open:bool,
     section:Section, category:Category, profile:String, task_label:String, task_minutes:String, task_id:String,
     resource:String, amount:String, delta:String, calculator:Calculator, a:String,b:String,c:String,
     reminder_category:Category, reminder_label:String, reminder_minutes:String, reminder_id:String,
@@ -32,7 +34,7 @@ pub struct LocalUi {
     pub(crate) result:String,
 }
 impl Default for LocalUi {
-    fn default()->Self{Self{transfer:Default::default(),routine:RoutineUi::default(),section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
+    fn default()->Self{Self{transfer:Default::default(),routine:RoutineUi::default(),lab_open:false,section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
         resource:"grain".into(),amount:"100".into(),delta:"+10".into(),calculator:Calculator::Time,a:"60".into(),b:"100".into(),c:"20".into(),
         reminder_category:Category::Shield,reminder_label:String::new(),reminder_minutes:"30".into(),reminder_id:String::new(),
         tracker_key:String::new(),uid:String::new(),server:String::new(),tag:String::new(),ready:false,busy:false,persistent:false,tracker_enabled:false,
@@ -67,8 +69,8 @@ impl LocalUi {
     pub(crate) fn suspend_lab(&mut self){self.routine.suspend();}
     pub(crate) fn leave_plan(&mut self){self.suspend_lab(); self.transfer.clear();}
     pub fn draw(&mut self,ui:&mut egui::Ui, session:Option<&lap_local::LocalSaas>)->Option<LocalCommand>{
-        design::section(ui,"Мой план","Задачи, запасы и расчёты на этом компьютере.");
-        egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).height(340.0).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::ALL{ui.selectable_value(&mut self.section,section,section.name());}});
+        design::section(ui,"Мой план","Задачи, запасы и напоминания. Без Android.");
+        egui::ComboBox::from_id_salt("local-section").width(ui.available_width()).height(340.0).selected_text(self.section.name()).show_ui(ui,|ui|{for section in Section::BASIC{ui.selectable_value(&mut self.section,section,section.name());}});
         if self.section!=Section::Transfer { self.transfer.clear(); }
         if self.section==Section::Lab{
             self.routine.draw(ui);
@@ -106,6 +108,16 @@ impl LocalUi {
             ui.label(egui::RichText::new(&self.result).size(12.5).color(if self.result.starts_with("Ошибка"){design::ERROR}else{design::TEXT}));
             design::muted(ui,"Планирование и расчёты не выполняют действия в игре. Не вводите секреты в описания.");
         });
+        next
+    }
+    /// Optional utilities live together in Settings. Closing the laboratory
+    /// pauses any model immediately; no hidden catch-up action on return.
+    pub(crate) fn draw_advanced(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
+        if ui.selectable_label(self.lab_open,"Лаборатория").clicked(){self.lab_open=!self.lab_open;}
+        if self.lab_open{self.routine.draw(ui);}else{self.suspend_lab();}
+        let mut next=None;
+        ui.collapsing("Калькуляторы",|ui|{ui.add_enabled_ui(self.ready&&!self.busy,|ui|{next=self.calculators(ui);});design::muted(ui,&self.result);});
+        ui.collapsing("Tracker · только чтение",|ui|{ui.add_enabled_ui(self.ready&&!self.busy,|ui|{if let Some(cmd)=self.tracker(ui){next=Some(cmd);}});design::muted(ui,&self.result);});
         next
     }
     fn tasks(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
@@ -212,12 +224,17 @@ mod tests{
         }
         let mut candidates=Vec::new();
         for clipped in &out.shapes{points(&clipped.shape,label,clipped.clip_rect,&mut candidates);}
-        if matches!(label,"Обзор"|"План"){candidates.into_iter().max_by(|a,b|a.y.total_cmp(&b.y))}
+        if matches!(label,"Главная"|"План"){candidates.into_iter().max_by(|a,b|a.y.total_cmp(&b.y))}
         else{candidates.into_iter().min_by(|a,b|a.y.total_cmp(&b.y))}
     }
     fn click(app:&mut crate::LapApp,ctx:&egui::Context,t:&mut f64,label:&str){
         *t+=0.02;
-        let page=app_frame(app,ctx,*t,vec![]);
+        let mut page=app_frame(app,ctx,*t,vec![]);
+        for delta in [-180.,180.] {for _ in 0..8 {
+            if position(&page,label).is_some(){break;}
+            *t+=0.02;app_frame(app,ctx,*t,vec![egui::Event::PointerMoved(egui::pos2(185.,500.)),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,delta),modifiers:Default::default()}]);
+            *t+=0.02;page=app_frame(app,ctx,*t,vec![]);
+        }}
         let pos=position(&page,label).unwrap_or_else(||{
             let labels=page.shapes.iter().filter_map(|s|if let egui::Shape::Text(t)=&s.shape{Some((t.galley.text(),t.visual_bounding_rect().center(),s.clip_rect))}else{None}).collect::<Vec<_>>();
             panic!("missing visible control {label:?}; labels {labels:?}");
@@ -240,7 +257,7 @@ mod tests{
         let dir=tempfile::tempdir().unwrap();
         let path=dir.path().join("first.lapplan");
         fn open_transfer(app:&mut crate::LapApp,ctx:&egui::Context,t:&mut f64){
-            click(app,ctx,t,"Открыть план");
+            click(app,ctx,t,"План");
             click(app,ctx,t,"Задачи");
             click(app,ctx,t,"Перенос профиля");
         }
@@ -286,7 +303,7 @@ mod tests{
         run(SelectProfile{alias:"beta".into()});
         run(AddTask{category:lap_local::Category::Heroes,minutes:8,label:"Synthetic two".into()});
         run(SelectProfile{alias:"alpha".into()});
-        click(&mut a,&c,&mut t,"Открыть план"); click(&mut a,&c,&mut t,"Задачи"); click(&mut a,&c,&mut t,"Перенос профиля");
+        click(&mut a,&c,&mut t,"План"); click(&mut a,&c,&mut t,"Задачи"); click(&mut a,&c,&mut t,"Перенос профиля");
         a.local_ui.transfer.picks.push_back(None);
         click(&mut a,&c,&mut t,"Выгрузить активный профиль");
         assert!(!path.exists());
@@ -305,7 +322,8 @@ mod tests{
     fn native_device_tab_runs_three_city_stocks_without_an_account_or_emulator(){
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         let mut t=0.;
-        click(&mut app,&ctx,&mut t,"Экран");
+        click(&mut app,&ctx,&mut t,"Настройки");
+        click(&mut app,&ctx,&mut t,"Дополнительные инструменты");
         assert!(app.guide.demo_message.is_none());
         click(&mut app,&ctx,&mut t,"Город · стенд");
         advance(&mut app,&ctx,&mut t);
@@ -331,7 +349,7 @@ mod tests{
         click(&mut app,&ctx,&mut t,"Стенд: получить награду");
         assert!(app.guide.demo_message.is_some() && app.guide.demo_message.as_deref()!=Some(resources.as_str()));
         assert!(app.runtime.is_none() && app.privacy.mode()==crate::IDLE && app.bot_state==crate::BotState::Stopped);
-        click(&mut app,&ctx,&mut t,"Обзор");
+        click(&mut app,&ctx,&mut t,"Главная");
         assert!(app.guide.demo_message.is_none());
     }
     #[test]
@@ -339,10 +357,10 @@ mod tests{
         use lap_routines::{Stage,Status,Screen};
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         let mut t=0.0;
-        click(&mut app,&ctx,&mut t,"Открыть план");
-        click(&mut app,&ctx,&mut t,"Задачи");
+        click(&mut app,&ctx,&mut t,"Настройки");
+        click(&mut app,&ctx,&mut t,"Дополнительные инструменты");
         click(&mut app,&ctx,&mut t,"Лаборатория");
-        assert!(app.local_ui.section==Section::Lab);
+        assert!(app.local_ui.lab_open);
         // Initial go button must not produce a runner or an action without the grant.
         click(&mut app,&ctx,&mut t,"Запустить сценарий");
         assert_eq!(app.local_ui.routine.status(),None);
@@ -357,11 +375,11 @@ mod tests{
         assert_eq!(app.local_ui.routine.status(),Some(Status::Paused(Stage::VerifyOpen)));
         click(&mut app,&ctx,&mut t,"Продолжить сценарий");
         // Leaving Plan never causes a catch-up action on return.
-        click(&mut app,&ctx,&mut t,"Обзор");
+        click(&mut app,&ctx,&mut t,"Главная");
         assert!(app.tab==crate::Tab::Overview);
         for _ in 0..3{advance(&mut app,&ctx,&mut t);}
-        click(&mut app,&ctx,&mut t,"План");
-        assert!(app.tab==crate::Tab::Tools);
+        click(&mut app,&ctx,&mut t,"Настройки");
+        assert!(app.tab==crate::Tab::Settings);
         assert_eq!(app.local_ui.routine.status(),Some(Status::Paused(Stage::VerifyOpen)));
         assert_eq!(app.local_ui.routine.actions(),1);
         click(&mut app,&ctx,&mut t,"Продолжить сценарий");
@@ -396,8 +414,8 @@ mod tests{
         use lap_routines::{Failure,Status};
         let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         let mut t=0.0;
-        click(&mut app,&ctx,&mut t,"Открыть план");
-        click(&mut app,&ctx,&mut t,"Задачи");
+        click(&mut app,&ctx,&mut t,"Настройки");
+        click(&mut app,&ctx,&mut t,"Дополнительные инструменты");
         click(&mut app,&ctx,&mut t,"Лаборатория");
         click(&mut app,&ctx,&mut t,"Тестовые сценарии");
         // Disclosure animation settles before choosing an option.

@@ -209,7 +209,7 @@ pub(super) fn check_accel(runtime: &ProvisionedRuntime, cancel: &AtomicBool) -> 
 }
 
 fn validate_managed_package_directories(config: &ProvisionConfig) -> Result<(), ProvisionError> {
-    for name in ["user","licenses","emulator","system-images","system-images/android-35","system-images/android-35/google_apis_playstore","system-images/android-35/google_apis_playstore/x86_64","cmdline-tools","cmdline-tools/latest","cmdline-tools/latest/bin","cmdline-tools/latest/lib"] {
+    for name in ["user","licenses","emulator","platform-tools","system-images","system-images/android-35","system-images/android-35/google_apis_playstore","system-images/android-35/google_apis_playstore/x86_64","cmdline-tools","cmdline-tools/latest","cmdline-tools/latest/bin","cmdline-tools/latest/lib"] {
         let path=config.sdk_root.join(name);
         if fs::symlink_metadata(&path).is_ok() && !real_dir(&path) {return Err(err("Managed SDK contains an unsafe directory; refusing setup."));}
     }
@@ -221,8 +221,10 @@ fn install_official_packages(config: &ProvisionConfig, java: &Path, cancel: &Ato
     emit(progress,"licenses","An official SDK Manager console will open. Review each package license yourself; no answers are automated.");
     let mut licenses = java_command(config, java, false); licenses.arg("--licenses");
     wait_child(licenses, true, cancel, LICENSE_TIMEOUT, false)?;
-    emit(progress,"packages","Installing official Android Emulator and Google Play Android 15 (x86_64). This may take several minutes.");
-    let mut install = java_command(config, java, false); install.args(["--install", "--channel=0", "emulator", PLAY_IMAGE]);
+    let packages=super::multi::required_managed_packages(config);
+    if packages.is_empty(){return Ok(());}
+    emit(progress,"packages",if packages==[PLATFORM_TOOLS]{"Устанавливается только обязательный пакет Android SDK Platform-Tools. Существующий образ Android и AVD не пересоздаются."}else{"Installing official Android Emulator, required SDK Platform-Tools and Google Play Android 15 (x86_64). This may take several minutes."});
+    let mut install = java_command(config, java, false); install.args(["--install", "--channel=0"]).args(packages);
     wait_child(install, false, cancel, PACKAGE_TIMEOUT, false)
 }
 
