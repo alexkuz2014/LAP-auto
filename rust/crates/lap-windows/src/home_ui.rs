@@ -81,13 +81,13 @@ impl LapApp {
                 }
                 Step::SignIn=>{
                     ui.heading("Android подготовлен");
-                    design::muted(ui,"Откройте официальное окно Android, чтобы самостоятельно войти в Google и открыть игру. LAP не получает ваш пароль.");
+                    design::muted(ui,"Кнопка откроет окно Android. В нём откройте Play Маркет и нажмите «Войти». LAP не получает ваш пароль.");
                     if design::action(ui,"Войти в Google",Icon::Play,true,normal&&self.launch_settings(false).is_some()).clicked(){self.request_launch(false);}
                     if ui.link("Уже вошли? Запустить в фоне").clicked()&&normal&&self.launch_settings(true).is_some(){self.request_launch(true);}
                 }
                 Step::CloseLogin=>{
                     ui.heading("Войдите в официальном окне");
-                    design::muted(ui,"1. Завершите вход в Google и откройте игру в окне Android.\n2. Закройте именно окно Android, не LAP-auto.\n3. Вернитесь сюда и запустите в фоне.");
+                    design::muted(ui,"1. В Android: Play Маркет → Войти. Если уже вошли, откройте игру.\n2. Закончив, закройте только окно Android.\n3. Вернитесь сюда для запуска в фоне.");
                     if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                     ui.horizontal_wrapped(|ui|{
                         if ui.link("Проверить состояние Android").clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
