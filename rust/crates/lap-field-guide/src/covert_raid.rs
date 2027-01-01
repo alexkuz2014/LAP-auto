@@ -147,7 +147,8 @@ pub(crate) fn inspect(f:&crate::Frame<'_>)->Option<crate::Finding>{
     };
     let mut labels=f.words.iter().filter(|w|zone(w,300,0,700,110)&&w.text.strip_prefix('#').is_some_and(|s| 
         !s.is_empty() && s.len()<=10 && s.bytes().all(|b|b.is_ascii_digit()) && s.parse::<NonZeroU32>().is_ok()));
-    labels.next()?;if labels.next().is_some(){return None;}
+    let kingdom=labels.next()?;if labels.next().is_some(){return None;}
+    let measurement=if kingdom.confidence>=90. {kingdom.text.strip_prefix('#')?.parse::<NonZeroU32>().ok().map(|n|crate::Measurement::CovertMapKingdom(n.get()))}else{None};
     let member=f.words.iter().find(|w|zone(w,620,170,999,410)&&w.text.to_lowercase()=="члены")?;
     let alliance=f.words.iter().find(|w|zone(w,620,170,999,425)&&w.text.to_lowercase()=="альянса")?;
     if member.x.abs_diff(alliance.x)>f.width/20 || alliance.y<=member.y || alliance.y-member.y>f.height/18 {return None;}
@@ -163,7 +164,7 @@ pub(crate) fn inspect(f:&crate::Frame<'_>)->Option<crate::Finding>{
     if !(header[2]>header[0]&&header[0]>header[1]&&header[2]-header[1]>=28){return None;}
     Some(crate::Finding{scene:"Карта королевства: добыча тайной операции",
         detail:"Видна карточка добычи на карте. Номер карты не подтверждает сервер владельца, готовность или получение награды.",
-        target:None,measurement:None})
+        target:None,measurement})
 }
 
 #[cfg(test)]
@@ -219,5 +220,20 @@ mod tests{
         let rgba=vec![200;320*480*4];
         let f=crate::Frame{width:320,height:480,rgba:&rgba,words:&[]};
         assert_eq!(inspect(&f),None);
+    }
+
+    #[test]fn map_kingdom_is_read_only_not_an_owner_or_receipt(){
+        let word=|s:&str,x,y,w,h|crate::Word{text:s.into(),x,y,w,h,confidence:97.};
+        let mut words=vec![word("#889",176,10,48,13),word("Члены",315,125,44,12),word("альянса",315,141,49,12),word("Добыча",90,250,46,12)];
+        let mut pixels=[40,80,40,255].repeat(400*500);
+        for (x,y,color) in [(182,256,[185,201,219,255]),(228,256,[185,201,219,255]),(182,214,[176,145,212,255])]{
+            let i=(400*y+x)*4;pixels[i..i+4].copy_from_slice(&color);
+        }
+        let classify=|w:&[crate::Word]|inspect(&crate::Frame{width:400,height:500,rgba:&pixels,words:w});
+        let f=classify(&words).unwrap();assert_eq!(f.target,None);
+        assert_eq!(f.measurement,Some(crate::Measurement::CovertMapKingdom(889)));
+        words[0].confidence=84.;assert_eq!(classify(&words).unwrap().measurement,None);
+        words[0].text="O889".into();assert_eq!(classify(&words),None);
+        words[0].text="#889".into();words.push(word("#998",130,11,45,13));assert_eq!(classify(&words),None);
     }
 }
