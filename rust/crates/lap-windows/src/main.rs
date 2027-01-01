@@ -249,6 +249,7 @@ fn support_class(code: &str) -> DevClass {
         "emu_avd_busy" => DevClass::AvdLocked,
         "emu_disk_space" => DevClass::ResourceLimit,
         "emu_acceleration" => DevClass::AccelUnavailable,
+        "emu_whpx_partition" => DevClass::HypervisorStartFailed,
         "emu_graphics" => DevClass::Graphics,
         "emu_dependency" | "emu_sdk_root" | "emu_unsupported_option" | "emu_preflight" => DevClass::SdkInvalid,
         "emu_spawn" => DevClass::Spawn, "emu_private_discovery" => DevClass::PrivateChannel,
@@ -1711,6 +1712,7 @@ mod tests {
         assert!(app.setup==SetupState::NeedInstall);assert!(!app.busy);assert!(app.runtime.is_none());
         assert!(app.setup_message.contains("Platform-Tools"));assert!(app.setup_message.contains("сохранит"));
         assert_eq!(support_class("emu_sdk_root"),DevClass::SdkInvalid);
+        assert_eq!(support_class("emu_whpx_partition"),DevClass::HypervisorStartFailed);
     }
     #[test]
     fn sdk_repair_is_the_same_single_local_click_path_with_consent() {
