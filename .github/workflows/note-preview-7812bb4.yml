@@ -1,0 +1,50 @@
+name: Append known Windows launch issue to 7812bb4 release notes
+# One-time metadata-only update; does not change tags or binary assets.
+on:
+  push:
+    branches: ['release/publish-7812bb4']
+    paths: ['.github/workflows/note-preview-7812bb4.yml']
+permissions: {}
+concurrency:
+  group: lap-release-7812bb4
+  cancel-in-progress: false
+jobs:
+  notes:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-7812bb4'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: '7812bb493a4552f145af110d608f29e4fb1cd96a'
+      RELEASE_TAG: 'v0.2.0-preview.20270101.7812bb4'
+    steps:
+      - name: Append the confirmed known issue without changing files or tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          s="$(mktemp -d)"
+          cd "$s"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" > before.json
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true and (.assets | length) == 4' before.json >/dev/null
+          jq -r .body before.json > notes.md
+          if ! grep -Fq 'Известная проблема Windows · запуск Android' notes.md; then
+            cat >> notes.md <<'NOTES'
+          
+          ### Известная проблема Windows · запуск Android
+          
+          На одном Windows-хосте безоконный запуск завершился преждевременно с кодом выхода 1 после успешной проверки аппаратного ускорения. Причина пока не установлена. Наличие успешного package CI не означает, что Android запускается на всех пользовательских ПК. Сохраните локальный диагностический журнал без токенов или паролей; исправление будет выпущено отдельной проверенной сборкой.
+          NOTES
+            gh release edit "$RELEASE_TAG" --repo "$REPO" --notes-file notes.md
+          fi
+          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" > after.json
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .prerelease == true and .draft == false and (.body | contains("Известная проблема Windows · запуск Android"))' after.json >/dev/null
+          jq -S '[.assets[]|{id,name,size,digest}] | sort_by(.id)' before.json > expected-assets.json
+          jq -S '[.assets[]|{id,name,size,digest}] | sort_by(.id)' after.json > actual-assets.json
+          cmp expected-assets.json actual-assets.json
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          echo "Verified release notes update; original tag and all four assets unchanged."
