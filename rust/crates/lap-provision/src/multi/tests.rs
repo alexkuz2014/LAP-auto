@@ -10,7 +10,7 @@ fn spec(name:&str)->ManagedAvdSpec{ManagedAvdSpec{name:name.into(),memory_mb:307
 fn fake_file(path:&Path,bytes:&[u8]){
     fs::create_dir_all(path.parent().unwrap()).unwrap();fs::write(path,bytes).unwrap();
 }
-fn fake_sdk(c:&ProvisionConfig){
+fn fake_android_packages(c:&ProvisionConfig){
     let tools=c.sdk_root.join("cmdline-tools/latest");
     for file in ["bin/sdkmanager.bat","bin/avdmanager.bat","lib/sdkmanager-classpath.jar","lib/avdmanager-classpath.jar","source.properties"] {
         fake_file(&tools.join(file),b"fixture, not an executable");
@@ -25,6 +25,11 @@ fn fake_sdk(c:&ProvisionConfig){
     fake_file(&image.join("source.properties"),b"SystemImage.TagId=google_apis_playstore\nSystemImage.Abi=x86_64\nAndroidVersion.ApiLevel=35\n");
     fake_file(&image.join("package.xml"),format!("<repository><localPackage path=\"{PLAY_IMAGE}\"/></repository>").as_bytes());
 }
+fn fake_platform_tools(c:&ProvisionConfig){
+    fake_file(&c.sdk_root.join("platform-tools/source.properties"),b"Pkg.Revision=37.0.1\n");
+    fake_file(&c.sdk_root.join("platform-tools/package.xml"),b"<repository><localPackage path='platform-tools'/></repository>");
+}
+fn fake_sdk(c:&ProvisionConfig){fake_android_packages(c);fake_platform_tools(c)}
 fn fake_avd(c:&ProvisionConfig,name:&str){
     let dir=c.avd_root.join(format!("{name}.avd"));fs::create_dir(&dir).unwrap();
     fake_file(&c.avd_root.join(format!("{name}.ini")),format!("path={}\n",dir.display()).as_bytes());
@@ -91,4 +96,22 @@ fn retry_verifies_packages_before_calling_any_installer() {
     assert!(!c.avd_root.join("LAP_Auto.ini").exists());
     assert!(!prepare_managed_packages(&c, || panic!("verified SDK must not reopen licenses or run SDK Manager")).unwrap());
     assert!(!c.avd_root.join("LAP_Auto.ini").exists());
+}
+
+#[test]
+fn legacy_sdk_repair_never_replaces_verified_image_or_existing_avd(){
+    let (_temp,mut c)=fixture();fake_android_packages(&c);fake_avd(&c,"LAP_Auto");
+    assert!(verified_managed_android_packages(&c));assert!(!verified_managed_sdk(&c));
+    let plan=plan_managed_avds(&c,&[spec("LAP_Auto")]).unwrap();
+    assert!(!plan.sdk_ready);assert!(plan.requires_license_review);
+    assert!(matches!(plan.entries[0].action,ManagedAvdAction::ReuseExisting(_)));
+    assert_eq!(required_managed_packages(&c),[PLATFORM_TOOLS]);
+    assert!(prepare_managed_packages(&c,||panic!("license gate must precede repair")).is_err());
+    let image=fs::read(managed_image_dir(&c).join("system.img")).unwrap();
+    let data=c.avd_root.join("LAP_Auto.avd/userdata-qemu.img");let before=fs::read(&data).unwrap();
+    c.review_licenses=true;
+    assert!(prepare_managed_packages(&c,||{fake_platform_tools(&c);Ok(())}).unwrap());
+    assert!(verified_managed_sdk(&c));assert!(required_managed_packages(&c).is_empty());
+    assert_eq!(fs::read(&data).unwrap(),before);assert_eq!(fs::read(managed_image_dir(&c).join("system.img")).unwrap(),image);
+    assert!(detect(&c).unwrap().existing_runtime.is_some());
 }

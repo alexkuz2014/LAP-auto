@@ -17,6 +17,7 @@ pub const SDK_TERMS_URL: &str = "https://developer.android.com/studio/#command-t
 pub const JAVA_PREREQUISITE_URL: &str = "https://developer.android.com/studio";
 pub const ACCELERATION_HELP_URL: &str = "https://developer.android.com/studio/run/emulator-acceleration";
 pub const MANAGED_AVD: &str = "LAP_Auto";
+pub const PLATFORM_TOOLS: &str = "platform-tools";
 pub const PLAY_IMAGE: &str = "system-images;android-35;google_apis_playstore;x86_64";
 // Published checksum on https://developer.android.com/studio/ for Windows.
 // Intentionally pin the immutable build, not a mutable latest URL or checksum.
@@ -57,6 +58,8 @@ pub struct ProvisionPlan {
     /// Existing eligible SDK and uniquely identified Play AVD, without edits.
     pub existing_runtime: Option<ProvisionedRuntime>,
     pub java_home: Option<PathBuf>,
+    /// Structurally intact managed AVD needs an official SDK prerequisite.
+    pub managed_platform_tools_missing: bool,
     pub managed_sdk_root: PathBuf,
     pub managed_avd_root: PathBuf,
 }
@@ -175,6 +178,22 @@ fn emulator_at(sdk: &Path) -> Option<PathBuf> {
     let path = sdk.join("emulator").join(exe_name("emulator"));
     (sdk.is_absolute() && real_file(&path)).then_some(path)
 }
+// AOSP ConfigDirs::isValidSdkRoot needs the platform-tools directory even
+// when the application never invokes adb. Refuse an empty placeholder.
+fn platform_tools_present(sdk:&Path)->bool {
+    let package=sdk.join(PLATFORM_TOOLS);
+    real_dir(&package) && read_small(&package.join("source.properties"))
+        .as_deref().and_then(|text|setting(text,"Pkg.Revision")).is_some_and(|revision|!revision.is_empty())
+}
+/// Read-only prerequisite check; no guest, ADB, path echo or mutation.
+pub fn check_runtime_sdk_dependency(runtime:&ProvisionedRuntime)->Result<(),ProvisionError>{
+    let Some(package)=runtime.emulator_path.parent().filter(|p|p.file_name().is_some_and(|n|n.eq_ignore_ascii_case("emulator"))) else {
+        return Err(err("Выберите официальный SDK/emulator/emulator.exe."));
+    };
+    let Some(sdk)=package.parent().filter(|p|p.is_absolute()) else {return Err(err("Нужен абсолютный путь к SDK."));};
+    if !platform_tools_present(sdk){return Err(err("В выбранном SDK отсутствует или повреждён обязательный Android SDK Platform-Tools. Для управляемой среды запустите подготовку SDK; данные AVD сохраняются. LAP-auto не выполняет команды ADB."));}
+    Ok(())
+}
 fn image_path(sdk: &Path, properties: &str) -> Option<PathBuf> {
     let relative = setting(properties, "image.sysdir.1")?.replace('\\', "/");
     let relative = relative.trim_end_matches('/');
@@ -216,7 +235,7 @@ fn external_sdk_roots() -> Vec<PathBuf> {
 fn unique_external_runtime(config: &ProvisionConfig) -> Option<ProvisionedRuntime> {
     let mut found = Vec::new();
     for sdk in external_sdk_roots() {
-        if emulator_at(&sdk).is_none() { continue; }
+        if emulator_at(&sdk).is_none() || !platform_tools_present(&sdk) { continue; }
         for root in default_avd_roots() {
             if root == config.avd_root { continue; }
             let Ok(entries) = fs::read_dir(&root) else { continue };
@@ -239,10 +258,12 @@ pub fn detect(config: &ProvisionConfig) -> Result<ProvisionPlan, ProvisionError>
     if !config.sdk_root.is_absolute() || !config.avd_root.is_absolute() || config.sdk_root == config.avd_root {
         return Err(err("Separate absolute SDK and AVD directories are required."));
     }
-    let existing_runtime = runtime_at(&config.sdk_root, &config.avd_root, MANAGED_AVD)
-        .or_else(|| unique_external_runtime(config));
+    let managed=runtime_at(&config.sdk_root,&config.avd_root,MANAGED_AVD);
+    let managed_platform_tools_missing=managed.is_some() && !platform_tools_present(&config.sdk_root);
+    // Never exchange a repairable owned AVD for an unrelated external account.
+    let existing_runtime=if managed_platform_tools_missing {None}else{managed.or_else(||unique_external_runtime(config))};
     let java_home = java_candidates(config).iter().find_map(|candidate| java_at(candidate));
-    Ok(ProvisionPlan { existing_runtime, java_home, managed_sdk_root: config.sdk_root.clone(), managed_avd_root: config.avd_root.clone() })
+    Ok(ProvisionPlan { existing_runtime, java_home, managed_platform_tools_missing, managed_sdk_root: config.sdk_root.clone(), managed_avd_root: config.avd_root.clone() })
 }
 
 #[cfg(test)]
@@ -393,3 +414,42 @@ pub fn provision(config: &ProvisionConfig, cancel: &AtomicBool, progress: impl F
 
 #[cfg(test)]
 mod tests;
+
+// Shipping CLI regression: a synthetic old SDK and existing profile, never
+// an installed user SDK or real AVD. Only fixture metadata is written.
+pub fn sdk_repair_smoke()->bool {
+    let result=(||->Option<()>{
+        let dir=tempfile::tempdir().ok()?;let root=fs::canonicalize(dir.path()).ok()?;
+        let sdk=root.join("sdk");let avd=root.join("avd");
+        let mut c=ProvisionConfig{sdk_root:sdk.clone(),avd_root:avd.clone(),java_home:None,review_licenses:false};
+        let put=|p:&Path,data:&[u8]|->Option<()>{fs::create_dir_all(p.parent()?).ok()?;fs::write(p,data).ok()?;Some(())};
+        let tools=sdk.join("cmdline-tools/latest");
+        for file in ["bin/sdkmanager.bat","bin/avdmanager.bat","lib/sdkmanager-classpath.jar","lib/avdmanager-classpath.jar","source.properties"] {put(&tools.join(file),b"fixture")?;}
+        put(&tools.join(PIN_MARKER),TOOLS_SHA256.as_bytes())?;
+        let emulator=sdk.join("emulator");
+        put(&emulator.join(exe_name("emulator")),b"fixture")?;
+        put(&emulator.join(exe_name("emulator-check")),b"fixture")?;
+        put(&emulator.join("package.xml"),b"<repository><localPackage path='emulator'/></repository>")?;
+        let image=sdk.join("system-images/android-35/google_apis_playstore/x86_64");
+        put(&image.join("system.img"),b"preserve-image")?;
+        put(&image.join("source.properties"),b"SystemImage.TagId=google_apis_playstore\nSystemImage.Abi=x86_64\nAndroidVersion.ApiLevel=35\n")?;
+        put(&image.join("package.xml"),format!("<repository><localPackage path='{PLAY_IMAGE}'/></repository>").as_bytes())?;
+        let owned=avd.join("LAP_Auto.avd");
+        put(&avd.join("LAP_Auto.ini"),format!("path={}\n",owned.display()).as_bytes())?;
+        put(&owned.join("config.ini"),b"image.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n")?;
+        put(&owned.join("userdata-qemu.img"),b"preserve-owned-data")?;
+        let before=detect(&c).ok()?;
+        if !before.managed_platform_tools_missing||before.existing_runtime.is_some()||multi::required_managed_packages(&c)!=[PLATFORM_TOOLS]{return None;}
+        if multi::prepare_managed_packages(&c,||panic!("license gate missing")).is_ok(){return None;}
+        c.review_licenses=true;
+        multi::prepare_managed_packages(&c,||{
+            put(&sdk.join("platform-tools/source.properties"),b"Pkg.Revision=37.0.1\n").ok_or_else(||err("fixture write failed"))?;
+            put(&sdk.join("platform-tools/package.xml"),b"<repository><localPackage path='platform-tools'/></repository>").ok_or_else(||err("fixture write failed"))?;
+            Ok(())
+        }).ok()?;
+        let after=detect(&c).ok()?;
+        if after.managed_platform_tools_missing||after.existing_runtime.is_none()||!multi::required_managed_packages(&c).is_empty()||fs::read(image.join("system.img")).ok()?!=b"preserve-image"||fs::read(owned.join("userdata-qemu.img")).ok()?!=b"preserve-owned-data"{return None;}
+        Some(())
+    })();
+    result.is_some()
+}

@@ -61,8 +61,16 @@ fn fake_managed_runtime_detected_without_execution() {
     fs::write(avd.join("LAP_Auto.ini"),format!("path={}\n",dir.display())).unwrap();
     fs::write(dir.join("config.ini"),"image.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n").unwrap();
     fs::create_dir_all(java.join("bin")).unwrap(); fs::write(java.join("bin").join(exe_name("java")),b"fixture").unwrap(); fs::write(java.join("release"),"JAVA_VERSION=\"21.0.1\"\n").unwrap();
+    let missing=detect(&config).unwrap();
+    assert!(missing.managed_platform_tools_missing);assert!(missing.existing_runtime.is_none());
+    assert!(runtime_at(&sdk,&avd,MANAGED_AVD).is_some());
+    fs::create_dir(sdk.join("platform-tools")).unwrap();
+    assert!(detect(&config).unwrap().managed_platform_tools_missing);
+    fs::write(sdk.join("platform-tools/source.properties"),"Pkg.Revision=37.0.1\n").unwrap();
     let plan=detect(&config).unwrap();
+    assert!(!plan.managed_platform_tools_missing);
     assert_eq!(plan.java_home,Some(java)); let runtime=plan.existing_runtime.unwrap();
+    assert!(check_runtime_sdk_dependency(&runtime).is_ok());
     assert_eq!(runtime.avd_name,MANAGED_AVD); assert_eq!(runtime.avd_root,Some(avd.clone()));
     assert!(runtime_at(&sdk,&avd,"unrelated").is_none());
     fs::write(avd.join("LAP_Auto.ini"),"path=/not/our/avd\n").unwrap();
@@ -85,3 +93,6 @@ fn extractor_rejects_symlink_and_mixed_java_roots() {
     let mut out=zip.finish().unwrap(); out.set_position(0);
     assert!(extract_archive_kind(out,root.path(),&cancel,ArchiveKind::Java).is_err());
 }
+
+#[test]
+fn packaged_sdk_repair_preserves_fixture(){assert!(sdk_repair_smoke());}

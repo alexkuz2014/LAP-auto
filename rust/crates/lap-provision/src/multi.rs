@@ -178,7 +178,7 @@ fn real_chain(base:&Path,relative:&str)->bool {
     true
 }
 
-pub(super) fn verified_managed_sdk(config:&ProvisionConfig)->bool {
+pub(super) fn verified_managed_android_packages(config:&ProvisionConfig)->bool {
     if roots_structurally_managed(config).is_err(){return false}
     let tools=config.sdk_root.join("cmdline-tools/latest");
     if !real_chain(&config.sdk_root,"cmdline-tools/latest/lib") || !real_chain(&config.sdk_root,"cmdline-tools/latest/bin")
@@ -198,16 +198,25 @@ pub(super) fn verified_managed_sdk(config:&ProvisionConfig)->bool {
         && setting(&properties,"AndroidVersion.ApiLevel")==Some("35")
 }
 
+pub(super) fn verified_managed_sdk(config:&ProvisionConfig)->bool {
+    verified_managed_android_packages(config) && real_chain(&config.sdk_root,PLATFORM_TOOLS)
+        && platform_tools_present(&config.sdk_root)
+        && package_metadata_matches(&config.sdk_root.join("platform-tools/package.xml"),PLATFORM_TOOLS)
+}
+pub(super) fn required_managed_packages(config:&ProvisionConfig)->Vec<&'static str>{
+    if verified_managed_sdk(config){vec![]}
+    else if verified_managed_android_packages(config){vec![PLATFORM_TOOLS]}
+    else {vec!["emulator",PLAY_IMAGE,PLATFORM_TOOLS]}
+}
 // The SDK may already be complete after the acceleration or AVD step failed.
 // Never run sdkmanager (including license review) for an already verified SDK.
-#[cfg(any(windows, test))]
 pub(super) fn prepare_managed_packages(
     config: &ProvisionConfig, install: impl FnOnce() -> Result<(), ProvisionError>,
 ) -> Result<bool, ProvisionError> {
     if verified_managed_sdk(config) { return Ok(false); }
     if !config.review_licenses { return Err(err("Managed SDK setup requires explicit review of SDK terms and package licenses.")); }
     install()?;
-    if !verified_managed_sdk(config) { return Err(err("SDK Manager finished, but the emulator package or Google Play image did not verify. Check the managed SDK and retry; no AVD was created.")); }
+    if !verified_managed_sdk(config) { return Err(err("SDK Manager finished, but the emulator, Platform-Tools package or Google Play image did not verify. Check the managed SDK and retry; no AVD was created.")); }
     Ok(true)
 }
 
