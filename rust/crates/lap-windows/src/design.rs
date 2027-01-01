@@ -19,7 +19,7 @@ pub enum Tab { Overview, Device, Tools, Settings }
 #[derive(Clone, Copy)]
 pub enum Icon {
     Overview, Device, Planner, Settings, Bot, Shield, Refresh, Play, Stop, Download,
-    Check, Eye, Close, Back, Home, Key, Link, Search, Copy, Arrow, Alert,
+    Check, Eye, Close, Back, Home, Key, Link, Search, Copy, Arrow, Alert, Caravan, Covert, Harvest, Pursuit,
 }
 
 pub fn configure(ctx: &egui::Context) {
@@ -91,6 +91,10 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Search => {p.circle_stroke(at(0.42,0.42),radius(0.26),s);path(p,rect,&[[0.62,0.62],[0.85,0.85]],s);}
         Icon::Copy => {icon_rect(p,rect,0.32,0.28,0.54,0.58,s);path(p,rect,&[[0.18,0.68],[0.18,0.12],[0.70,0.12],[0.70,0.20]],s);}
         Icon::Arrow => {path(p,rect,&[[0.20,0.50],[0.82,0.50]],s);path(p,rect,&[[0.55,0.22],[0.82,0.50],[0.55,0.78]],s);}
+        Icon::Caravan => { icon_rect(p,rect,0.12,0.23,0.58,0.47,s);path(p,rect,&[[0.70,0.40],[0.83,0.40],[0.92,0.55],[0.92,0.70],[0.70,0.70]],s);p.circle_stroke(at(0.30,0.77),radius(0.105),s);p.circle_stroke(at(0.77,0.77),radius(0.105),s); }
+        Icon::Covert => { icon_rect(p,rect,0.11,0.27,0.78,0.61,s);path(p,rect,&[[0.33,0.27],[0.33,0.12],[0.67,0.12],[0.67,0.27]],s);path(p,rect,&[[0.12,0.48],[0.88,0.48]],s);icon_rect(p,rect,0.42,0.40,0.16,0.19,s); }
+        Icon::Harvest => { path(p,rect,&[[0.51,0.91],[0.51,0.14]],s);path(p,rect,&[[0.51,0.51],[0.27,0.36],[0.12,0.16],[0.34,0.20],[0.51,0.40]],s);path(p,rect,&[[0.51,0.74],[0.75,0.58],[0.90,0.38],[0.68,0.42],[0.51,0.62]],s); }
+        Icon::Pursuit => { p.circle_stroke(at(0.62,0.45),radius(0.26),s);path(p,rect,&[[0.62,0.30],[0.70,0.45],[0.62,0.60],[0.54,0.45],[0.62,0.30]],s);path(p,rect,&[[0.12,0.26],[0.32,0.26]],s);path(p,rect,&[[0.06,0.45],[0.27,0.45]],s);path(p,rect,&[[0.17,0.65],[0.34,0.65]],s); }
         Icon::Alert => {p.circle_stroke(at(0.5,0.5),radius(0.39),s);path(p,rect,&[[0.5,0.27],[0.5,0.54]],s);p.circle_filled(at(0.5,0.70),radius(0.045),color);}
     }
 }
@@ -258,4 +262,31 @@ pub fn app_icon()->egui::IconData {
         rgba.extend_from_slice(&[color.r(),color.g(),color.b(),alpha]);
     }}
     egui::IconData{rgba,width:64,height:64}
+}
+
+/// Compact two-column navigation. The label is laid out within the tile rather
+/// than determining its width; no horizontal scroll at phone-sized widths.
+pub fn choice_tile(ui:&mut Ui,label:&str,icon:Icon,active:bool,width:f32)->Response {
+    let (r,response)=ui.allocate_exact_size(egui::vec2(width.max(64.),52.),Sense::click());
+    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,true,active,label));
+    let fill=if active{ACCENT_DARK}else if response.hovered(){CARD}else{PANEL};
+    let stroke=if active{ACCENT}else if response.hovered(){VIOLET}else{BORDER};
+    let ink=if active{ACCENT}else{TEXT};
+    ui.painter().rect_filled(r,10,fill);
+    ui.painter().rect_stroke(r,10,Stroke::new(1.0,stroke),egui::StrokeKind::Inside);
+    if response.has_focus(){ui.painter().rect_stroke(r.shrink(2.),8,Stroke::new(2.,VIOLET),egui::StrokeKind::Inside);}
+    let icon_rect=Rect::from_center_size(egui::pos2(r.left()+18.,r.center().y),egui::vec2(21.,21.));
+    paint_icon(ui.painter(),icon_rect,icon,if active{ACCENT}else{VIOLET});
+    let g=ui.painter().layout(label.to_owned(),FontId::proportional(13.),ink,(r.width()-41.).max(12.));
+    ui.painter().with_clip_rect(r.shrink(3.)).galley(egui::pos2(r.left()+35.,r.center().y-g.size().y*0.5),g,ink);
+    response
+}
+/// A bounded readable result. No command output is rendered as a live status.
+pub fn notice(ui:&mut Ui,title:&str,text:&str,color:Color32){
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.,BORDER)).corner_radius(10)
+        .inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(12.).strong().color(color));
+            ui.label(egui::RichText::new(text).size(13.).color(TEXT));
+        });
 }

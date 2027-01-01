@@ -1,6 +1,8 @@
 //! Cross-kingdom Covert Ops: local scenario model + read-only recognition.
 //! No target coordinates, device calls, Telegram credentials or game input.
 use std::num::NonZeroU32;
+mod correlation;
+pub use correlation::{COMPARE_USAGE, RANK_USAGE, GOODS};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Owner { Other, SelfPlayer, Ally, Unknown }
@@ -128,6 +130,11 @@ pub fn demo(home:Option<u32>,target:Option<u32>,case:DemoCase)->String {
 pub const USAGE:&str="Стенд: covert <свой сервер или ?> <сервер операции или ?> <ready|timer|pending|success|lost|missing|cancel|limit|ally|mine|unknown-owner|unknown-state>";
 pub const CHECK_USAGE:&str="covert check <дом|?> <карта|?> <сервер владельца|?> <other|self|ally|?> <ready|timer|?> <остаток попыток|?>";
 pub fn command(args:&[&str])->Result<String,&'static str>{
+    if let Some((kind,tail))=args.split_first(){match *kind {
+        "compare"=>return correlation::compare(tail),
+        "rank"=>return correlation::rank(tail),
+        _=>{}
+    }}
     
     fn parse(s:&str)->Result<Option<u32>,&'static str> {
         if s=="?" {return Ok(None);}
@@ -152,7 +159,7 @@ pub fn command(args:&[&str])->Result<String,&'static str>{
             Err(why)=>text(Phase::Blocked(why)), Ok((_,Availability::Ready))=>"По введённым данным: цель на чужом сервере, доступна для ручной проверки.",
             Ok(_)=>text(Phase::WaitForTimer),
         };
-        return Ok(format!("Проверка условий без Android. {verdict} Ничего не отправлено. Ввод не доказывает результат налёта."));
+        return Ok(format!("Проверка условий без Android. {verdict} Ничего не отправлено. Это базовая проверка, без текущей группы, лимита коробки и истории её взятия. Для сверки результата используйте compare."));
     }
     if args.first()==Some(&"check") {return Err(CHECK_USAGE);}
     let [a,b,c]=args else{return Err(USAGE)};

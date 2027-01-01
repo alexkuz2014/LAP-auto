@@ -75,6 +75,14 @@ expect_exit 0 bin/lap-auto-linux --expedition covert 244 243 pending
 expect_exit 0 bin/lap-auto-linux --expedition thieves lost 8
 expect_exit 0 bin/lap-auto-linux --expedition gather grain:60,timber:35 complete 8
 expect_exit 2 bin/lap-auto-linux --expedition invalid
+# SDK-free planner route never starts or acquires a device.
+expect_exit 0 bin/lap-auto-linux --planner-only --check-config
+grep -Fq 'без Android' stdout
+expect_exit 2 bin/lap-auto-linux --planner-only --check-config --start
+expect_exit 2 bin/lap-auto-linux --planner-only --check-config --visible
+expect_exit 2 bin/lap-auto-linux --planner-only --check-config --avd-name SmokeOnly
+expect_exit 2 bin/lap-auto-linux --planner-only --allowed-user-ids 17
+
 expect_exit 0 bin/lap-auto-linux --check-config --config config
 expect_exit 0 bin/lap-auto-linux --check-config --visible --config config
 expect_exit 2 bin/lap-auto-linux --check-config --start --config config

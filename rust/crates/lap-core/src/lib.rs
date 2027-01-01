@@ -3,7 +3,7 @@ mod telegram;
 mod extensions;
 pub use extensions::ExtensionHub;
 
-pub use telegram::{discover_user_id, parse_allowlist, run_bot, run_bot_with_extension, run_scoped_bot, DeviceAction, DeviceResponse, ScopedDeviceControl, validate_token, BotConfig, BotExtension};
+pub use telegram::{discover_user_id, parse_allowlist, run_bot, run_bot_with_extension, run_planner_bot, run_scoped_bot, DeviceAction, DeviceResponse, ScopedDeviceControl, validate_token, BotConfig, BotExtension};
 
 use std::fmt;
 

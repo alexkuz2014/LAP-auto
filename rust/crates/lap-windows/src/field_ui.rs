@@ -31,7 +31,7 @@ impl Guide{
     pub fn reset(&mut self){self.expeditions=Default::default();self.world_plan=Default::default();self.focus=Focus::Any;self.result=None;self.job=None;self.path.clear();self.after.clear();self.pair_message=None;self.demo_message=None;}
     fn language(&mut self,ui:&mut egui::Ui){
         let before=(self.focus,self.lang);
-        egui::ComboBox::from_id_salt("inspect-resource").selected_text(self.focus.label()).show_ui(ui,|ui|{
+        egui::ComboBox::from_id_salt("inspect-resource").width(ui.available_width()).selected_text(self.focus.label()).show_ui(ui,|ui|{
             for item in Focus::ALL{ui.selectable_value(&mut self.focus,item,item.label());}
         });
         ui.horizontal(|ui|{
@@ -75,36 +75,43 @@ impl Guide{
         self.poll();
         let mut scan=false;
         design::card(ui,|ui|{
-            design::title(ui,Icon::Search,"Игровые сценарии");
-            design::muted(ui,"Найду доступный сбор или награду на знакомом экране. Ничего не нажму и не потрачу.");
+            design::title(ui,Icon::Search,"Распознавание игры");
+            design::muted(ui,if live{"Анализ одного свежего кадра, без действий в игре."}else{"Анализ игрового снимка без Android и Telegram."});
             let enabled=!busy&&self.job.is_none();
-            if design::action(ui,"Стенд: собрать три ресурса",Icon::Planner,false,enabled).clicked(){
-                self.demo_message=Some(model_receipts(stock::run_all()));
-            }
-            if design::action(ui,"Стенд: продукция мастерских",Icon::Planner,false,enabled).clicked(){
-                self.demo_message=Some(model_receipts(stock::run_workshops()));
-            }
-            if design::action(ui,"Стенд: получить награду",Icon::Planner,false,enabled).clicked(){
-                self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1.to_owned());
-            }
-            if let Some(text)=&self.demo_message{ui.strong("Только локальный стенд");design::muted(ui,text.as_str());}
-            self.expeditions.show(ui);
-            self.world_plan.show(ui);
-            design::muted(ui,"Распознавание игры: выберите ресурс или оставьте все сценарии.");
-            ui.add_enabled_ui(enabled,|ui|self.language(ui));
             if live{
+                ui.add_enabled_ui(enabled,|ui|self.language(ui));
                 if design::action(ui,"Распознать игровой экран",Icon::Search,true,enabled).clicked(){self.result=None;scan=true;}
             }else{
-                ui.collapsing("Проверить по своему снимку (PNG)",|ui|self.file(ui));
+                ui.collapsing("Проверить по своему снимку (PNG)",|ui|{
+                    ui.add_enabled_ui(enabled,|ui|self.language(ui));self.file(ui);
+                });
             }
             if self.job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
-            if let Some(text)=self.pair_message{ui.strong("Сравнение кадров, без действий");design::muted(ui,text);}
+            if let Some(text)=self.pair_message{design::notice(ui,"Сравнение кадров",text,design::VIOLET);}
             if let Some(a)=self.result {match a {
                 Ok(Some(r))=>{ui.strong(r.scene);design::muted(ui,r.detail);if let Some(m)=r.measurement{ui.label(m.display());}if let Some(t)=r.target{ui.label(format!("{} · {}, {}",t.label,t.x,t.y));}},
                 Ok(None)=>design::muted(ui,"Экран не распознан. Ничего не нажато. Проверьте язык и откройте игровой раздел."),
                 Err(e)=>design::muted(ui,e),
             }}
         });
+        if !live{self.models(ui,busy);}
         scan
+    }
+    /// Offline utilities sit below the real preview, so they cannot be mistaken
+    /// for controls on a live Android frame or crowd its primary controls away.
+    pub fn models(&mut self,ui:&mut egui::Ui,busy:bool){
+        design::card(ui,|ui|{
+            design::title(ui,Icon::Planner,"Локальные инструменты");
+            design::muted(ui,"Стенды и расчёты · не меняют игру или аккаунт.");
+            self.expeditions.show(ui);
+            let enabled=!busy&&self.job.is_none();
+            ui.collapsing("Город · стенд",|ui|{
+                if design::action(ui,"Стенд: собрать три ресурса",Icon::Harvest,false,enabled).clicked(){self.demo_message=Some(model_receipts(stock::run_all()));}
+                if design::action(ui,"Стенд: продукция мастерских",Icon::Planner,false,enabled).clicked(){self.demo_message=Some(model_receipts(stock::run_workshops()));}
+                if design::action(ui,"Стенд: получить награду",Icon::Check,false,enabled).clicked(){self.demo_message=Some(lap_field_guide::daily_sim::run_demo().1.to_owned());}
+                if let Some(text)=&self.demo_message{design::notice(ui,"Результат модели города",text,design::VIOLET);}
+            });
+            self.world_plan.show(ui);
+        });
     }
 }

@@ -68,3 +68,23 @@ fn explicitly_selected_config_must_be_owner_only() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("FAKE-TEST-TOKEN"));
     }
 }
+
+#[test]
+fn planner_only_needs_no_sdk_and_rejects_all_explicit_device_options() {
+    let good = cli().env("ANDROID_HOME","/not-installed").env("EMULATOR_PATH","/not-installed")
+        .env("AVD_NAME","-invalid").env("GRPC_PORT","bad").env("TRACKER_API_KEY","bad-private-key")
+        .args(["--planner-only","--check-config"]).output().unwrap();
+    assert!(good.status.success());
+    assert!(String::from_utf8_lossy(&good.stdout).contains("планировщика без Android"));
+    assert!(!String::from_utf8_lossy(&good.stderr).contains("bad-private-key"));
+    for options in [vec!["--start"],vec!["--visible"],vec!["--avd-name","x"],vec!["--emulator-path","/unused"],vec!["--grpc-port","0"]] {
+        let output=cli().args(["--planner-only","--check-config"]).args(options).output().unwrap();
+        assert_eq!(output.status.code(),Some(2));
+    }
+    let no_owner=cli().arg("--planner-only").output().unwrap();
+    assert_eq!(no_owner.status.code(),Some(2));
+    assert!(String::from_utf8_lossy(&no_owner.stderr).contains("ALLOWED_USER_IDS"));
+    let no_token=cli().args(["--planner-only","--allowed-user-ids","17"]).output().unwrap();
+    assert_eq!(no_token.status.code(),Some(2));
+    assert!(String::from_utf8_lossy(&no_token.stderr).contains("BOT_TOKEN"));
+}

@@ -307,6 +307,8 @@ mod tests{
         let mut t=0.;
         click(&mut app,&ctx,&mut t,"Экран");
         assert!(app.guide.demo_message.is_none());
+        click(&mut app,&ctx,&mut t,"Город · стенд");
+        advance(&mut app,&ctx,&mut t);
         click(&mut app,&ctx,&mut t,"Стенд: собрать три ресурса");
         assert!(app.guide.demo_message.is_some());
         let resources=app.guide.demo_message.clone().unwrap();
