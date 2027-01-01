@@ -210,3 +210,14 @@ fn pinned_aosp_protobuf_field_numbers() {
     assert_eq!(KeyboardEvent { event_type:2,key:"GoBack".into(),..Default::default() }.encode_to_vec(), [0x10,2,0x22,6,b'G',b'o',b'B',b'a',b'c',b'k']);
     assert_eq!(VmRunState { state:5 }.encode_to_vec(), [0x08,5]);
 }
+
+#[test]
+fn private_listener_preflight_checks_only_declared_ipv6_loopback() {
+    let listener=TcpListener::bind("[::1]:0").unwrap();
+    let port=listener.local_addr().unwrap().port();
+    let session=Session{port,authorization:MetadataValue::from_static(AUTH)};
+    assert!(startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());
+    drop(listener);
+    assert!(!startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());
+    assert!(!startup_listener_ready(&session,Instant::now()).unwrap());
+}
