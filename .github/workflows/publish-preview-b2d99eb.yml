@@ -1,0 +1,99 @@
+name: Publish verified b2d99eb preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-b2d99eb']
+    paths: ['.github/workflows/publish-preview-b2d99eb.yml']
+permissions: {}
+concurrency:
+  group: lap-release-b2d99eb
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-b2d99eb'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: 'b2d99eb1e275f2793805d19ae7a84022934fb657'
+      SOURCE_RUN: '53150232478'
+      RELEASE_TAG: 'v0.2.0-preview.20270101.b2d99eb'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18406326336 lap-auto-rust-windows-x64 172be41fb365a345d5647edc69eba650e39c2472ba6e03dbcacb007dd8e19052 12161379 LAP-auto-Windows-x64-b2d99eb.zip
+          fetch_archive 18405314138 lap-auto-rust-linux-x64 6f99e55e3eb713ffc7af7d99312d2e99251abe074b4de6984fe83f17081bc9e3 4076284 LAP-auto-Linux-x64-b2d99eb.zip
+          fetch_archive 18405652905 lap-auto-rust-linux-arm64 3a41657bb11ff3ca5d3e8573f6f421ce0c3013e7fa29f87e6749996bff4c3346 4030349 LAP-auto-Linux-arm64-b2d99eb.zip
+          sha256sum LAP-auto-Linux-arm64-b2d99eb.zip LAP-auto-Linux-x64-b2d99eb.zip LAP-auto-Windows-x64-b2d99eb.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          ## LAP-auto Preview — исправление запуска Windows и простой интерфейс (1 января 2027)
+
+          Исходный коммит: [b2d99eb1e275f2793805d19ae7a84022934fb657](https://github.com/alexkuz2014/LAP-auto/commit/b2d99eb1e275f2793805d19ae7a84022934fb657). Точные ZIP из [успешной нативной сборки 53150232478](https://github.com/alexkuz2014/LAP-auto/actions/runs/53150232478), опубликованы без пересборки. Предыдущий [7812bb4](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.7812bb4) сохранён.
+
+          ### Главная вместо множества кнопок
+
+          - Одно основное действие на **Главной** для текущего состояния: проверка, подготовка, вход Google, запуск в фоне, открытие экрана или повтор после ошибки. Настройки Telegram необязательны. Разделы **Главная / Игра / План / Настройки**; стенды, несколько AVD и диагностические инструменты скрыты в «Дополнительных инструментах».
+          - Ошибка запуска и безопасная кнопка «Копировать код сбоя» находятся на Главной. Обновлены типизированные диагностические сведения раннего выхода; сырые логи, пути и секреты не публикуются.
+
+          ### Исправление проверенного дефекта SDK
+
+          Официальный Windows launcher действительно не признавал выбранный SDK root без обязательного пакета Platform-Tools. После добавления официального пакета тот же root распознан в [нативной проверке](https://github.com/alexkuz2014/LAP-auto/actions/runs/53148674021). LAP теперь проверяет наличие обязательного пакета и при неполном управляемом SDK предлагает адресную подготовку. Проверенный образ и существующий AVD сохраняются; LAP не вызывает ADB и не использует его для управления. Принятие лицензий SDK остаётся явным.
+
+          Важно: это исправление конкретного воспроизводимого дефекта, а **не окончательное подтверждение причины пользовательского выхода с кодом 1**. Запуск Android, вход Google и игра на конкретном ПК ещё не подтверждены.
+
+          ### Как обновиться
+
+          1. Распакуйте весь Windows ZIP в отдельную обычную папку, сохраните папку OCR рядом и запустите `lap-auto.exe`. Не удаляйте существующий SDK или AVD; у старого временного плана сохраните важные задачи через ручной перенос.
+          2. На Главной, если предложена подготовка Android, прочитайте условия SDK, поставьте отметку согласия и нажмите **Подготовить Android**. Дополнительные лицензии подтвердите в официальной консоли. Если SDK полностью готов, установка не требуется.
+          3. Следуйте только основной кнопке. Войдите в Google в официальном окне сами, закройте окно Android, затем запустите его в фоне. При сбое скопируйте безопасный код. Для Linux выберите свою архитектуру и при необходимости `chmod u+x lap-auto-linux lap-multi-check`; `--planner-only` по-прежнему работает без Android SDK.
+
+          ### Проверка релиза и границы
+
+          Обычная и отдельная multi-AVD preview CI зелёные; все три пакета прошли повторную нативную проверку извлечённых файлов, Windows EXE включает `--check-sdk-repair` и RU/EN OCR, Linux — точный `--check-build=<SHA>`. В Windows режиме preview тесты проверили реальные клики без аккаунтов и фиктивный SDK repair. В отдельном `SHA256SUMS` — контрольные суммы целых релизных ZIP; манифест внутри каждого ZIP проверяет отдельные файлы. Контрольные суммы не являются цифровой подписью.
+
+          Это prerelease. Настоящие автоматические нападения/фарм не включены; групповое управление Telegram реальными AVD пока не включено в обычную сборку; фактическая гостевая готовность Linux-hosted Android не подтверждена. [Инструкция восстановления SDK](https://github.com/alexkuz2014/LAP-auto/blob/b2d99eb1e275f2793805d19ae7a84022934fb657/docs/windows-sdk-repair.md), [запуск и лицензии](https://github.com/alexkuz2014/LAP-auto/blob/b2d99eb1e275f2793805d19ae7a84022934fb657/docs/RUST-RUNTIME.md), [ручной перенос профиля](https://github.com/alexkuz2014/LAP-auto/blob/b2d99eb1e275f2793805d19ae7a84022934fb657/docs/PLAN-TRANSFER.md).
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows hotfix b2d99eb" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-b2d99eb.zip LAP-auto-Linux-x64-b2d99eb.zip LAP-auto-Linux-arm64-b2d99eb.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-b2d99eb.zip","LAP-auto-Linux-x64-b2d99eb.zip","LAP-auto-Windows-x64-b2d99eb.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-b2d99eb.zip" and .size == 12161379) and any(.assets[]; .name == "LAP-auto-Linux-x64-b2d99eb.zip" and .size == 4076284) and any(.assets[]; .name == "LAP-auto-Linux-arm64-b2d99eb.zip" and .size == 4030349)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-b2d99eb.zip LAP-auto-Linux-x64-b2d99eb.zip LAP-auto-Linux-arm64-b2d99eb.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
