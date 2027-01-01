@@ -1713,8 +1713,12 @@ mod tests {
             assert!(app.runtime.is_none() && app.privacy.mode()==IDLE);
             let abnormal=code==Some(1);
             let action=if abnormal{"Повторить вход в Google"}else{"Запустить в фоне"};
-            if abnormal {assert!(text_at(&page,"Запустить в фоне").is_none());}
-            assert!(text_at(&page,"Копировать код сбоя").is_some());
+            if abnormal {
+                assert!(text_at(&page,"Запустить в фоне").is_none() && text_at(&page,"Подключить Telegram").is_none());
+                let reason=text_at(&page,&app.status).expect("specific reason should be visible");
+                assert!(reason.y < text_at(&page,action).unwrap().y, "show the reason BEFORE the retry button");
+            }
+            assert_eq!(text_at(&page,"Копировать код сбоя").is_some(),code!=Some(0),"do not show a failure banner on normal close");
             click_label(&mut app,&ctx,width,action);
             assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,settings,_)) if settings.headless!=abnormal));
             assert!(app.tab==Tab::Overview && app.bot_state==BotState::Stopped);
