@@ -7,6 +7,7 @@ pub const HELP: &str = "LAP-auto Linux (без ADB)\n\n\
   --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition]   Распознать один локальный игровой кадр без касаний, Android или Telegram\n\
   --demo-city-stock all|workshops|grain|timber|herb|antitoxin|cloth|gearstone   Сбор выбранной продукции на локальном стенде\n\
   --expedition caravan|covert|gather|thieves ...   Стенд: караваны, операции, автосбор и воры\n\
+  --event-overlap НАЧАЛОД КОНЕЦД НАЧАЛОБ КОНЕЦБ both|?   Окна событий, минуты от одного замера\n\
   --world-plan TYPE STOCK GOAL SITE LOAD STATUS SQUAD   Офлайн-расчёт похода, без отправки\n\
   --version               Версия приложения\n\
   --planner-only          Telegram-планировщик без SDK, AVD и команд устройства\n\

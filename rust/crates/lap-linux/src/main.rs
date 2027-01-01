@@ -28,6 +28,13 @@ fn run() -> ExitCode {
             Err(help)=>{eprintln!("{help}");ExitCode::from(2)}
         };
     }
+    if args.first().is_some_and(|s|s=="--event-overlap") {
+        let args:Vec<_>=args[1..].iter().map(String::as_str).collect();
+        return match lap_planner::event_window::compare(&args) {
+            Ok(msg)=>{println!("{msg}");ExitCode::SUCCESS}
+            Err(msg)=>{eprintln!("{msg}");ExitCode::from(2)}
+        };
+    }
     if args.first().is_some_and(|s|s=="--world-plan"){
         let args:Vec<&str>=args[1..].iter().map(String::as_str).collect();
         return match lap_field_guide::world_command::run(&args){
