@@ -20,6 +20,10 @@ impl LapApp {
             SetupState::Unknown=>Step::Check,
             SetupState::NeedInstall=>Step::Install,
             SetupState::Failed=>Step::Recheck,
+            // Nonzero is an observed launcher failure, not evidence that
+            // the user signed in and intentionally closed the Android window.
+            SetupState::Ready if self.incident==Incident::VisibleSessionEnded
+                && matches!(self.detail, Some(Detail(DevEvent::VisibleStatus, _, Some(code))) if code != 0)=>Step::Retry,
             SetupState::Ready if self.incident==Incident::VisibleSessionEnded=>Step::LoginEnded,
             SetupState::Ready if self.incident!=Incident::NoIncident && self.last_launch_headless.is_some()=>Step::Retry,
             SetupState::Ready if self.last_launch_headless==Some(true)=>Step::Retry,
@@ -95,7 +99,7 @@ impl LapApp {
                     if ui.link("Повторить вход в Google").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
                 }
                 Step::Retry=>{
-                    let headless=self.last_launch_headless.unwrap_or(false);
+                    let headless=self.incident!=Incident::VisibleSessionEnded && self.last_launch_headless.unwrap_or(false);
                     ui.heading(if self.incident==Incident::NoIncident{"Android остановлен"}else{"Не удалось завершить запуск"});
                     design::muted(ui,if self.incident==Incident::NoIncident{"Можно снова открыть существующий Android."}else{"Следуйте сообщению ниже и повторите последний шаг. Если причина неясна, скопируйте код сбоя."});
                     if design::action(ui,if headless{"Запустить Android снова"}else{"Повторить вход в Google"},Icon::Refresh,true,normal&&self.launch_settings(headless).is_some()).clicked(){self.request_launch(headless);}
