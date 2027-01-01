@@ -83,6 +83,17 @@ grep -Fq 'операция #17' stdout
 expect_exit 0 bin/lap-auto-linux --expedition thieves lost 8
 expect_exit 0 bin/lap-auto-linux --expedition gather grain:60,timber:35 complete 8
 expect_exit 2 bin/lap-auto-linux --expedition invalid
+
+# Exercise the compiled public user flows, not a reconstruction of their logic.
+expect_exit 0 bin/lap-auto-linux --event-overlap 0 90 60 120 '?'
+grep -Fq 'с +60 до +90 мин от замера (30 мин)' stdout
+grep -Fq 'Условия очков не сверены' stdout
+expect_exit 0 bin/lap-auto-linux --event-overlap 0 90 90 120 both
+grep -Fq 'Общего времени нет' stdout
+expect_exit 2 bin/lap-auto-linux --event-overlap '?' 90 60 120 '?'
+expect_exit 2 bin/lap-auto-linux --verify-disposable-android "$scratch" "$scratch/home"
+grep -Fq '.lap-disposable-boot' stderr
+[[ ! -e home/unexpected-start ]]
 # SDK-free planner route never starts or acquires a device.
 expect_exit 0 bin/lap-auto-linux --planner-only --check-config
 grep -Fq 'без Android' stdout
