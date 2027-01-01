@@ -18,6 +18,14 @@ mod frames {
             assert_eq!(f.scene,scene);assert_eq!((f.target,f.measurement),(None,None));
         }
     }
+    #[test] #[ignore="requires three external public Korpez video frames and installed English OCR"]
+    fn history_mix_is_not_the_current_raids_receipt(){
+        let f=read("LAP_TEST_CARAVAN_HISTORY",reader::Language::English).expect("dated caravan history");
+        assert_eq!(f.scene,"Караваны: история атак");assert_eq!((f.target,f.measurement),(None,None));
+        for v in ["LAP_TEST_CARAVAN_PREVIEW","LAP_TEST_CARAVAN_RECLAIM"] {
+            assert!(read(v,reader::Language::English).is_none_or(|r|r.scene!="Караваны: история атак" && r.target.is_none()));
+        }
+    }
     #[test] #[ignore="requires external public covert map and local Tesseract RU"]
     fn map_number_is_not_owner_and_timer_is_not_a_raid(){
         let f=read("LAP_TEST_COVERT_MAP",reader::Language::Russian).expect("public covert map");

@@ -171,6 +171,7 @@ fn safe_label(finding: Option<Finding>) -> String {
     // Exhaustive explicit outbound allowlist: even a future local recognizer
     // accidentally carrying user/OCR data can't send it in scene, detail, label.
     let scene = match f.scene {
+        "Караваны: история атак" => "Архив атак на караваны",
         "Караван: карточка груза" => "Карточка груза каравана",
         "Поиск вора: обзор события" => "Поиск вора: обзор события",
         "Мировой сбор · карточка точки" => "Карточка ресурсной точки",

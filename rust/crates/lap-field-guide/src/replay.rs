@@ -101,6 +101,22 @@ pub fn compare(
             "Слишком много совпадений; пара кадров неоднозначна.",
         );
     }
+    // These are observations without actionable coordinates or a verified current
+    // attempt key. Say exactly what the pair cannot establish, rather than
+    // silently treating an archived victory or a disappearing card as success.
+    if let [a]=before { if a.target.is_none() {
+        let detail=match a.scene {
+            "Караваны: история атак"|"Чужие караваны: список"|"Караван: карточка груза"=>
+                Some(if after.len()==1 && after[0].scene=="Караваны: история атак"{
+                    "Виден архив боёв караванов. Даже датированная победа в списке не подтверждает текущий налёт: его цель и отчёт не связаны. Добыча не засчитана."
+                }else{"Два снимка не подтверждают результат этого ограбления. Предложенный груз, исчезнувшая карточка или общий экран наград не являются квитанцией текущей атаки."}),
+            "Карта королевства: добыча тайной операции"=>Some("Карта или исчезновение сундука не подтверждают чужого владельца, завершение налёта или получение добычи. Требуется отчёт по той же операции."),
+            "Мировой сбор · карточка точки"=>Some("Открытая точка и её запас не подтверждают возвращение отряда или прирост на базе. Сбор не засчитан; повторный поход не предлагается."),
+            "Охота на воров: экран поиска"|"Поиск вора: обзор события"=>Some("Экран события не доказывает исход конкретной атаки или гибель отряда. Для повтора недостаточно наблюдений."),
+            _=>None,
+        };
+        if let Some(message)=detail {return held(ReplayState::ReceiptNotEstablished,message);}
+    }}
     let mut candidates = before.iter().filter(|f| f.target.is_some());
     let Some(first) = candidates.next() else {
         return held(
@@ -640,5 +656,25 @@ mod sandbox_tests {
             [255, 0, 0],
         );
         assert_eq!(counter(&v.frame(), WALLET_X), None);
+    }
+}
+
+
+#[cfg(test)]
+mod expedition_pairs {
+    use super::*;
+    fn obs(scene:&'static str)->Finding{Finding{scene,detail:"",measurement:None,target:None}}
+    #[test] fn archive_or_disappearing_chest_is_not_a_completed_action(){
+        for (start,end) in [
+            ("Караван: карточка груза","Караваны: история атак"),
+            ("Карта королевства: добыча тайной операции","Награды тайной операции"),
+            ("Мировой сбор · карточка точки","Мировой сбор · карточка точки"),
+            ("Охота на воров: экран поиска","Поиск вора: обзор события")
+        ]{
+            let report=compare(&[obs(start)],&[obs(end)],(480,854),(480,854));
+            assert_eq!(report.state,ReplayState::ReceiptNotEstablished);
+            assert!(report.simulated_target.is_none());
+            assert_eq!(report.events,vec![ReplayEvent::StopWithoutRetry]);
+        }
     }
 }
