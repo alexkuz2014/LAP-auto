@@ -1,7 +1,7 @@
 //! Official Android Emulator gRPC control: no external ADB, guest shell,
 //! account credentials, or arbitrary automation API.
 //!
-//! The SDK emulator's automatic gRPC endpoint binds to IPv6 loopback and
+//! The SDK emulator's automatic gRPC endpoint binds to loopback and
 //! uses both console-token and JWT authentication. Passing explicit `-grpc`
 //! would instead bind all interfaces; we never pass it. The emulator writes
 //! a fresh registration beneath the private per-launch discovery directory.
@@ -28,6 +28,8 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
+#[cfg(target_os = "linux")]
+mod linux_listener;
 mod registry_binding;
 mod launch_diagnostic;
 pub use launch_diagnostic::{StartupDiagnostic,StartupOutput};
@@ -113,6 +115,38 @@ pub struct ManagedEmulator {
 struct Session {
     port: u16,
     authorization: MetadataValue<Ascii>,
+    #[cfg(target_os = "linux")]
+    listener: Option<(u32, std::net::SocketAddr)>,
+}
+impl Session {
+    fn address(&self) -> std::net::SocketAddr {
+        #[cfg(target_os = "linux")]
+        if let Some((_,addr)) = self.listener { return addr; }
+        std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port)
+    }
+    fn checked_address(&self) -> Result<std::net::SocketAddr,ControlError> {
+        #[cfg(target_os = "linux")]
+        {
+            let (pid,addr)=self.listener.ok_or_else(||err("Missing owned emulator loopback binding."))?;
+            if linux_listener::find(pid,self.port)?!=Some(addr) {
+                return Err(err("Owned emulator loopback binding changed."));
+            }
+        }
+        Ok(self.address())
+    }
+    fn pin_listener(self,child:&OwnedChild)->Result<Option<Self>,ControlError>{
+        #[cfg(target_os = "linux")]
+        {
+            let mut session=self;
+            let OwnedChild::Group {child,..}=child;
+            let pid=child.id();
+            let Some(addr)=linux_listener::find(pid,session.port)? else {return Ok(None);};
+            session.listener=Some((pid,addr));
+            Ok(Some(session))
+        }
+        #[cfg(not(target_os = "linux"))]
+        { let _=child; Ok(Some(self)) }
+    }
 }
 
 enum OwnedChild {
@@ -523,7 +557,7 @@ fn parse_registration(text: &str, config: &EmulatorConfig, root: &Path) -> Resul
     let mut authorization = MetadataValue::<Ascii>::try_from(format!("Bearer {token}"))
         .map_err(|_| err("Invalid emulator authentication metadata."))?;
     authorization.set_sensitive(true);
-    Ok(Session { port, authorization })
+    Ok(Session { port, authorization, #[cfg(target_os = "linux")] listener: None })
 }
 
 fn registration_filename(name: &str) -> bool {
@@ -660,7 +694,7 @@ where
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_| err("Could not create the local gRPC runtime."))?;
         let request = async move {
-            let endpoint = Endpoint::from_shared(format!("http://[::1]:{}", session.port))
+            let endpoint = Endpoint::from_shared(format!("http://{}", session.checked_address()?))
                 .map_err(|_| err("Invalid local gRPC endpoint."))?
                 .connect_timeout(RPC_TIMEOUT).timeout(RPC_TIMEOUT);
             let channel = endpoint.connect().await.map_err(|_| err("Could not connect to the authenticated loopback emulator gRPC endpoint."))?;
@@ -679,19 +713,19 @@ where
 }
 
 /// AOSP publishes the private registration before its gRPC socket is
-/// necessarily accepting connections. Probe only that exact IPv6 loopback
+/// necessarily accepting connections. Probe only the selected literal loopback
 /// endpoint without sending credentials or application bytes. Retry refusal/
 /// timeout only within the original startup deadline; any RPC/auth rejection
 /// after the listener opens is final and never reinterpreted as a boot race.
 fn startup_listener_ready(session:&Session,deadline:Instant)->Result<bool,ControlError> {
-    use std::net::{Ipv6Addr, SocketAddr, TcpStream};
+    use std::net::TcpStream;
     let remaining=deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero(){return Ok(false);}
-    let address=SocketAddr::new(Ipv6Addr::LOCALHOST.into(),session.port);
+    let address=session.address();
     match TcpStream::connect_timeout(&address,remaining.min(Duration::from_millis(500))) {
         Ok(_) => Ok(true),
         Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::TimedOut) => Ok(false),
-        Err(_) => Err(err("Could not probe the private IPv6 loopback emulator listener.")),
+        Err(_) => Err(err("Could not probe the private loopback emulator listener.")),
     }
 }
 
@@ -854,6 +888,8 @@ impl ManagedEmulator {
             if owned.registry_evidence.as_ref() != Some(&evidence) || current.port != original.port {
                 return Err(err("Owned registry binding changed; refusing control."));
             }
+            #[cfg(target_os = "linux")]
+            let current=Session {listener:original.listener,..current};
             run_rpc(current.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
             if owned.has_exited()? || !owned.child.owns_advertised_pid(evidence.pid)? { return Err(err("The owned registry worker exited during verification.")); }
             return Ok(current);
@@ -944,6 +980,10 @@ impl ManagedEmulator {
                     if let Some((original,original_evidence))=&first {
                         if original!=&session || original_evidence!=&evidence {return Err(err("The private registration changed while waiting for the listener."));}
                     }else{first=Some((session.clone(),evidence.clone()));}
+                    let Some(session)=session.pin_listener(&owned.child)? else {
+                        thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
+                        continue;
+                    };
                     if !startup_listener_ready(&session,deadline)? {
                         thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
                         continue;
@@ -961,7 +1001,7 @@ impl ManagedEmulator {
                 }
                 thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
             }
-            if first.is_some(){Err(err("The private IPv6 loopback emulator listener did not become reachable before the startup deadline."))}
+            if first.is_some(){Err(err("The private loopback emulator listener did not become reachable before the startup deadline."))}
             else {Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))}
     }
 

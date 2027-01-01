@@ -1,5 +1,6 @@
 mod config;
 mod build_identity;
+mod verify_disposable;
 mod image_inspect;
 
 use std::io::{self, IsTerminal};
@@ -18,6 +19,7 @@ fn run() -> ExitCode {
     if let Some(expected)=args.first().and_then(|s|s.strip_prefix("--check-build=")) {
         return if args.len()==1 && build_identity::matches(expected){ExitCode::SUCCESS}else{ExitCode::from(2)};
     }
+    if args.first().is_some_and(|s|s=="--verify-disposable-android"){ return verify_disposable::run(&args[1..]); }
     if args.first().is_some_and(|s| s == "--inspect-game-image") {
         return image_inspect::run(&args[1..]);
     }
@@ -26,6 +28,13 @@ fn run() -> ExitCode {
         return match lap_field_guide::expeditions::run(&args){
             Ok(result)=>{println!("{result}");ExitCode::SUCCESS}
             Err(help)=>{eprintln!("{help}");ExitCode::from(2)}
+        };
+    }
+    if args.first().is_some_and(|s|s=="--event-overlap") {
+        let args:Vec<_>=args[1..].iter().map(String::as_str).collect();
+        return match lap_planner::event_window::compare(&args) {
+            Ok(msg)=>{println!("{msg}");ExitCode::SUCCESS}
+            Err(msg)=>{eprintln!("{msg}");ExitCode::from(2)}
         };
     }
     if args.first().is_some_and(|s|s=="--world-plan"){

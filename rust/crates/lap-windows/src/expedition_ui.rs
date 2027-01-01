@@ -1,7 +1,7 @@
 //! Independent, bounded offline models. No device handle, token or account state.
 use crate::design::{self, Icon};
 use eframe::egui;
-use lap_field_guide::expeditions;
+use lap_field_guide::{caravan::{Availability, Candidate, Good, Owner, rank}, expeditions};
 mod covert_result;
 
 const MODES:[(&str,&str,Icon);4]=[("caravan","Караваны",Icon::Caravan),("covert","Тайные операции",Icon::Covert),("gather","Сбор на карте",Icon::Harvest),("thieves","Золотые воры",Icon::Pursuit)];
@@ -12,7 +12,41 @@ const GATHER_CASES:&[(&str,&str)]=&[("complete","Возвращение с гр�
 const THIEF_CASES:&[(&str,&str)]=&[("lost","До потери отряда"),("pending","Бой не окончен"),("return","Возвращение"),("stamina","Нет выносливости"),("unknown","Неизвестно"),("cap","Лимит цикла"),("cancel","Отмена")];
 /// A short local worksheet for comparing observed cargo without fabricating a victory.
 #[derive(Default)]
-struct CargoRow { owner:usize, availability:usize, known:bool, units:[u32;9] }
+struct CargoRow { owner:usize, availability:usize, known:bool, units:[String;9] }
+const OWN:[(&str,Owner);4]=[("Неизвестно",Owner::Unknown),("Чужой игрок",Owner::Foreign),("Мой",Owner::Own),("Союзник",Owner::Ally)];
+const STATE:[(&str,Availability);4]=[("Неизвестно",Availability::Unknown),("Доступен",Availability::Open),("Защищён",Availability::Protected),("Завершён",Availability::Arrived)];
+
+/// A blank is unobserved, not zero. Only eligible, explicitly included cards
+/// take part, and an incomplete one must not silently promote a different card.
+fn worksheet(rows:&[CargoRow],selected:&[usize])->String {
+    if selected.is_empty(){return "Сначала выберите ресурс для сравнения.".into();}
+    let mut cards=Vec::new();
+    for (i,row) in rows.iter().enumerate(){
+        let id=(i+1) as u32;
+        let owner=OWN[row.owner].1;
+        let state=STATE[row.availability].1;
+        if !row.known || owner!=Owner::Foreign || state!=Availability::Open {continue;}
+        let mut cargo=[0;9];
+        for &j in selected {
+            let raw=row.units[j].trim();
+            let label=LOOT[j].1;
+            if raw.is_empty(){
+                return format!("Карточка {id} · {label}: введите количество. Если груза нет, укажите 0.");
+            }
+            let Some(amount)=raw.parse::<u32>().ok().filter(|_|raw.len()<=10 && raw.bytes().all(|b|b.is_ascii_digit())) else {
+                return format!("Карточка {id} · {label}: нужно целое число от 0 до 4294967295.");
+            };
+            cargo[j]=amount;
+        }
+        cards.push(Candidate{id,owner,state,complete_fresh_manifest:true,cargo});
+    }
+    let priorities=selected.iter().map(|&j|Good::ALL[j]).collect::<Vec<_>>();
+    match rank(&cards,&priorities){
+        Some(c)=>format!("По приоритетам: карточка {}. Добыча не гарантирована.",c.id),
+        None=>"Нет проверенного подходящего каравана.".into(),
+    }
+}
+fn cargo_input_id(row:usize,good:usize)->egui::Id {egui::Id::new(("lap-caravan-quantity",row,good))}
 pub struct Ui {
     covert_result:covert_result::Form, rows:Vec<CargoRow>, owner_server:String, relation:usize, chest:usize, attempts:String,
     mode:usize, case:usize, loot:Vec<usize>, home:String, target:String, rounds:u8, goals:[u32;3], order:usize, result:Option<String>,
@@ -41,26 +75,21 @@ impl Ui {
         std::iter::once(MODES[self.mode].0.to_owned()).chain(tail).collect()
     }
     fn compare(&mut self,ui:&mut egui::Ui){
-        use lap_field_guide::caravan::{Availability,Owner,Good,Candidate,rank};
-        const OWN:[(&str,Owner);4]=[("Неизвестно",Owner::Unknown),("Чужой игрок",Owner::Foreign),("Мой",Owner::Own),("Союзник",Owner::Ally)];
-        const STATE:[(&str,Availability);4]=[("Неизвестно",Availability::Unknown),("Доступен",Availability::Open),("Защищён",Availability::Protected),("Завершён",Availability::Arrived)];
-        design::muted(ui,"Вводите наблюдения с актуальных карточек. Номер здесь — местная метка, не ID игрока.");
+        design::muted(ui,"Введите груз с карточки: 0 — ресурса нет, пусто — количество неизвестно. Номер карточки действует только здесь.");
         for (i,row) in self.rows.iter_mut().enumerate(){ui.push_id(("cargo",i),|ui|{
             ui.separator();ui.strong(format!("Карточка {}",i+1));
             design::muted(ui,"Владелец"); select(ui,"owner",&mut row.owner,&OWN.map(|v|v.0));
             design::muted(ui,"Статус"); select(ui,"availability",&mut row.availability,&STATE.map(|v|v.0));
-            for &j in &self.loot{ui.horizontal_wrapped(|ui|{ui.label(LOOT[j].1);ui.add(egui::DragValue::new(&mut row.units[j]).range(0..=u32::MAX));});}
-            ui.checkbox(&mut row.known,"Состояние и груз проверены");
+            for &j in &self.loot {ui.horizontal_wrapped(|ui|{
+                ui.label(LOOT[j].1);
+                ui.add(egui::TextEdit::singleline(&mut row.units[j]).id(cargo_input_id(i,j))
+                    .hint_text("Количество").char_limit(64).desired_width(100.));
+            });}
+            ui.checkbox(&mut row.known,"Учитывать проверенную карточку");
         });}
         ui.horizontal_wrapped(|ui|{if ui.add_enabled(self.rows.len()<10,egui::Button::new("+ Карточка")).clicked(){self.rows.push(Default::default());}
             if ui.add_enabled(self.rows.len()>1,egui::Button::new("Убрать последнюю")).clicked(){self.rows.pop();}});
-        let cards=self.rows.iter().enumerate().map(|(i,row)|Candidate{id:(i+1) as u32,owner:OWN[row.owner].1,state:STATE[row.availability].1,complete_fresh_manifest:row.known,cargo:row.units}).collect::<Vec<_>>();
-        let preferences=self.loot.iter().map(|&j|Good::ALL[j]).collect::<Vec<_>>();
-        let text=match rank(&cards,&preferences){
-            Some(c)=>format!("По приоритетам: карточка {}. Добыча не гарантирована.",c.id),
-            None=>"Нет проверенного подходящего каравана.".to_owned(),
-        };
-        design::notice(ui,"Ручной расчёт",&text,design::VIOLET);
+        design::notice(ui,"Ручной расчёт",&worksheet(&self.rows,&self.loot),design::VIOLET);
     }
     fn compare_covert(&mut self,ui:&mut egui::Ui){
         let relations=[("?","Не установлено"),("other","Чужой игрок"),("self","Моя операция"),("ally","Союзник")];
@@ -137,6 +166,71 @@ impl Ui {
             egui::Shape::Text(t) if t.galley.text()==label=>{let p=t.visual_bounding_rect().center();s.clip_rect.contains(p).then_some(p)},
             _=>None,
         })
+    }
+    #[test]fn missing_or_invalid_is_never_zero_but_excluded_cards_do_not_block(){
+        let eligible=||CargoRow{owner:1,availability:1,known:true,..Default::default()};
+        let mut rows=[eligible(),eligible()];
+        rows[0].units[2]="700".into(); rows[1].units[2]="100".into();
+        rows[1].units[3]="2".into();
+        assert!(worksheet(&rows,&[3,2]).starts_with("Карточка 1 · Древесина: введите"));
+        for invalid in ["-1","+1","1.5","x","4294967296","42949672950"] {
+            rows[0].units[3]=invalid.into();
+            assert!(worksheet(&rows,&[3,2]).starts_with("Карточка 1 · Древесина: нужно"));
+        }
+        rows[0].units[3]="0".into();
+        assert!(worksheet(&rows,&[3,2]).starts_with("По приоритетам: карточка 2."));
+        assert!(worksheet(&rows,&[2,3]).starts_with("По приоритетам: карточка 1."));
+        rows[0].units[3].clear();
+        for (owner,state,known) in [(0,1,true),(2,1,true),(3,1,true),(1,0,true),(1,2,true),(1,3,true),(1,1,false)] {
+            rows[0].owner=owner; rows[0].availability=state; rows[0].known=known;
+            assert!(worksheet(&rows,&[3,2]).starts_with("По приоритетам: карточка 2."));
+        }
+        rows[1].units[3]="0".into();
+        assert!(worksheet(&rows,&[3]).starts_with("Нет проверенного"));
+        assert!(worksheet(&rows,&[]).contains("выберите ресурс"));
+    }
+    #[test]fn worksheet_priority_clicks_never_treat_an_unseen_amount_as_zero(){
+        // Walk the actual panel and compare accordion, edit two independently
+        // identified text fields and reorder by toggling the real priority buttons.
+        let mut view=Ui{loot:vec![2],..Default::default()};
+        for (row,grain) in view.rows.iter_mut().zip(["700","100"]) {
+            row.owner=1; row.availability=1; row.known=true; row.units[2]=grain.into();
+        }
+        let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let mut t=0.;
+        let mut frame=|events:Vec<egui::Event>|{
+            t+=0.1; ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(390.,2000.))),time:Some(t),events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|view.show(ui));
+            })
+        };
+        let click=|frame:&mut dyn FnMut(Vec<egui::Event>)->egui::FullOutput,pos:egui::Pos2|{
+            for pressed in [true,false]{frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        };
+        let button=|frame:&mut dyn FnMut(Vec<egui::Event>)->egui::FullOutput,label:&str|{
+            let pos=text_at(&frame(vec![]),label).unwrap_or_else(||panic!("missing {label}"));
+            click(frame,pos);
+        };
+        let shows=|frame:&mut dyn FnMut(Vec<egui::Event>)->egui::FullOutput,s:&str|{
+            assert!(frame(vec![]).shapes.iter().any(|v|matches!(&v.shape,egui::Shape::Text(t) if t.galley.text().contains(s))),"missing: {s}");
+        };
+        button(&mut frame,"Экспедиции · стенд");
+        button(&mut frame,"Сравнить карточки вручную");
+        shows(&mut frame,"По приоритетам: карточка 1.");
+        button(&mut frame,"Древесина");
+        shows(&mut frame,"Карточка 1 · Древесина: введите");
+        for (i,amount) in ["0","2"].into_iter().enumerate(){
+            let pos=ctx.read_response(cargo_input_id(i,3)).expect("quantity is rendered").rect.center();
+            click(&mut frame,pos);
+            frame(vec![egui::Event::Text(amount.to_owned())]);
+            if i==0{shows(&mut frame,"Карточка 2 · Древесина: введите");}
+        }
+        shows(&mut frame,"По приоритетам: карточка 1.");
+        button(&mut frame,"1. Зерно");
+        shows(&mut frame,"По приоритетам: карточка 2.");
+        button(&mut frame,"Зерно");
+        shows(&mut frame,"По приоритетам: карточка 2.");
+        button(&mut frame,"1. Древесина");
+        shows(&mut frame,"По приоритетам: карточка 1.");
     }
     #[test]fn real_run_button_routes_every_scenario_without_android(){
         for w in [360.,390.,420.] {

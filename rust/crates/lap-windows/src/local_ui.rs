@@ -19,10 +19,11 @@ impl Section {
     fn name(self)->&'static str{match self{Self::Tasks=>"Задачи",Self::Resources=>"Инвентарь",Self::Calculators=>"Калькуляторы",Self::Reminders=>"Напоминания",Self::Tracker=>"Tracker",Self::Journal=>"Журнал и сводка",Self::Transfer=>"Перенос профиля",Self::Lab=>"Лаборатория"}}
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Calculator{Time,Resources,Training}
-impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время улучшения",Self::Resources=>"Накопление ресурсов",Self::Training=>"Обучение войск"}}}
+enum Calculator{Time,Resources,Training,Events}
+impl Calculator{fn name(self)->&'static str{match self{Self::Time=>"Время улучшения",Self::Resources=>"Накопление ресурсов",Self::Training=>"Обучение войск",Self::Events=>"Окна событий"}}}
 
 pub struct LocalUi {
+    event_times:[String;4],event_shared_score:bool,
     transfer: transfer::TransferUi,
     routine:RoutineUi,
     lab_open:bool,
@@ -34,7 +35,7 @@ pub struct LocalUi {
     pub(crate) result:String,
 }
 impl Default for LocalUi {
-    fn default()->Self{Self{transfer:Default::default(),routine:RoutineUi::default(),lab_open:false,section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
+    fn default()->Self{Self{event_times:Default::default(),event_shared_score:false,transfer:Default::default(),routine:RoutineUi::default(),lab_open:false,section:Section::Tasks,category:Category::Construction,profile:"default".into(),task_label:String::new(),task_minutes:"30".into(),task_id:String::new(),
         resource:"grain".into(),amount:"100".into(),delta:"+10".into(),calculator:Calculator::Time,a:"60".into(),b:"100".into(),c:"20".into(),
         reminder_category:Category::Shield,reminder_label:String::new(),reminder_minutes:"30".into(),reminder_id:String::new(),
         tracker_key:String::new(),uid:String::new(),server:String::new(),tag:String::new(),ready:false,busy:false,persistent:false,tracker_enabled:false,
@@ -116,7 +117,7 @@ impl LocalUi {
         if ui.selectable_label(self.lab_open,"Лаборатория").clicked(){self.lab_open=!self.lab_open;}
         if self.lab_open{self.routine.draw(ui);}else{self.suspend_lab();}
         let mut next=None;
-        ui.collapsing("Калькуляторы",|ui|{ui.add_enabled_ui(self.ready&&!self.busy,|ui|{next=self.calculators(ui);});design::muted(ui,&self.result);});
+        ui.collapsing("Калькуляторы",|ui|{ui.add_enabled_ui(self.ready&&!self.busy,|ui|{next=self.calculators(ui);});if self.calculator!=Calculator::Events{design::muted(ui,&self.result);}});
         ui.collapsing("Tracker · только чтение",|ui|{ui.add_enabled_ui(self.ready&&!self.busy,|ui|{if let Some(cmd)=self.tracker(ui){next=Some(cmd);}});design::muted(ui,&self.result);});
         next
     }
@@ -148,8 +149,22 @@ impl LocalUi {
     }
     fn calculators(&mut self,ui:&mut egui::Ui)->Option<LocalCommand>{
         design::title(ui,Icon::Planner,"Калькуляторы");
-        egui::ComboBox::from_id_salt("local-calculator").width(ui.available_width()).selected_text(self.calculator.name()).show_ui(ui,|ui|for calc in [Calculator::Time,Calculator::Resources,Calculator::Training]{ui.selectable_value(&mut self.calculator,calc,calc.name());});
+        egui::ComboBox::from_id_salt("local-calculator").width(ui.available_width()).selected_text(self.calculator.name()).show_ui(ui,|ui|for calc in [Calculator::Time,Calculator::Resources,Calculator::Training,Calculator::Events]{ui.selectable_value(&mut self.calculator,calc,calc.name());});
         match self.calculator {
+            Calculator::Events=>{
+                design::muted(ui,"Сверьте этапы на своём сервере. Все четыре числа — минуты от одного замера; для уже идущего этапа начало = 0.");
+                let previous=self.event_times.clone();
+                for (i,(label,hint)) in [("Дуэль альянсов: начало","Начало Дуэли"),("Дуэль альянсов: конец","Конец Дуэли"),("Битва на выживание: начало","Начало Битвы"),("Битва на выживание: конец","Конец Битвы")].into_iter().enumerate(){
+                    field(ui,label,&mut self.event_times[i],hint,16);
+                }
+                if self.event_times!=previous {self.event_shared_score=false;}
+                ui.checkbox(&mut self.event_shared_score,"Проверил: одно действие засчитывается в обоих этапах");
+                let [a,b,c,d]=self.event_times.each_ref().map(|s|s.trim());
+                let scoring=if self.event_shared_score{"both"}else{"?"};
+                let msg=lap_planner::event_window::compare(&[a,b,c,d,scoring]).unwrap_or_else(String::from);
+                design::notice(ui,"Сравнение окон",&msg,design::VIOLET);
+                return None;
+            }
             Calculator::Time=>{field(ui,"Базовое время, мин",&mut self.a,"60",16);field(ui,"Бонус скорости, %",&mut self.b,"100",16);}
             Calculator::Resources=>{field(ui,"Цель",&mut self.a,"200",16);field(ui,"Текущий остаток",&mut self.b,"50",16);field(ui,"Ресурсов в час",&mut self.c,"20",16);}
             Calculator::Training=>{field(ui,"Количество",&mut self.a,"100",16);field(ui,"Секунд на единицу",&mut self.b,"30",16);field(ui,"Число очередей",&mut self.c,"2",16);}
@@ -249,6 +264,29 @@ mod tests{
         app_frame(app,ctx,*t,vec![]);
     }
 
+    #[test]
+    fn native_event_calculator_uses_one_observation_and_no_account(){
+        let mut app=crate::LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        ctx.style_mut(|s|s.animation_time=0.);
+        app.local_ui.ready=true;
+        let mut t=0.;
+        for label in ["Настройки","Дополнительные инструменты","Калькуляторы","Время улучшения","Окна событий"]{
+            click(&mut app,&ctx,&mut t,label);
+        }
+        for (hint,n) in [("Начало Дуэли","0"),("Конец Дуэли","90"),("Начало Битвы","60"),("Конец Битвы","120")]{
+            click(&mut app,&ctx,&mut t,hint);
+            t+=0.1;app_frame(&mut app,&ctx,t,vec![egui::Event::Text(n.into())]);
+        }
+        let label="Проверил: одно действие засчитывается в обоих этапах";
+        click(&mut app,&ctx,&mut t,label);
+        assert!(app.local_ui.event_shared_score);
+        // Scroll to the actual answer, not an earlier preview or a backend-only assertion.
+        click(&mut app,&ctx,&mut t,"Общее окно: с +60 до +90 мин от замера (30 мин). По вашей отметке одно действие подходит обоим этапам. Начисление не проверено.");
+        click(&mut app,&ctx,&mut t,"90");
+        t+=0.1;app_frame(&mut app,&ctx,t,vec![egui::Event::Text("0".into())]);
+        assert!(!app.local_ui.event_shared_score,"new observation needs fresh scoring confirmation");
+        assert!(app.token.is_empty() && app.runtime.is_none());
+    }
     #[test]
     fn native_plan_transfer_clicks_export_restart_preview_then_restore(){
         use lap_local::{LocalAction::Planner,PlannerAction::*};

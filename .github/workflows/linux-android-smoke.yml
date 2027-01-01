@@ -4,11 +4,13 @@ name: Linux official Android boot smoke
 on:
   workflow_dispatch:
   push:
-    branches: ['feature/linux-hosted-boot']
+    branches: ['feature/linux-hosted-boot', 'feature/linux-private-listener']
     paths:
       - '.github/workflows/linux-android-smoke.yml'
       - 'rust/crates/lap-emulator/src/lib.rs'
       - 'rust/crates/lap-emulator/tests/linux_hosted_boot.rs'
+      - 'rust/crates/lap-emulator/src/linux_listener.rs'
+      - 'rust/crates/lap-linux/src/verify_disposable.rs'
 
 permissions:
   contents: read
@@ -84,4 +86,43 @@ jobs:
         working-directory: rust
         env:
           LAP_DISPOSABLE_BOOT_CI: '1'
-        run: cargo +1.101.0 test --locked -p lap-emulator --test linux_hosted_boot -- --ignored --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 test --locked -p lap-emulator --lib
+          cargo +1.101.0 test --locked -p lap-emulator --test linux_hosted_boot --no-run
+          # Never inspect a host-global registration. This is a new private
+          # child temp root for precisely one disposable Rust test. Print only
+          # listener shape, never record contents, tokens, PIDs, or ports.
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/lap-listener.XXXXXX")"
+          chmod 700 "$TMPDIR"
+          (
+            shopt -s nullglob
+            for ((i=0;i<240;i++)); do
+              for f in "$TMPDIR"/lap-emulator-*/avd/running/pid_*.ini; do
+                [[ ! -L "$f" && -f "$f" ]] || continue
+                port="$(sed -nE 's/^grpc\.port=([0-9]{1,5})\r?$/\1/p' "$f")"
+                [[ "$port" =~ ^[0-9]{1,5}$ ]] || continue
+                shape="$(ss -H -ltn "sport = :$port" | awk '{ if ($4 ~ /^127\.0\.0\.1:/) print "ipv4-loopback"; else if ($4 ~ /^\[::1\]:/) print "ipv6-loopback"; else if ($4 ~ /^\[::ffff:127\.0\.0\.1\]:/) print "mapped-ipv4-loopback"; else print "unexpected-address" }' | sort -u | tr '\n' ' ')"
+                if [[ -n "$shape" ]]; then echo "Registered port: $shape"; exit 0; fi
+              done
+              sleep .5
+            done
+            echo "Registered port: no listening socket sampled."
+          ) &
+          watch_pid=$!
+          trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
+          cargo +1.101.0 test --locked -p lap-emulator --test linux_hosted_boot -- --ignored --nocapture
+      - name: Boot the independent disposable AVD through the actual Linux CLI
+        working-directory: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 build --locked -p lap-linux --bin lap-auto-linux
+          set +e
+          ./target/debug/lap-auto-linux --verify-disposable-android "$ANDROID_HOME" "$ANDROID_AVD_HOME"
+          refused=$?
+          set -e
+          [[ "$refused" == 2 ]] || { echo "::error::Unmarked AVD was not refused."; exit 1; }
+          printf 'LAP_Smoke\n' > "$ANDROID_AVD_HOME/.lap-disposable-boot"
+          ./target/debug/lap-auto-linux --verify-disposable-android "$ANDROID_HOME" "$ANDROID_AVD_HOME"

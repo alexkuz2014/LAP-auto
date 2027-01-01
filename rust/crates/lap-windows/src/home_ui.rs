@@ -20,6 +20,10 @@ impl LapApp {
             SetupState::Unknown=>Step::Check,
             SetupState::NeedInstall=>Step::Install,
             SetupState::Failed=>Step::Recheck,
+            // Nonzero is an observed launcher failure, not evidence that
+            // the user signed in and intentionally closed the Android window.
+            SetupState::Ready if self.incident==Incident::VisibleSessionEnded
+                && matches!(self.detail, Some(Detail(DevEvent::VisibleStatus, _, Some(code))) if code != 0)=>Step::Retry,
             SetupState::Ready if self.incident==Incident::VisibleSessionEnded=>Step::LoginEnded,
             SetupState::Ready if self.incident!=Incident::NoIncident && self.last_launch_headless.is_some()=>Step::Retry,
             SetupState::Ready if self.last_launch_headless==Some(true)=>Step::Retry,
@@ -34,9 +38,11 @@ impl LapApp {
             Step::Ready=>"Управление Android",
             Step::Group=>"Ваши Android-сеансы",
             Step::CloseLogin|Step::LoginEnded=>"Вход в Google",
+            Step::Retry if self.incident==Incident::VisibleSessionEnded || self.last_launch_headless==Some(false)=>"Вход в Google",
             _=>"Начните с Android",
         };
-        design::section(ui,heading,if matches!(step,Step::Ready|Step::Group){"Управление локальными сеансами."}else{"Один следующий шаг. Telegram можно подключить позже."});
+        let recovering=self.incident!=Incident::NoIncident && step!=Step::LoginEnded;
+        design::section(ui,heading,if recovering{"Восстановление на этом экране."}else if matches!(step,Step::Ready|Step::Group){"Управление локальными сеансами."}else{"Один следующий шаг. Telegram можно подключить позже."});
         design::card(ui,|ui| {
             let normal=!self.busy && !self.multi.blocks_single() && self.runtime.is_none() && self.bot_state==BotState::Stopped && self.privacy.mode()==IDLE;
             match step {
@@ -95,9 +101,10 @@ impl LapApp {
                     if ui.link("Повторить вход в Google").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
                 }
                 Step::Retry=>{
-                    let headless=self.last_launch_headless.unwrap_or(false);
-                    ui.heading(if self.incident==Incident::NoIncident{"Android остановлен"}else{"Не удалось завершить запуск"});
-                    design::muted(ui,if self.incident==Incident::NoIncident{"Можно снова открыть существующий Android."}else{"Следуйте сообщению ниже и повторите последний шаг. Если причина неясна, скопируйте код сбоя."});
+                    let headless=self.incident!=Incident::VisibleSessionEnded && self.last_launch_headless.unwrap_or(false);
+                    ui.heading(if self.incident==Incident::VisibleSessionEnded{"Окно Android закрылось"}else if self.incident==Incident::NoIncident{"Android остановлен"}else{"Не удалось запустить Android"});
+                    if self.incident==Incident::NoIncident { design::muted(ui,"Можно снова открыть существующий Android."); }
+                    else { ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5)); }
                     if design::action(ui,if headless{"Запустить Android снова"}else{"Повторить вход в Google"},Icon::Refresh,true,normal&&self.launch_settings(headless).is_some()).clicked(){self.request_launch(headless);}
                     if headless && ui.link("Открыть видимый Android для входа").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
                 }
@@ -138,18 +145,23 @@ impl LapApp {
             }
             // Reasons remain on the same screen as the next safe action. The
             // summary uses a closed diagnostic schema and contains no raw logs.
-            if self.incident!=Incident::NoIncident {
+            let clean_close=step==Step::LoginEnded && matches!(self.detail,Some(Detail(DevEvent::VisibleStatus,_,Some(0))));
+            if self.incident!=Incident::NoIncident && !clean_close {
                 ui.separator();
-                ui.label(egui::RichText::new("Сбой или завершение сеанса").strong().color(design::WARN));
-                if self.status!=INITIAL_HINT && self.status!=self.setup_message {ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5));}
-                if matches!(step,Step::Retry|Step::Unconfirmed) && self.status==self.setup_message{ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5));}
+                if step!=Step::Retry {
+                    ui.label(egui::RichText::new("Сведения о сеансе").strong());
+                    if self.status!=INITIAL_HINT && (self.status!=self.setup_message || step==Step::Unconfirmed) {ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5));}
+                }
                 if ui.button("Копировать код сбоя").clicked(){ui.ctx().copy_text(self.incident.summary(self.detail));self.support_feedback=support_ui::Feedback::SummaryCopied;}
                 if self.support_feedback==support_ui::Feedback::SummaryCopied{design::muted(ui,"Безопасный код сбоя скопирован.");}
                 design::muted(ui,"Журналы: Настройки, раздел «Дополнительные инструменты».");
-            }else if self.status!=INITIAL_HINT && !matches!(step,Step::Checking|Step::Installing|Step::Recheck){
+            }else if !clean_close && self.status!=INITIAL_HINT && !matches!(step,Step::Checking|Step::Installing|Step::Recheck){
                 design::muted(ui,&self.status);
             }
         });
+        // Telegram remains in Settings, but is not a second setup task
+        // while the user is trying to recover the Android process.
+        if recovering { return; }
         design::card(ui,|ui|{
             design::title(ui,Icon::Bot,"Telegram");
             let (telegram,ink)=self.telegram_state();design::badge(ui,telegram,ink);

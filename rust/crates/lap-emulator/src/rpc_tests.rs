@@ -123,7 +123,7 @@ impl Mock {
     fn session(&self, auth: &str) -> Session {
         let mut authorization = MetadataValue::<Ascii>::try_from(auth.to_owned()).unwrap();
         authorization.set_sensitive(true);
-        Session { port: self.port, authorization }
+        Session { port: self.port, authorization, #[cfg(target_os = "linux")] listener:Some((std::process::id(),std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port))) }
     }
     fn calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.state.lock().unwrap().calls)
@@ -215,7 +215,7 @@ fn pinned_aosp_protobuf_field_numbers() {
 fn private_listener_preflight_checks_only_declared_ipv6_loopback() {
     let listener=TcpListener::bind("[::1]:0").unwrap();
     let port=listener.local_addr().unwrap().port();
-    let session=Session{port,authorization:MetadataValue::from_static(AUTH)};
+    let session=Session{port,authorization:MetadataValue::from_static(AUTH), #[cfg(target_os = "linux")] listener:Some((std::process::id(),listener.local_addr().unwrap()))};
     assert!(startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());
     drop(listener);
     assert!(!startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());

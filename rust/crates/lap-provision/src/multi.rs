@@ -8,7 +8,7 @@ pub const MIN_MANAGED_RAM_MB: u32 = 3072;
 pub const MAX_MANAGED_RAM_MB: u32 = 8192;
 pub const MAX_MANAGED_CPU_CORES: u8 = 4;
 const MAX_AVD_DIRECTORY_ENTRIES: usize = 512;
-const IMAGE_RELATIVE: &str = "system-images/android-35/google_apis_playstore/x86_64";
+pub(super) const IMAGE_RELATIVE: &str = "system-images/android-35/google_apis_playstore/x86_64";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedAvdSpec {

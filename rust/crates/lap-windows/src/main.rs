@@ -166,6 +166,7 @@ enum Work {
     Stop(u64),
     Status,
     VisibleStatus(u64),
+    WatchVisible,
     Barrier(u64),
     Refresh(u64),
     InspectGame(u64, GameLanguage, lap_field_guide::Focus),
@@ -265,9 +266,23 @@ fn report_startup_output(log:&SharedDev,diagnostic:Option<StartupDiagnostic>){
     };
     report(log,DevEvent::StartupOutput,class,None);
 }
+// Only a visible, LAP-owned session needs a heartbeat. Nothing in this
+// watch touches the guest or decides whether Google sign-in succeeded.
+fn next_worker_command(rx: &Receiver<Work>, visible: bool, interval: Duration) -> Option<Work> {
+    if !visible { return rx.recv().ok(); }
+    match rx.recv_timeout(interval) {
+        Ok(work) => Some(work),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Work::WatchVisible),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev) {
-    let mut runtime: Option<RuntimeInfo> = None;
-    while let Ok(work) = rx.recv() {
+    run_emulator_worker(rx, tx, privacy, dev, None, Duration::from_secs(2));
+}
+
+fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration) {
+    while let Some(work) = next_worker_command(&rx, runtime.as_ref().is_some_and(|r| !r.settings.headless), visible_interval) {
         match work {
             Work::DetectSetup => {
                 report(&dev, DevEvent::SetupDetect, DevClass::Started, None);
@@ -397,9 +412,13 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                 if ok { runtime = None; } else if let Some(r) = runtime.as_mut() { r.ready = false; }
                 let _ = tx.send(Event::Runtime(attempt,runtime.clone(),ok,Some(detail)));
             }
-            Work::VisibleStatus(epoch) => {
+            Work::VisibleStatus(_) | Work::WatchVisible => {
+                let (epoch, automatic) = match work {
+                    Work::VisibleStatus(epoch) => (epoch, false),
+                    _ => (privacy.epoch(), true),
+                };
                 let Ok(_guard) = privacy.gate.lock() else {
-                    let _ = tx.send(Event::VisibleStatus(epoch, None, None));
+                    if !automatic { let _ = tx.send(Event::VisibleStatus(epoch, None, None)); }
                     continue;
                 };
                 if privacy.epoch() != epoch || privacy.mode() != LOGIN { continue; }
@@ -408,6 +427,9 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
                     None => Some(VisibleProcessStatus::NotRunning),
                     Some(_) => None,
                 };
+                // A running process is not proof of a window or login. Quiet
+                // heartbeats must not replace the UI hint or fill the dev log.
+                if automatic && matches!(observation, None | Some(VisibleProcessStatus::Running)) { continue; }
                 let diagnostic=if matches!(observation,Some(VisibleProcessStatus::Exited{..})){runtime.as_ref().and_then(|r|r.control.startup_diagnostic())}else{None};
                 let detail=visible_detail(observation,diagnostic);
                 report(&dev,detail.0,detail.1,detail.2);
@@ -907,6 +929,9 @@ impl LapApp {
                     self.privacy.set(IDLE);
                     self.status = format!("Android не запущен. {}", safe_status(reason));
                     self.setup_message = self.status.clone();
+                    // A missing prerequisite will not reappear by retrying the
+                    // same launch. Re-detect first; downloads still need consent.
+                    if detail.0 == DevEvent::SdkPrerequisite { self.setup = SetupState::Failed; }
                 }
                 Event::SetupDetected(result) => {
                     self.busy = false;
@@ -917,6 +942,7 @@ impl LapApp {
                             else {
                                 self.setup = SetupState::NeedInstall;
                                 self.setup_message = if plan.managed_platform_tools_missing { "Существующий AVD найден; в управляемом SDK не хватает обязательного пакета Platform-Tools. Подготовьте SDK после подтверждения лицензии. Установщик сохранит существующий образ и данные AVD; команды ADB не используются." }
+                                    else if plan.managed_runtime_needs_repair { "Профиль LAP_Auto сохранён, но для запуска не хватает компонентов SDK. Нажмите «Подготовить Android», чтобы восстановить среду без замены профиля." }
                                     else if self.java_found { "Готовый AVD не найден. Можно подготовить управляемую среду Android." }
                                     else { "Готовый AVD и Java 17+ не найдены. Установщик подготовит приложение с официальным Corretto OpenJDK 17 локально при необходимости." }.into();
                             }
@@ -996,7 +1022,7 @@ impl LapApp {
                                 self.incident = Incident::VisibleSessionEnded;
                                 let code = launcher_exit_code.map(|n|format!(" Код процесса запуска: {n}.")).unwrap_or_default();
                                 if let Some(d)=diagnostic.filter(|d|d.has_reason()) {format!("Видимый сеанс Android завершился после запуска.{code} {} [{}]",d.message(),d.code())}
-                                else {format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена. Если вы закрыли окно после входа, нажмите «Запустить Android». Если оно исчезло само, откройте «Папка журналов».")}
+                                else {format!("Видимый сеанс Android завершился после запуска.{code} Причина не определена.")}
                             } else { "Управляемого процесса Android сейчас нет. Можно выбрать режим запуска снова.".into() };
                         }
                     }
@@ -1583,7 +1609,7 @@ mod tests {
             click_label(&mut app,&ctx,w,"Игра");assert!(app.tab==Tab::Overview,"game unavailable before setup");
             click_label(&mut app,&ctx,w,"Настроить Android");assert!(matches!(calls.try_recv(),Ok(Work::DetectSetup)));assert!(app.setup==SetupState::Checking);
             let provisioned=ProvisionedRuntime{emulator_path:PathBuf::from("fixture-emulator"),avd_name:"Fixture_AVD".into(),avd_root:None};
-            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
+            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
             click_label(&mut app,&ctx,w,"Войти в Google");
             let settings=match calls.try_recv().unwrap(){Work::Reconfigure(_,settings,_)=>settings,_=>panic!("expected visible launch")};assert!(!settings.headless&&app.tab==Tab::Overview);
             app.tx.send(Event::Runtime(app.attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
@@ -1653,6 +1679,71 @@ mod tests {
     }
 
     #[test]
+    fn visible_worker_notices_missing_owned_process_without_click_or_guest_io() {
+        let privacy = Arc::new(Privacy::default());
+        let epoch = privacy.set(LOGIN);
+        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, avd_root: None };
+        // A visible-only controller with no child left, not a guest boot fixture.
+        let runtime = RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true };
+        let (work, rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let worker = thread::spawn(move || run_emulator_worker(rx,tx,privacy,Arc::new(Mutex::new(None)),Some(runtime),Duration::from_millis(5)));
+        let observed = events.recv_timeout(Duration::from_secs(3));
+        assert!(matches!(observed,Ok(Event::VisibleStatus(id,Some(VisibleProcessStatus::NotRunning),None)) if id==epoch));
+        work.send(Work::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert!(events.try_recv().is_err(), "terminal event must only be reported once");
+    }
+
+    #[test]
+    fn closed_login_recovers_in_place_with_the_right_primary_action() {
+        for width in [360.,420.] { for code in [Some(1),Some(0),None] {
+            let mut app=LapApp::new(); let ctx=egui::Context::default(); design::configure(&ctx);
+            let (work,calls)=mpsc::channel(); app.worker=work; app.worker_join.take().unwrap().join().unwrap();
+            app.setup=SetupState::Ready; app.emulator_path="fixture-sdk".into(); app.avd_name="fixture-avd".into();
+            click_label(&mut app,&ctx,width,"Войти в Google");
+            let (attempt,settings)=match calls.try_recv().unwrap(){Work::Reconfigure(attempt,settings,_)=>(attempt,settings),_=>panic!("expected visible launch")};
+            assert!(!settings.headless);
+            app.tx.send(Event::Runtime(attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
+            let page=portrait_frame(&mut app,&ctx,width,vec![]);
+            assert!(text_at(&page,LOGIN_DONE).is_some());
+            // The same terminal event the ownership-only worker emits. No guest
+            // input, screenshot or Google account is used or claimed here.
+            app.tx.send(Event::VisibleStatus(app.privacy.epoch(),Some(VisibleProcessStatus::Exited{launcher_exit_code:code}),None)).unwrap();
+            let page=portrait_frame(&mut app,&ctx,width,vec![]);
+            assert!(app.runtime.is_none() && app.privacy.mode()==IDLE);
+            let abnormal=code==Some(1);
+            let action=if abnormal{"Повторить вход в Google"}else{"Запустить в фоне"};
+            if abnormal {
+                assert!(text_at(&page,"Запустить в фоне").is_none() && text_at(&page,"Подключить Telegram").is_none());
+                let reason=text_at(&page,&app.status).expect("specific reason should be visible");
+                assert!(reason.y < text_at(&page,action).unwrap().y, "show the reason BEFORE the retry button");
+            }
+            assert_eq!(text_at(&page,"Копировать код сбоя").is_some(),code!=Some(0),"do not show a failure banner on normal close");
+            click_label(&mut app,&ctx,width,action);
+            assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,settings,_)) if settings.headless!=abnormal));
+            assert!(app.tab==Tab::Overview && app.bot_state==BotState::Stopped);
+        } }
+    }
+
+    #[test]
+    fn missing_launch_prerequisite_rechecks_sdk_instead_of_repeating_broken_launch() {
+        for w in [360.,420.] {
+            let mut app=LapApp::new(); let ctx=egui::Context::default(); design::configure(&ctx);
+            let (work,calls)=mpsc::channel(); app.worker=work; app.worker_join.take().unwrap().join().unwrap();
+            app.setup=SetupState::Ready; app.emulator_path="fixture-sdk".into(); app.avd_name="fixture-avd".into();
+            click_label(&mut app,&ctx,w,"Войти в Google");
+            assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,settings,_)) if !settings.headless));
+            app.tx.send(Event::LaunchCheckFailed(app.attempt,"Не хватает компонента SDK.".into(),Detail(DevEvent::SdkPrerequisite,DevClass::SdkInvalid,None))).unwrap();
+            let page=portrait_frame(&mut app,&ctx,w,vec![]);
+            assert!(text_at(&page,"Повторить вход в Google").is_none());
+            click_label(&mut app,&ctx,w,"Повторить проверку");
+            assert!(matches!(calls.try_recv(),Ok(Work::DetectSetup)));
+            assert!(calls.try_recv().is_err() && app.setup==SetupState::Checking && app.tab==Tab::Overview);
+        }
+    }
+
+    #[test]
     fn diagnostic_ui_preserves_private_login_and_does_not_send_raw_device_text() {
         let mut app=LapApp::new();
         app.privacy.set(LOGIN);
@@ -1706,11 +1797,21 @@ mod tests {
     fn setup_detected_intact_avd_with_missing_platform_tools_enters_repair() {
         let mut app=LapApp::new();app.busy=true;
         app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
-            managed_platform_tools_missing:true,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
+            managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
         app.drain_events(&egui::Context::default());
         assert!(app.setup==SetupState::NeedInstall);assert!(!app.busy);assert!(app.runtime.is_none());
         assert!(app.setup_message.contains("Platform-Tools"));assert!(app.setup_message.contains("сохранит"));
         assert_eq!(support_class("emu_sdk_root"),DevClass::SdkInvalid);
+    }
+    #[test]
+    fn damaged_owned_sdk_shows_repair_not_google_or_another_account() {
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
+            managed_platform_tools_missing:false,managed_runtime_needs_repair:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+        let page=portrait_frame(&mut app,&ctx,360.,vec![]);
+        assert!(app.setup==SetupState::NeedInstall && app.runtime.is_none());
+        assert!(app.setup_message.contains("без замены профиля"));
+        assert!(text_at(&page,"Подготовить Android").is_some() && text_at(&page,"Войти в Google").is_none());
     }
     #[test]
     fn sdk_repair_is_the_same_single_local_click_path_with_consent() {
@@ -1719,7 +1820,7 @@ mod tests {
             let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
             app.busy=true;
             app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:Some(PathBuf::from("fixture-java")),
-                managed_platform_tools_missing:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+                managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
             let page=portrait_frame(&mut app,&ctx,w,vec![]);
             assert!(app.setup==SetupState::NeedInstall && app.tab==Tab::Overview);
             assert!(app.setup_message.contains("Platform-Tools"));

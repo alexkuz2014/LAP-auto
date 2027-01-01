@@ -60,6 +60,8 @@ pub struct ProvisionPlan {
     pub java_home: Option<PathBuf>,
     /// Structurally intact managed AVD needs an official SDK prerequisite.
     pub managed_platform_tools_missing: bool,
+    /// A valid owned registration remains but its managed SDK/image needs repair.
+    pub managed_runtime_needs_repair: bool,
     pub managed_sdk_root: PathBuf,
     pub managed_avd_root: PathBuf,
 }
@@ -194,27 +196,30 @@ pub fn check_runtime_sdk_dependency(runtime:&ProvisionedRuntime)->Result<(),Prov
     if !platform_tools_present(sdk){return Err(err("В выбранном SDK отсутствует или повреждён обязательный Android SDK Platform-Tools. Для управляемой среды запустите подготовку SDK; данные AVD сохраняются. LAP-auto не выполняет команды ADB."));}
     Ok(())
 }
-fn image_path(sdk: &Path, properties: &str) -> Option<PathBuf> {
+fn image_relative(properties: &str) -> Option<PathBuf> {
     let relative = setting(properties, "image.sysdir.1")?.replace('\\', "/");
     let relative = relative.trim_end_matches('/');
     let parts: Vec<_> = relative.split('/').collect();
     if parts.len() != 4 || parts[0] != "system-images" || !parts[1].starts_with("android-")
         || !parts[1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || parts[2] != "google_apis_playstore" || parts[3] != "x86_64" { return None; }
-    let image = sdk.join(relative).join("system.img");
-    real_file(&image).then_some(image)
+    Some(PathBuf::from(relative))
 }
-fn runtime_at(sdk: &Path, avd_root: &Path, name: &str) -> Option<ProvisionedRuntime> {
+fn registered_image(avd_root: &Path, name: &str) -> Option<PathBuf> {
     if !valid_avd(name) || !avd_root.is_absolute() || !real_dir(avd_root) { return None; }
-    let executable = emulator_at(sdk)?;
     let reg = read_small(&avd_root.join(format!("{name}.ini")))?;
     let dir = avd_root.join(format!("{name}.avd"));
     if !real_dir(&dir) { return None; }
     // Do not follow a registration pointing to another user's unrelated AVD.
     let registered = PathBuf::from(setting(&reg, "path")?);
-    if fs::canonicalize(&registered).ok()? != fs::canonicalize(&dir).ok()? { return None; }
+    if !registered.is_absolute() || fs::canonicalize(&registered).ok()? != fs::canonicalize(&dir).ok()? { return None; }
     let properties = read_small(&dir.join("config.ini"))?;
-    image_path(sdk, &properties)?;
+    image_relative(&properties)
+}
+fn runtime_at(sdk: &Path, avd_root: &Path, name: &str) -> Option<ProvisionedRuntime> {
+    let executable = emulator_at(sdk)?;
+    let relative = registered_image(avd_root, name)?;
+    if !real_file(&sdk.join(relative).join("system.img")) { return None; }
     Some(ProvisionedRuntime { emulator_path: executable, avd_name: name.into(), avd_root: Some(avd_root.to_path_buf()) })
 }
 fn default_avd_roots() -> Vec<PathBuf> {
@@ -253,17 +258,52 @@ fn unique_external_runtime(config: &ProvisionConfig) -> Option<ProvisionedRuntim
     found.pop()
 }
 
+// A partial registration is a claim on an owned account. Only a definite
+// absence permits automatic discovery of an external AVD.
+fn managed_profile_present(root: &Path) -> Result<bool, ProvisionError> {
+    let inaccessible = || err("Не удалось проверить папку профиля LAP_Auto. Проверьте доступ и повторите проверку. Другой профиль не выбран.");
+    match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(_) if real_dir(root) => (),
+        _ => return Err(inaccessible()),
+    }
+    for extension in ["ini", "avd"] {
+        match fs::symlink_metadata(root.join(format!("{MANAGED_AVD}.{extension}"))) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(inaccessible()),
+        }
+    }
+    Ok(false)
+}
+
 /// Read-only discovery: no downloads, processes, license changes, or guest data.
 pub fn detect(config: &ProvisionConfig) -> Result<ProvisionPlan, ProvisionError> {
     if !config.sdk_root.is_absolute() || !config.avd_root.is_absolute() || config.sdk_root == config.avd_root {
         return Err(err("Separate absolute SDK and AVD directories are required."));
     }
-    let managed=runtime_at(&config.sdk_root,&config.avd_root,MANAGED_AVD);
-    let managed_platform_tools_missing=managed.is_some() && !platform_tools_present(&config.sdk_root);
-    // Never exchange a repairable owned AVD for an unrelated external account.
-    let existing_runtime=if managed_platform_tools_missing {None}else{managed.or_else(||unique_external_runtime(config))};
+    let owned = managed_profile_present(&config.avd_root)?;
+    let mut managed_platform_tools_missing = false;
+    let mut managed_runtime_needs_repair = false;
+    let existing_runtime = if owned {
+        // An existing profile is an account boundary, even when a package or
+        // part of its registration went missing. Never fall back to another
+        // SDK's otherwise valid AVD during automatic recovery.
+        let relative = registered_image(&config.avd_root, MANAGED_AVD).ok_or_else(||
+            err("Профиль LAP_Auto зарегистрирован не полностью или несовместим. Его данные не изменены; другой профиль не выбран. Восстановите регистрацию из своей резервной копии и повторите проверку."))?;
+        let missing_image = !real_file(&config.sdk_root.join(&relative).join("system.img"));
+        if missing_image && relative != Path::new(multi::IMAGE_RELATIVE) {
+            return Err(err("У существующего LAP_Auto отсутствует образ другой версии Android. Восстановите именно его через SDK Manager и повторите проверку. Профиль не изменён."));
+        }
+        let managed = runtime_at(&config.sdk_root, &config.avd_root, MANAGED_AVD);
+        managed_runtime_needs_repair = managed.is_none();
+        managed_platform_tools_missing = managed.is_some() && !platform_tools_present(&config.sdk_root);
+        if managed_platform_tools_missing { None } else { managed }
+    } else {
+        unique_external_runtime(config)
+    };
     let java_home = java_candidates(config).iter().find_map(|candidate| java_at(candidate));
-    Ok(ProvisionPlan { existing_runtime, java_home, managed_platform_tools_missing, managed_sdk_root: config.sdk_root.clone(), managed_avd_root: config.avd_root.clone() })
+    Ok(ProvisionPlan { existing_runtime, java_home, managed_platform_tools_missing, managed_runtime_needs_repair, managed_sdk_root: config.sdk_root.clone(), managed_avd_root: config.avd_root.clone() })
 }
 
 #[cfg(test)]
@@ -449,6 +489,19 @@ pub fn sdk_repair_smoke()->bool {
         }).ok()?;
         let after=detect(&c).ok()?;
         if after.managed_platform_tools_missing||after.existing_runtime.is_none()||!multi::required_managed_packages(&c).is_empty()||fs::read(image.join("system.img")).ok()?!=b"preserve-image"||fs::read(owned.join("userdata-qemu.img")).ok()?!=b"preserve-owned-data"{return None;}
+        // Exercise the new recovery contract in the shipped executable, too.
+        // Rename only files created above in this disposable fixture.
+        let system = image.join("system.img");
+        let saved = image.join("fixture-saved.img");
+        fs::rename(&system, &saved).ok()?;
+        let missing_image = detect(&c).ok()?;
+        if !missing_image.managed_runtime_needs_repair || missing_image.existing_runtime.is_some() { return None; }
+        fs::rename(&saved, &system).ok()?;
+        let restored = detect(&c).ok()?.existing_runtime?;
+        if restored.avd_name != MANAGED_AVD || restored.avd_root.as_ref() != Some(&avd) { return None; }
+        let registration = avd.join("LAP_Auto.ini");
+        fs::rename(&registration, avd.join("fixture-saved.ini")).ok()?;
+        if detect(&c).is_ok() || fs::read(owned.join("userdata-qemu.img")).ok()? != b"preserve-owned-data" { return None; }
         Some(())
     })();
     result.is_some()

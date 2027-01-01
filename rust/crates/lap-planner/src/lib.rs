@@ -1,4 +1,5 @@
 //! Offline, owner-scoped planning. No game API, credentials, or device actions.
+pub mod event_window;
 mod storage;
 pub use storage::transfer::{PortablePlan, MAX_TRANSFER_BYTES};
 
@@ -18,7 +19,7 @@ const MAX_OWNER_ID: i64 = 4_503_599_627_370_495;
 const MAX_NEXT_ID: u64 = 1_000_000_000_000;
 const MAX_TIME: i64 = 253_402_300_799; // last second of year 9999 UTC
 const MAX_LABEL: usize = 180;
-const HELP: &str = "Планировщик (локально, по умолчанию данные только в памяти; защищённое хранение включается отдельно. Не вводите пароли, токены и коды в названия/описания):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/today — задачи на ближайшие 24 часа\n/category <категория> — задачи категории\n/resources — ручной инвентарь\n/resource_set <имя> <число> — указать остаток\n/resource_adjust <имя> <+/-число> — изменить остаток\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/task_archive — убрать из активной истории завершённые/отменённые\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
+const HELP: &str = "Планировщик (локально, по умолчанию данные только в памяти; защищённое хранение включается отдельно. Не вводите пароли, токены и коды в названия/описания):\n/profile [alias] — выбрать личный профиль\n/profiles — профили\n/task_add <категория> <мин> <описание> — задача\n/tasks — открытые задачи\n/today — задачи на ближайшие 24 часа\n/category <категория> — задачи категории\n/resources — ручной инвентарь\n/resource_set <имя> <число> — указать остаток\n/resource_adjust <имя> <+/-число> — изменить остаток\n/task_done <id> — отметить вручную\n/task_cancel <id> — отменить\n/task_archive — убрать из активной истории завершённые/отменённые\n/report — сводка\n/audit — журнал действий\n/calc_time <мин> <бонус%> — время\n/calc_resources <цель> <запас> <в_час> — часы производства\n/calc_train <количество> <сек/ед> <очередей> — оценка\n/calc_overlap <началоД> <конецД> <началоБ> <конецБ> <both|?> — пересечение этапов, минуты от одного замера\nКатегории: construction, research, resources, troops, heroes, equipment, alliance, events, caravans, rewards, shield, reports.\nНе взаимодействует с игрой, не получает реальные показатели и не запускает отложенные действия. Все величины задаёте вы.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Category { Construction, Research, Resources, Troops, Heroes, Equipment, Alliance, Events, Caravans, Rewards, Shield, Reports }
@@ -87,7 +88,7 @@ impl LocalPlanner {
     }
     // The local transport must verify user identity before invoking this extension.
     // Even then each key gets an independent owner/profile namespace.
-    fn accepts_name(cmd:&str)->bool { matches!(cmd,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/today"|"/category"|"/resources"|"/resource_set"|"/resource_adjust"|"/task_done"|"/task_cancel"|"/task_archive"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train") || cmd.strip_prefix('/').and_then(Category::parse).is_some() }
+    fn accepts_name(cmd:&str)->bool { matches!(cmd,"/plan"|"/profile"|"/profiles"|"/task_add"|"/tasks"|"/today"|"/category"|"/resources"|"/resource_set"|"/resource_adjust"|"/task_done"|"/task_cancel"|"/task_archive"|"/report"|"/audit"|"/calc_time"|"/calc_resources"|"/calc_train"|"/calc_overlap") || cmd.strip_prefix('/').and_then(Category::parse).is_some() }
     pub fn handle_at(&self, owner_id:i64, command:&str, now:i64)->Option<String> {
         let cmd=command.split_whitespace().next()?;
         if !Self::accepts_name(cmd) { return None; }
@@ -267,6 +268,7 @@ fn calculator(command:&str)->String {
     let args:Vec<&str>=command.split_whitespace().collect();
     let invalid="Проверьте числовые параметры (см. /plan).";
     match args.as_slice(){
+        ["/calc_overlap",tail @ ..]=>event_window::compare(tail).unwrap_or_else(String::from),
         ["/calc_time", minutes, speed] => {
             let (Some(minutes),Some(speed))=(positive(minutes,10_000_000),nonnegative(speed,10_000))else{return invalid.into();};
             let seconds=(minutes*6000).div_ceil(100+speed);format!("Оценка: {} ч {} мин {} сек (базовое время / (1 + бонус скорости)).",seconds/3600,(seconds%3600)/60,seconds%60)
