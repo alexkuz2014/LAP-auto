@@ -45,6 +45,7 @@ chmod u+x ./lap-auto-linux ./lap-multi-check
 например, [Hetzner Cloud её не поддерживает](https://docs.hetzner.com/cloud/servers/faq/).
 Не пытайтесь включать неподдерживаемые возможности или изменять production-хост.
 Наличие KVM не гарантирует GPU, доступные ресурсы, поддерживаемый AVD и работу игры.
+[Реальный hosted Linux x64 эксперимент](gameplay/linux-hosted-boot.md) с официальным AOSP 34 подтвердил KVM и приватное обнаружение процесса. Локальный loopback endpoint не принимал соединение 60 секунд; процесс остановлен, guest-ready и снимок не подтверждены. Это отдельная проверка от успешной упаковки Linux.
 
 ### Режим планировщика без Android и SDK
 

@@ -109,7 +109,7 @@ pub struct ManagedEmulator {
     last_startup: Mutex<Option<StartupDiagnostic>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Session {
     port: u16,
     authorization: MetadataValue<Ascii>,
@@ -612,21 +612,56 @@ where
     F: FnOnce(Rpc) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, ControlError>> + 'static,
 {
+    run_rpc_with_deadline(session, action, None)
+}
+
+/// During startup the total deadline includes both connection and auth RPCs.
+/// Ordinary device operations keep their existing per-RPC bounds.
+fn run_rpc_with_deadline<T, F, Fut>(session: Session, action: F, deadline: Option<Instant>) -> Result<T, ControlError>
+where
+    T: Send + 'static,
+    F: FnOnce(Rpc) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ControlError>> + 'static,
+{
     // Calls may originate from a GUI, Telegram or another Tokio runtime. Run
     // the local gRPC client on a bounded, separate current-thread runtime.
     thread::Builder::new().name("lap-emulator-rpc".into()).spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_| err("Could not create the local gRPC runtime."))?;
-        rt.block_on(async move {
+        let request = async move {
             let endpoint = Endpoint::from_shared(format!("http://[::1]:{}", session.port))
                 .map_err(|_| err("Invalid local gRPC endpoint."))?
                 .connect_timeout(RPC_TIMEOUT).timeout(RPC_TIMEOUT);
             let channel = endpoint.connect().await.map_err(|_| err("Could not connect to the authenticated loopback emulator gRPC endpoint."))?;
             let client = EmulatorControllerClient::new(channel).max_decoding_message_size(MAX_FRAME);
             action(Rpc { client, auth: session.authorization }).await
-        })
+        };
+        match deadline {
+            Some(deadline) => rt.block_on(async move {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),request).await
+                    .map_err(|_|err("Authenticated emulator startup deadline elapsed."))?
+            }),
+            None => rt.block_on(request),
+        }
     }).map_err(|_| err("Could not start the local gRPC worker."))?
         .join().map_err(|_| err("The local gRPC worker failed."))?
+}
+
+/// AOSP publishes the private registration before its gRPC socket is
+/// necessarily accepting connections. Probe only that exact IPv6 loopback
+/// endpoint without sending credentials or application bytes. Retry refusal/
+/// timeout only within the original startup deadline; any RPC/auth rejection
+/// after the listener opens is final and never reinterpreted as a boot race.
+fn startup_listener_ready(session:&Session,deadline:Instant)->Result<bool,ControlError> {
+    use std::net::{Ipv6Addr, SocketAddr, TcpStream};
+    let remaining=deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero(){return Ok(false);}
+    let address=SocketAddr::new(Ipv6Addr::LOCALHOST.into(),session.port);
+    match TcpStream::connect_timeout(&address,remaining.min(Duration::from_millis(500))) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::TimedOut) => Ok(false),
+        Err(_) => Err(err("Could not probe the private IPv6 loopback emulator listener.")),
+    }
 }
 
 fn png_dimensions(data: &[u8]) -> Result<(u32, u32), ControlError> {
@@ -859,6 +894,7 @@ impl ManagedEmulator {
                 }
             }
             let deadline = Instant::now() + timeout;
+            let mut first:Option<(Session,Option<StrictEvidence>)>=None;
             while Instant::now() < deadline {
                 if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited before authenticated startup.")); }
                 let candidate = if let Some(identity) = &self.registry_identity {
@@ -866,7 +902,14 @@ impl ManagedEmulator {
                 } else { find_registration(root, &self.config)?.map(|session| (session,None)) };
                 if let Some((session,evidence)) = candidate {
                     *phase=Stage::Auth;
-                    run_rpc(session.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
+                    if let Some((original,original_evidence))=&first {
+                        if original!=&session || original_evidence!=&evidence {return Err(err("The private registration changed while waiting for the listener."));}
+                    }else{first=Some((session.clone(),evidence.clone()));}
+                    if !startup_listener_ready(&session,deadline)? {
+                        thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
+                        continue;
+                    }
+                    run_rpc_with_deadline(session.clone(), |mut rpc| async move { rpc.prove_auth().await },Some(deadline))?;
                     if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited during authenticated startup.")); }
                     if let Some(ref evidence) = evidence {
                         if !owned.child.owns_advertised_pid(evidence.pid)? { *phase=Stage::ProcessExit;return Err(err("The owned registry worker exited during authenticated startup.")); }
@@ -874,10 +917,13 @@ impl ManagedEmulator {
                     owned.session = Some(session);
                     owned.registry_evidence = evidence;
                     return Ok(());
+                } else if first.is_some() {
+                    return Err(err("The private registration disappeared while waiting for the listener."));
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
             }
-            Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))
+            if first.is_some(){Err(err("The private IPv6 loopback emulator listener did not become reachable before the startup deadline."))}
+            else {Err(err("The emulator did not publish an authenticated private discovery record. This SDK version may not support private discovery."))}
     }
 
 }
