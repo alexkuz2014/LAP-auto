@@ -101,7 +101,7 @@ impl Guide{
     /// for controls on a live Android frame or crowd its primary controls away.
     pub fn models(&mut self,ui:&mut egui::Ui,busy:bool){
         design::card(ui,|ui|{
-            design::title(ui,Icon::Planner,"Локальные инструменты");
+            design::title(ui,Icon::Planner,"Учебные стенды и расчёты");
             design::muted(ui,"Стенды и расчёты · не меняют игру или аккаунт.");
             self.expeditions.show(ui);
             let enabled=!busy&&self.job.is_none();

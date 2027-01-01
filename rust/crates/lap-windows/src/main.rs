@@ -4,6 +4,7 @@
 
 mod design;
 mod field_ui;
+mod home_ui;
 mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
@@ -43,7 +44,7 @@ use std::{
 
 const LOGIN_HINT: &str = "Войдите в официальном окне Android, затем закройте его обычным способом. Снимки и Telegram отключены.";
 const LOGIN_DONE: &str = "Окно закрыто · запустить в фоне";
-const INITIAL_HINT: &str = "План доступен без Telegram и Android. Установку SDK можно начать отдельно.";
+const INITIAL_HINT: &str = "Начните с подготовки Android.";
 const IDLE: u8 = 0;
 const REMOTE: u8 = 1;
 const PREVIEW: u8 = 2;
@@ -475,6 +476,9 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 struct LapApp {
     tab: Tab,
     setup_open: bool,
+    last_launch_headless: Option<bool>,
+    telegram_open: bool,
+    advanced_open: bool,
     multi_view:bool,
     multi:MultiUi,
     local_ui: LocalUi,
@@ -562,7 +566,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,
+            guide:Default::default(),setup_open: false,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -649,6 +653,7 @@ impl LapApp {
         self.avd_choices.clear();
         self.grpc_port = "0".into();
         self.setup = SetupState::Ready;
+        self.last_launch_headless=None;
         self.setup_message = "Android SDK и AVD найдены. Ускорение проверится при запуске.".into();
         self.license_review = false;
     }
@@ -1098,6 +1103,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
+        if self.tab == Tab::Settings && tab != Tab::Settings { self.local_ui.suspend_lab(); self.guide.reset(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
         self.tab = tab;
     }
@@ -1108,24 +1114,24 @@ impl LapApp {
     fn request_launch(&mut self, headless: bool) {
         if self.multi.blocks_single(){self.status="Сначала остановите и закройте реестр нескольких AVD.".into();return;}
         if self.busy { return; }
-        if let Some(settings) = self.launch_settings(headless) { self.transition(Pending::Configure(settings)); }
+        if let Some(settings) = self.launch_settings(headless) { self.last_launch_headless=Some(headless); self.transition(Pending::Configure(settings)); if self.tab==Tab::Settings{self.switch_tab(Tab::Overview);} }
         else { self.status = "Укажите путь SDK, имя AVD и порт (0–65535).".into(); }
     }
     fn android_state(&self) -> (&'static str, egui::Color32) {
-        if self.multi.owns_registry() { return ("Группа AVD", design::VIOLET); }
+        if self.multi.owns_registry() { return ("Группа Android", design::VIOLET); }
         if self.multi.blocks_single() { return ("Подготовка группы", design::WARN); }
         if let Some(r) = &self.runtime {
             return if !r.settings.headless { ("Окно входа", design::WARN) }
                 else if !r.ready { ("Не подтверждён", design::WARN) }
-                else { ("Скрытый сеанс", design::ACCENT) };
+                else { ("В фоне", design::ACCENT) };
         }
         match self.setup {
             SetupState::Installing => ("Установка SDK", design::WARN),
             SetupState::Checking => ("Проверка SDK", design::MUTED),
-            SetupState::Ready => ("AVD найден", design::MUTED),
+            SetupState::Ready => ("Готов к входу", design::MUTED),
             SetupState::Failed => ("Нужна проверка", design::WARN),
             SetupState::NeedInstall => ("Нужна настройка", design::MUTED),
-            SetupState::Unknown => ("Нет сеанса", design::MUTED),
+            SetupState::Unknown => ("Не настроен", design::MUTED),
         }
     }
     fn telegram_state(&self) -> (&'static str, egui::Color32) {
@@ -1148,7 +1154,7 @@ impl LapApp {
                     REMOTE => ("Telegram", design::VIOLET),
                     _ if self.bot_state == BotState::Stopping => ("Остановка бота", design::WARN),
                     _ if self.pairing_stop.is_some() => ("Проверка ID", design::WARN),
-                    _ => ("На устройстве", design::MUTED),
+                    _ => self.android_state(),
                 };
                 design::badge(ui, mode, ink);
             });
@@ -1204,173 +1210,39 @@ impl LapApp {
             if design::action(ui,"Видимый Google-вход",Icon::Shield,false,ready).clicked(){self.request_launch(false);}
         }
     }
-    fn overview_view(&mut self,ui:&mut egui::Ui) {
-        // Planning stays first and never depends on SDK provisioning or a bot token.
-        design::horizon(ui);
-        design::muted(ui, "План доступен без Telegram и Android.");
-        if design::action(ui,"Открыть план",Icon::Planner,true,self.local_ui.ready).clicked(){
-            self.switch_tab(Tab::Tools);
-        }
-        design::card(ui, |ui| {
-            design::title(ui,Icon::Overview,"Состояние сеанса");
-            let (local, ink) = if !self.local_ui.ready {("Недоступен", design::ERROR)}
-                else if self.local_ui.persistent {("На диске", design::VIOLET)}
-                else {("В памяти", design::ACCENT)};
-            design::state_line(ui,"План",local,ink);
-            let (android, ink) = self.android_state();
-            design::state_line(ui,"Android",android,ink);
-            let (telegram, ink) = self.telegram_state();
-            design::state_line(ui,"Telegram",telegram,ink);
-            if self.setup == SetupState::Failed {
-                ui.separator();
-                ui.label(egui::RichText::new(&self.setup_message).size(12.5).color(design::WARN));
-            }
-            if self.status != INITIAL_HINT && (self.setup != SetupState::Failed || self.status != self.setup_message) {
-                ui.separator();
-                design::muted(ui, &self.status);
-            }
-        });
-        if self.incident != Incident::NoIncident { self.support_panel(ui); }
-        if design::action(ui,if self.setup_open {"Скрыть настройку Android"} else {"Настроить Android"},
-            Icon::Device,false,true).clicked(){ self.setup_open = !self.setup_open; }
-        if self.setup_open { self.android_setup(ui); }
-        if design::action(ui,"Сеансы 2–5 AVD",Icon::Device,false,true).clicked(){
-            self.multi_view=true;
-            if self.privacy.mode()==PREVIEW{self.close_preview();}
-            self.switch_tab(Tab::Device);
-        }
-        if design::action(ui,"Настроить Telegram",Icon::Bot,false,true).clicked(){self.switch_tab(Tab::Settings);}
-    }
-    fn android_setup(&mut self,ui:&mut egui::Ui) {
-        design::card(ui, |ui| {
-            design::title(ui,Icon::Download,"Среда Android");
-            match self.setup {
-                SetupState::Unknown => {
-                    ui.label(egui::RichText::new("Начните с проверки SDK").size(18.0).strong());
-                    design::muted(ui,&self.setup_message);
-                    if design::action(ui,"Проверить окружение",Icon::Search,true,!self.busy&&self.runtime.is_none()).clicked(){ self.detect_setup(); }
-                }
-                SetupState::Checking => {
-                    ui.horizontal(|ui| {ui.spinner();ui.label("Проверка компьютера");});
-                    design::muted(ui,&self.setup_message);
-                }
-                SetupState::NeedInstall | SetupState::Failed => {
-                    ui.label(egui::RichText::new(if self.setup==SetupState::Failed{"Нужна проверка"}else{"Подготовить Android"}).size(18.0).strong());
-                    design::muted(ui,&self.setup_message);
-                    design::badge(ui,if self.java_found{"Java 17+ обнаружена"}else{"Java 17+ не подтверждена"},if self.java_found{design::ACCENT}else{design::WARN});
-                    if !self.java_found { design::muted(ui,"При необходимости будет загружен проверенный официальный Amazon Corretto OpenJDK 17 в папку LAP-auto (без глобальной установки)."); }
-                    ui.hyperlink_to("Условия лицензии Android SDK","https://developer.android.com/studio/#command-tools");
-                    if !self.java_found { ui.hyperlink_to("Об официальном Amazon Corretto OpenJDK","https://aws.amazon.com/corretto/"); }
-                    ui.add_enabled_ui(!self.busy,|ui| {
-                        ui.checkbox(&mut self.license_review,"Я прочитал и принимаю условия Android SDK, согласен на локальные загрузки. Дополнительные лицензии проверю в официальной консоли.");
-                    });
-                    design::muted(ui,"Возможны значительные загрузки SDK, образа Android и Corretto (~200 МБ). Может потребоваться включённая виртуализация; лицензии подтверждаются вручную.");
-                    if design::action(ui,"Установить Android SDK",Icon::Download,true,!self.busy&&self.license_review&&self.runtime.is_none()).clicked(){self.start_provision();}
-                    if design::action(ui,"Повторить проверку",Icon::Refresh,false,!self.busy&&self.runtime.is_none()).clicked(){self.detect_setup();}
-                }
-                SetupState::Installing => {
-                    ui.horizontal(|ui|{ui.spinner();ui.label(egui::RichText::new("SDK · установка").size(17.0).strong());});
-                    if !self.setup_stage.is_empty(){ui.label(egui::RichText::new(&self.setup_stage).color(design::ACCENT).size(13.0));}
-                    design::muted(ui,&self.setup_message);
-                    design::muted(ui,"Процент не показывается: ждём фактические этапы официального установщика.");
-                    let can_cancel=self.provision_stop.as_ref().is_some_and(|stop|!stop.load(Ordering::Acquire));
-                    if design::action(ui,"Отменить установку",Icon::Close,false,can_cancel).clicked(){self.cancel_provision();}
-                }
-                SetupState::Ready => {
-                    ui.horizontal(|ui| {design::badge(ui,"AVD найден",design::ACCENT);});
-                    ui.label(egui::RichText::new(if self.avd_name.is_empty(){"Android SDK"}else{self.avd_name.as_str()}).size(18.0).strong());
-                    design::muted(ui,&self.setup_message);
-                    if self.runtime.is_none() {
-                        if design::action(ui,"Запустить Android",Icon::Play,true,!self.busy&&self.launch_settings(true).is_some()).clicked(){self.request_launch(true);}
-                        if design::action(ui,"Войти в Google",Icon::Shield,false,!self.busy&&self.launch_settings(false).is_some()).clicked(){self.request_launch(false);}
-                    } else {
-                        if design::action(ui,"Перейти к экрану",Icon::Device,true,!self.busy).clicked(){self.switch_tab(Tab::Device);}
-                    }
-                }
-            }
-            ui.collapsing("Ручная настройка SDK",|ui|self.manual_sdk(ui));
-        });
-        if let Some(runtime)=self.runtime.as_ref() {
-            let visible=!runtime.settings.headless;
-            design::card(ui, |ui| {
-                design::title(ui,Icon::Shield,if visible{"Режим входа"}else{"02 · Сеанс Android"});
-                design::muted(ui,if visible{LOGIN_HINT}else{"Управляемый AVD. Связь с Android проверяется отдельно; запуск сеанса не означает завершённую загрузку."});
-                if visible {
-                    if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
-                } else {
-                    if design::action(ui,"Открыть Google-вход",Icon::Shield,false,!self.busy).clicked(){self.request_launch(false);}
-                }
-                ui.horizontal(|ui| {
-                    if design::icon_button(ui,Icon::Refresh,"Проверить состояние Android",!self.busy).clicked(){self.post(if visible {Work::VisibleStatus(self.privacy.epoch())} else {Work::Status});}
-                    if design::icon_button(ui,Icon::Stop,"Остановить эмулятор",!self.busy).clicked(){self.transition(Pending::Stop);}
-                    design::muted(ui,"Проверить / остановить");
-                });
-            });
-        }
-    }
+    fn overview_view(&mut self,ui:&mut egui::Ui){self.simple_home(ui);}
     fn device_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
-        let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
-        ui.horizontal(|ui|{
-            if ui.add_enabled(!self.multi.blocks_single(),egui::Button::new("Один AVD").min_size(egui::vec2(width,34.0)).selected(!self.multi_view)).clicked(){self.multi.close_preview();self.multi_view=false;}
-            if ui.add(egui::Button::new("Сеансы 2–5").min_size(egui::vec2(width,34.0)).selected(self.multi_view)).clicked(){if self.privacy.mode()==PREVIEW{self.close_preview();}self.multi_view=true;}
-        });
         if self.multi.owns_registry(){self.multi_view=true;}
         if self.multi_view {
+            design::section(ui,"Аккаунты Android","Отдельные Android-сеансы.");
+            if !self.multi.blocks_single() && ui.link("Вернуться к одному Android").clicked(){self.multi.close_preview();self.multi_view=false;self.switch_tab(Tab::Overview);return;}
             let can_mutate=self.runtime.is_none()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE;
             self.multi.draw(ui,ctx,can_mutate);
-            if let Some(runtime)=self.multi.take_login_request(){if can_mutate&&!self.multi.blocks_single(){self.accept_provisioned_runtime(runtime);self.multi_view=false;self.setup_open=true;self.switch_tab(Tab::Overview);self.status="Выбран отдельный AVD. Для Google-входа откройте официальное видимое Android-окно вручную.".into();}}
+            if let Some(runtime)=self.multi.take_login_request(){if can_mutate&&!self.multi.blocks_single(){self.accept_provisioned_runtime(runtime);self.multi_view=false;self.setup_open=true;self.last_launch_headless=None;self.switch_tab(Tab::Overview);self.status="Выбран отдельный Android. Откройте официальное видимое окно для входа в Google.".into();}}
             return;
         }
-        design::section(ui,"Локальный экран","Ручной просмотр · без автоматических снимков.");
-        if self.privacy.mode()==LOGIN {
-            design::card(ui, |ui| {
-                design::placeholder(ui,Icon::Shield,"Защищённый режим",LOGIN_HINT);
-                if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy&&self.runtime.is_some()).clicked(){self.request_launch(true);}
-                if design::action(ui,"Проверить состояние Android",Icon::Refresh,false,!self.busy&&self.runtime.is_some()).clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
-                if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy&&self.runtime.is_some()).clicked(){self.transition(Pending::Stop);}
-            });
-            self.status_card(ui);return;
-        }
-        if self.privacy.mode()==IDLE && self.runtime.is_none()
-            && design::action(ui,"Подготовить Android",Icon::Arrow,false,!self.busy).clicked(){
-            self.setup_open=true;self.switch_tab(Tab::Overview);return;
-        }
-        if self.privacy.mode()==IDLE && !self.multi.blocks_single() && self.bot_state==BotState::Stopped {
-            self.guide.panel(ui,false,false);
-        }
+        if !self.runtime.as_ref().is_some_and(|r|r.settings.headless && r.ready){self.simple_home(ui);return;}
+        design::section(ui,"Игровой экран","Ручное управление · без автоматической игры.");
         if self.privacy.mode()!=PREVIEW {
             let ready=!self.busy&&self.runtime.as_ref().is_some_and(|r|r.ready&&r.settings.headless);
             design::card(ui,|ui| {
-                design::placeholder(ui,Icon::Device,"Экран скрыт","Кадр появится только после ручного запроса. Для просмотра Telegram полностью остановится.");
-                if design::action(ui,"Открыть локальный экран",Icon::Eye,true,ready).clicked(){self.transition(Pending::Preview);}
-
+                design::placeholder(ui,Icon::Device,"Экран пока закрыт",if self.bot_state==BotState::Running{"Открытие локального экрана сначала остановит Telegram."}else{"Откройте локальный просмотр и получите кадр Android."});
+                if design::action(ui,"Открыть игровой экран",Icon::Eye,true,ready).clicked(){self.transition(Pending::Preview);}
             });
-            if self.runtime.is_some(){design::card(ui,|ui|{
-                design::title(ui,Icon::Device,"Сеанс Android");
-                if design::action(ui,"Проверить состояние",Icon::Refresh,false,!self.busy).clicked(){self.post(Work::Status);}
-                if design::action(ui,"Остановить Android",Icon::Stop,false,!self.busy).clicked(){self.transition(Pending::Stop);}
-            });}
             self.status_card(ui);return;
-        }
-        if self.guide.panel(ui,true,self.preview_busy){
-            let (lang,focus)=(self.guide.lang,self.guide.focus);
-            self.discard_frame();self.preview_busy=true;
-            self.status="Распознаём один свежий кадр только на компьютере…".into();
-            self.post(Work::InspectGame(self.privacy.epoch(),lang,focus));
         }
         design::card(ui,|ui| {
             ui.horizontal(|ui| {
                 design::badge(ui,"Приватный просмотр",design::ACCENT);
                 if self.preview_busy{ui.spinner();}
             });
-            ui.horizontal(|ui| {
-                if design::icon_button(ui,Icon::Close,"Закрыть просмотр",true).clicked(){self.close_preview();}
-                if design::icon_button(ui,Icon::Refresh,"Обновить кадр",!self.preview_busy).clicked(){self.request_frame();}
+            ui.horizontal_wrapped(|ui| {
                 let epoch=self.privacy.epoch();
-                if design::icon_button(ui,Icon::Back,"Назад",!self.preview_busy).clicked(){self.local_action(Work::Key(epoch,ControlKey::Back));}
-                if design::icon_button(ui,Icon::Home,"Домой",!self.preview_busy).clicked(){self.local_action(Work::Key(epoch,ControlKey::Home));}
+                if ui.add_enabled(!self.preview_busy,egui::Button::new("Назад")).clicked(){self.local_action(Work::Key(epoch,ControlKey::Back));}
+                if ui.add_enabled(!self.preview_busy,egui::Button::new("Домой")).clicked(){self.local_action(Work::Key(epoch,ControlKey::Home));}
+                if ui.button("Закрыть просмотр").clicked(){self.close_preview();}
             });
-            design::muted(ui,"Скрыть · обновить · назад · домой");
+            if self.display.is_some() && design::action(ui,"Обновить кадр",Icon::Refresh,true,!self.preview_busy).clicked(){self.request_frame();}
             if let Some(frame)=self.display.as_ref() {
                 let (width,height,texture)=(frame.width,frame.height,frame.texture.clone());
                 design::muted(ui,format!("{} × {} px · клик или свайп",width,height));
@@ -1404,27 +1276,35 @@ impl LapApp {
                 if design::action(ui,"Обновить кадр",Icon::Refresh,true,!self.preview_busy).clicked(){self.request_frame();}
             }
         });
-        self.guide.models(ui,self.preview_busy);
+        if self.privacy.mode()==PREVIEW {
+            let mut scan=false;
+            ui.collapsing("Распознавание экрана (без действий)",|ui|{scan=self.guide.panel(ui,true,self.preview_busy);});
+            if scan {
+                let (lang,focus)=(self.guide.lang,self.guide.focus);
+                self.discard_frame();self.preview_busy=true;
+                self.status="Распознаём один свежий кадр только на компьютере…".into();
+                self.post(Work::InspectGame(self.privacy.epoch(),lang,focus));
+            }
+        }
         self.status_card(ui);
     }
     fn tools_view(&mut self,ui:&mut egui::Ui){
         if let Some(command)=self.local_ui.draw(ui,self.local_session.as_deref()){self.dispatch_local(command);}
     }
-    fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
-        design::section(ui,"Настройки","Telegram, дополнительные подключения и работа в фоне.");
+    fn telegram_settings(&mut self,ui:&mut egui::Ui) {
         design::card(ui,|ui| {
-            design::title(ui,Icon::Bot,"Telegram-бот");
-            if self.multi.blocks_single(){design::muted(ui,"Для группы откройте Android → Сеансы 2–5. Одиночный Telegram отключён до закрытия реестра.");return;}
+            design::title(ui,Icon::Bot,"Подключение Telegram");
+            if self.multi.blocks_single(){design::muted(ui,"Группа управляется в разделе «Игра». Одиночный Telegram отключён до закрытия группы.");return;}
             design::muted(ui,"Создайте отдельного бота через @BotFather. Не отправляйте токен в чат.");
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
                 design::muted(ui,"Токен бота");
                 if ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Токен BotFather").desired_width(ui.available_width())).changed(){self.pairing_id=None;self.telegram_issue=None;}
-                design::muted(ui,"Разрешённые ID через запятую");
+                design::muted(ui,"Ваш Telegram ID (несколько через запятую)");
                 ui.add(egui::TextEdit::singleline(&mut self.allowed).hint_text("Числовые user ID").desired_width(ui.available_width()));
             });
             if let Some(issue) = self.telegram_issue { ui.label(egui::RichText::new(issue.hint_ru()).color(design::WARN)); }
-            let can_pair=!self.multi.blocks_single()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
-            if design::action(ui,"Узнать свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
+            let can_pair=validate_token(self.token.trim()).is_ok()&&!self.multi.blocks_single()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE&&self.pairing_stop.is_none();
+            if design::action(ui,"Получить свой Telegram ID",Icon::Key,false,can_pair).clicked(){self.start_pairing();}
             if let Some(command)=&self.pairing_command {
                 design::muted(ui,"Отправьте одноразовую команду своему боту в личном чате:");
                 ui.label(egui::RichText::new(command.as_str()).monospace().size(11.5).color(design::ACCENT));
@@ -1442,15 +1322,39 @@ impl LapApp {
             if self.bot_state==BotState::Running {
                 if design::action(ui,"Остановить Telegram",Icon::Stop,true,true).clicked(){self.privacy.set(IDLE);self.stop_bot_flag();self.status="Останавливаем Telegram…".into();}
             } else {
-                if design::action(ui,"Запустить Telegram",Icon::Play,true,self.can_start_bot()).clicked(){self.start_bot();}
+                if design::action(ui,"Запустить Telegram",Icon::Play,true,self.can_start_bot()&&validate_token(self.token.trim()).is_ok()&&parse_allowlist(self.allowed.trim()).is_ok_and(|ids|!ids.is_empty())).clicked(){self.start_bot();}
                 if self.bot_state==BotState::Stopping{design::muted(ui,"Дождитесь завершения фонового опроса.");}
-                else if !self.can_start_bot(){design::muted(ui,"Нужен готовый скрытый AVD, без просмотра или Google-входа.");}
+                else if !self.can_start_bot(){design::muted(ui,"Сначала запустите Android в фоне. Закройте локальный просмотр и вход в Google.");}
             }
-            design::muted(ui,"Команды только из личного чата разрешённых пользователей. Планировщик: /plan; данные в памяти текущего запуска.");
+            design::muted(ui,"Бот работает только в личном чате разрешённых пользователей. Токен не сохраняется.");
         });
-        self.link_ui.draw(ui,self.local_session.as_deref(),self.bot_state==BotState::Running&&self.privacy.mode()==REMOTE,self.local_ui.busy);
+        if self.status!=INITIAL_HINT && (self.pairing_stop.is_some()||self.pairing_id.is_some()||self.bot_state!=BotState::Stopped||self.telegram_issue.is_some()){design::muted(ui,&self.status);}
+    }
+    fn settings_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
+        design::section(ui,"Настройки","Подключение Telegram и редкие параметры.");
+        design::card(ui,|ui|{
+            design::title(ui,Icon::Bot,"Telegram");
+            let (state,color)=self.telegram_state();design::badge(ui,state,color);
+            design::muted(ui,"Необязательно. Android и План работают без Telegram.");
+            if design::action(ui,if self.telegram_open{"Свернуть Telegram"}else{"Настроить Telegram"},Icon::Bot,!self.telegram_open,true).clicked(){self.telegram_open=!self.telegram_open;}
+        });
+        if self.telegram_open||self.bot_state!=BotState::Stopped||self.pairing_stop.is_some()||self.telegram_issue.is_some(){self.telegram_settings(ui);}
+        if design::action(ui,if self.advanced_open{"Свернуть дополнительные инструменты"}else{"Дополнительные инструменты"},Icon::Settings,false,true).clicked(){
+            self.advanced_open=!self.advanced_open;
+            if !self.advanced_open{self.guide.reset();self.local_ui.suspend_lab();}
+        }
+        if self.advanced_open{
+            design::muted(ui,"Ручные расчёты, обучение, несколько аккаунтов и диагностика. Стенды не управляют настоящей игрой.");
+            if let Some(command)=self.local_ui.draw_advanced(ui){self.dispatch_local(command);}
+            if self.privacy.mode()==IDLE&&self.bot_state==BotState::Stopped&&!self.multi.blocks_single(){
+                self.guide.panel(ui,false,false);
+            }
+            if design::action(ui,"Несколько аккаунтов (2–5)",Icon::Device,false,true).clicked(){self.multi_view=true;self.switch_tab(Tab::Device);}
+            ui.collapsing("Связать профиль плана с Telegram",|ui|{
+                self.link_ui.draw(ui,self.local_session.as_deref(),self.bot_state==BotState::Running&&self.privacy.mode()==REMOTE,self.local_ui.busy);
+            });
         design::card(ui,|ui| {
-            design::title(ui,Icon::Link,"Tracker · дополнительно");
+            design::title(ui,Icon::Link,"Tracker через Telegram");
             ui.collapsing("Ключ и разрешение",|ui| {
             ui.add_enabled_ui(self.bot_state==BotState::Stopped&&!self.busy,|ui| {
                 if ui.checkbox(&mut self.tracker_enabled,"Разрешить read-only Tracker").changed()&&!self.tracker_enabled{self.tracker_key.clear();}
@@ -1463,8 +1367,8 @@ impl LapApp {
             design::muted(ui,"По умолчанию выключено. При включении запросы /tracker используют стороннего поставщика и локальные ограничения частоты; данные могут запаздывать.");
         });
         design::card(ui,|ui| {
-            design::title(ui,Icon::Settings,"Android SDK / AVD");
-            ui.collapsing("Дополнительные параметры",|ui|self.manual_sdk(ui));
+            design::title(ui,Icon::Settings,"Ручная настройка Android");
+            ui.collapsing("Путь Android и устройство",|ui|self.manual_sdk(ui));
             design::muted(ui,"Путь и токены не сохраняются на диск приложением. Управляемый SDK и AVD остаются в локальной директории пользователя.");
         });
         design::card(ui,|ui| {
@@ -1480,7 +1384,7 @@ impl LapApp {
             });
         });
         ui.collapsing("Журнал запуска",|ui|self.support_panel(ui));
-        self.status_card(ui);
+        }else{self.local_ui.suspend_lab();}
         ui.vertical_centered(|ui| {design::muted(ui,format!("LAP-auto · v{} · {}",env!("CARGO_PKG_VERSION"),dev_log::short_build_id()));});
     }
 }
@@ -1504,7 +1408,8 @@ impl LapApp {
             .show(ctx,|ui|{
                 let width=((ui.available_width()-3.0*ui.spacing().item_spacing.x)/4.0).max(60.0);
                 ui.horizontal(|ui|{for tab in[Tab::Overview,Tab::Device,Tab::Tools,Tab::Settings]{
-                    if design::tab_item(ui,tab,self.tab,width).clicked(){self.switch_tab(tab);}
+                    let available=tab!=Tab::Device || self.multi_view || self.multi.blocks_single() || self.runtime.as_ref().is_some_and(|r|r.settings.headless&&r.ready);
+                    if design::tab_item(ui,tab,self.tab,width,available).clicked(){self.switch_tab(tab);}
                 }});
             });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin::symmetric(14,12)))
@@ -1642,25 +1547,52 @@ mod tests {
     #[test]
     fn portrait_home_routes_real_clicks_without_android_or_a_token() {
         for w in [360.,390.,420.] {
-            let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
-            app.setup=SetupState::Failed;
-            app.setup_message="Не найден тестовый компонент SDK.".into();
+            let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+            let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
             let page=portrait_frame(&mut app,&ctx,w,vec![]);
-            for label in ["Рабочий стол","Открыть план","В памяти","Нужна проверка","Выключен",&app.setup_message] {
-                assert!(text_at(&page,label).is_some(),"missing {label} at {w}");
-            }
-            assert!(text_at(&page,"Java 17+ не подтверждена").is_none());
-            click_label(&mut app,&ctx,w,"Открыть план");
-            assert!(app.tab==Tab::Tools);
-            let plan=portrait_frame(&mut app,&ctx,w,vec![]);
-            assert!(text_at(&plan,"Мой план").is_some());
-            click_label(&mut app,&ctx,w,"Экран");assert!(app.tab==Tab::Device);
-            click_label(&mut app,&ctx,w,"Подготовить Android");assert!(app.tab==Tab::Overview&&app.setup_open);
-            click_label(&mut app,&ctx,w,"Скрыть настройку Android");assert!(!app.setup_open);
+            for label in ["Настроить Android","Подключить Telegram","Главная","Игра","План","Настройки"]{assert!(text_at(&page,label).is_some(),"missing {label} at {w}");}
+            for absent in ["Открыть план","Установить Android SDK","Экспедиции · стенд","Войти в Google"]{assert!(text_at(&page,absent).is_none());}
+            click_label(&mut app,&ctx,w,"Игра");assert!(app.tab==Tab::Overview,"game unavailable before setup");
+            click_label(&mut app,&ctx,w,"Настроить Android");assert!(matches!(calls.try_recv(),Ok(Work::DetectSetup)));assert!(app.setup==SetupState::Checking);
+            let provisioned=ProvisionedRuntime{emulator_path:PathBuf::from("fixture-emulator"),avd_name:"Fixture_AVD".into(),avd_root:None};
+            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
+            click_label(&mut app,&ctx,w,"Войти в Google");
+            let settings=match calls.try_recv().unwrap(){Work::Reconfigure(_,settings,_)=>settings,_=>panic!("expected visible launch")};assert!(!settings.headless&&app.tab==Tab::Overview);
+            app.tx.send(Event::Runtime(app.attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
+            assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),LOGIN_DONE).is_some());
+            click_label(&mut app,&ctx,w,LOGIN_DONE);
+            let settings=match calls.try_recv().unwrap(){Work::Reconfigure(_,settings,_)=>settings,_=>panic!("expected background launch")};assert!(settings.headless&&app.tab==Tab::Overview);
+            app.tx.send(Event::Runtime(app.attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
+            click_label(&mut app,&ctx,w,"Открыть игровой экран");assert!(app.tab==Tab::Device&&matches!(calls.try_recv(),Ok(Work::Barrier(_))));
+            click_label(&mut app,&ctx,w,"План");assert!(app.tab==Tab::Tools);
+            assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),"Мой план").is_some());
             click_label(&mut app,&ctx,w,"Настройки");assert!(app.tab==Tab::Settings);
-            click_label(&mut app,&ctx,w,"Обзор");assert!(app.tab==Tab::Overview);
-            assert!(app.runtime.is_none()&&app.bot_state==BotState::Stopped&&app.token.is_empty());
+            assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),"Дополнительные инструменты").is_some());
+            click_label(&mut app,&ctx,w,"Главная");assert!(app.tab==Tab::Overview);
+            assert!(app.token.is_empty()&&app.bot_state==BotState::Stopped);
         }
+    }
+    #[test]
+    fn failed_launch_has_inline_retry_and_safe_diagnostic_on_main(){
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::Ready;app.emulator_path="fixture-sdk".into();app.avd_name="fixture-avd".into();app.last_launch_headless=Some(true);
+        app.tx.send(Event::LaunchCheckFailed(app.attempt,"Включите компонент виртуализации Windows.".into(),Detail(DevEvent::AccelerationCheck,DevClass::Failed,None))).unwrap();
+        let page=portrait_frame(&mut app,&ctx,360.,vec![]);
+        assert!(text_at(&page,"Запустить Android снова").is_some()&&text_at(&page,"Копировать код сбоя").is_some());
+        let pos=text_at(&page,"Копировать код сбоя").unwrap();let mut clipboard=Vec::new();
+        for pressed in [true,false]{for cmd in portrait_frame(&mut app,&ctx,360.,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]).platform_output.commands{if let egui::OutputCommand::CopyText(s)=cmd{clipboard.push(s);}}}
+        assert_eq!(clipboard,[app.incident.summary(app.detail)]);assert!(!clipboard[0].contains("fixture"));
+        click_label(&mut app,&ctx,360.,"Запустить Android снова");assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,settings,_)) if settings.headless));assert_eq!(app.tab as u8,Tab::Overview as u8);
+    }
+    #[test]
+    fn installation_requires_license_and_waits_in_place(){
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::NeedInstall;app.java_found=true;app.setup_message="Не хватает обязательного компонента.".into();
+        click_label(&mut app,&ctx,360.,"Подготовить Android");assert!(calls.try_recv().is_err());
+        click_label(&mut app,&ctx,360.,"Принимаю условия SDK и разрешаю загрузку. Дополнительные лицензии подтвержу в официальной консоли.");
+        click_label(&mut app,&ctx,360.,"Подготовить Android");assert!(matches!(calls.try_recv(),Ok(Work::Provision{approved:true,..})));assert!(app.setup==SetupState::Installing&&app.tab==Tab::Overview);
     }
 
     #[test]
@@ -1912,6 +1844,8 @@ mod tests {
         design::configure(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let epoch = app.privacy.set(PREVIEW);
+        let settings=LaunchSettings{path:PathBuf::from("fixture"),avd:"Fixture_AVD".into(),grpc_port:0,headless:true,avd_root:None};
+        app.runtime=Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true});
 
         // Render the actual device tab tall enough to reach the popup and button.
         let frame = |app: &mut LapApp, events| ctx.run(egui::RawInput {
@@ -1929,6 +1863,7 @@ mod tests {
             }
         };
         let pixel = || PreviewPixels { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
+        click(&mut app, "Распознавание экрана (без действий)");
         click(&mut app, "EN");
         for focus in [Focus::Grain, Focus::Timber] {
             let current = app.guide.focus.label();
