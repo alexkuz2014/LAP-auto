@@ -68,6 +68,7 @@ impl Group {
         let joined = active.join.join().is_ok();
         self.state(if closed && joined { "Групповой Telegram остановлен. Все разрешения отозваны." } else { "Поток завершён; разрешения сброшены после ошибки." })
     }
+    pub fn has_receiver(&self) -> bool { self.active.is_some() }
     pub fn reap(&mut self) -> Option<State> {
         if !self.active.as_ref().is_some_and(|a| a.join.is_finished()) { return None; }
         let active = self.active.take()?;

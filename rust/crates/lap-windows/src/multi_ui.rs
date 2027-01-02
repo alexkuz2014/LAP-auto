@@ -84,7 +84,18 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
     let mut seq=0_u64; let mut telegram=group::Group::default();
     loop {
       if let Some(state)=telegram.reap(){let _=tx.send(Event::Telegram(state));}
-      let work=match rx.recv_timeout(std::time::Duration::from_millis(100)){Ok(work)=>work,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(mpsc::RecvTimeoutError::Disconnected)=>break};
+      // No timer exists to service without an experimental group receiver. In
+      // particular an ordinary single Android sign-in needs no group wakeups.
+      // Commands (including Shutdown) wake recv immediately in either case.
+      let work = if telegram.has_receiver() {
+          match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+              Ok(work) => work,
+              Err(mpsc::RecvTimeoutError::Timeout) => continue,
+              Err(mpsc::RecvTimeoutError::Disconnected) => break,
+          }
+      } else {
+          match rx.recv() { Ok(work) => work, Err(_) => break }
+      };
       match work{
         Work::Shutdown=>{let _=telegram.stop();if let Some((registry,_))=&active{let _=stop_owned(registry);}break;}
         #[cfg(test)] Work::FixtureRegistry(r,limits)=>{let view=snapshot(&r,limits,&mut seq);active=Some((r,limits));let _=tx.send(Event::Registry{snapshot:Some(view),message:"fixture".into()});}

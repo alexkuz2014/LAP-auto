@@ -5,6 +5,7 @@
 mod design;
 mod field_ui;
 mod home_ui;
+mod login_repaint;
 mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
@@ -278,11 +279,11 @@ fn next_worker_command(rx: &Receiver<Work>, visible: bool, interval: Duration) -
     }
 }
 
-fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev) {
-    run_emulator_worker(rx, tx, privacy, dev, None, Duration::from_secs(2));
+fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, gui: Option<egui::Context>) {
+    run_emulator_worker(rx, tx, privacy, dev, None, Duration::from_secs(2), gui);
 }
 
-fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration) {
+fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration, gui: Option<egui::Context>) {
     while let Some(work) = next_worker_command(&rx, runtime.as_ref().is_some_and(|r| !r.settings.headless), visible_interval) {
         match work {
             Work::DetectSetup => {
@@ -438,7 +439,13 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                 if matches!(observation, Some(VisibleProcessStatus::Exited { .. } | VisibleProcessStatus::NotRunning)) {
                     runtime = None;
                 }
-                let _ = tx.send(Event::VisibleStatus(epoch, observation, diagnostic));
+                let sent = tx.send(Event::VisibleStatus(epoch, observation, diagnostic)).is_ok();
+                drop(_guard);
+                // The companion window can be asleep while the SDK owns keyboard focus.
+                // Publish first, then wake it on a real status change (never on quiet heartbeats).
+                if sent {
+                    if let Some(ctx) = &gui { ctx.request_repaint(); }
+                }
             }
             Work::Status => {
                 let status = match privacy.gate.lock() {
@@ -584,8 +591,8 @@ fn default_emulator_path() -> String {
 }
 
 impl LapApp {
-    fn new() -> Self { Self::with_dev_log(None) }
-    fn with_dev_log(log: Option<DevLog>) -> Self {
+    fn new() -> Self { Self::with_dev_log(None, None) }
+    fn with_dev_log(log: Option<DevLog>, gui: Option<egui::Context>) -> Self {
         let dev = Arc::new(Mutex::new(log));
         report(&dev, DevEvent::AppStart, DevClass::Started, None);
         let worker_log = dev.clone();
@@ -594,7 +601,7 @@ impl LapApp {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
         let worker_privacy = Arc::clone(&privacy);
-        let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy, worker_log));
+        let join = thread::spawn(move || emulator_worker(work_rx, worker_tx, worker_privacy, worker_log, gui));
         let mut local_ui=LocalUi::default();
         let (local_session,local_worker,local_join)=match LocalSaas::new(1) {
             Ok(session)=>{
@@ -1453,7 +1460,7 @@ impl LapApp {
         }
         self.process_window_events(ctx);
         if self.background.exiting{return(0.0,0.0);}
-        ctx.request_repaint_after(Duration::from_millis(150));
+        ctx.request_repaint_after(self.controller_repaint_interval(ctx.input(|i| i.viewport().focused)));
         egui::TopBottomPanel::top("portrait-header").frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(14,11))).show(ctx,|ui|self.header(ui));
         egui::TopBottomPanel::bottom("portrait-nav").exact_height(64.0)
             .frame(egui::Frame::new().fill(design::PANEL).inner_margin(egui::Margin::symmetric(10,6)))
@@ -1535,7 +1542,7 @@ fn main() -> std::process::ExitCode {
         viewport: egui::ViewportBuilder::default().with_inner_size([414.0, 860.0]).with_min_inner_size([360.0, 620.0]).with_icon(Arc::new(design::app_icon())),
         ..Default::default()
     };
-    match eframe::run_native("LAP-auto", options, Box::new(|cc| { design::configure(&cc.egui_ctx); let mut app=LapApp::with_dev_log(DevLog::open()); app.detect_setup(); Ok(Box::new(app)) })) {
+    match eframe::run_native("LAP-auto", options, Box::new(|cc| { design::configure(&cc.egui_ctx); let mut app=LapApp::with_dev_log(DevLog::open(), Some(cc.egui_ctx.clone())); app.detect_setup(); Ok(Box::new(app)) })) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => { eprintln!("Could not open the LAP-auto window."); std::process::ExitCode::FAILURE }
     }
@@ -1688,11 +1695,18 @@ mod tests {
         let runtime = RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true };
         let (work, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
-        let worker = thread::spawn(move || run_emulator_worker(rx,tx,privacy,Arc::new(Mutex::new(None)),Some(runtime),Duration::from_millis(5)));
+        // Drain egui's initial paint requests, then simulate an unfocused,
+        // idle companion waiting for a real worker event rather than a timer.
+        let gui = egui::Context::default();
+        for _ in 0..3 { let _ = gui.run(egui::RawInput::default(), |_| {}); }
+        let (woke, wakeups) = mpsc::channel();
+        gui.set_request_repaint_callback(move |_| { let _ = woke.send(()); });
+        let worker = thread::spawn(move || run_emulator_worker(rx,tx,privacy,Arc::new(Mutex::new(None)),Some(runtime),Duration::from_millis(5),Some(gui)));
         let observed = events.recv_timeout(Duration::from_secs(3));
         assert!(matches!(observed,Ok(Event::VisibleStatus(id,Some(VisibleProcessStatus::NotRunning),None)) if id==epoch));
         work.send(Work::Shutdown).unwrap();
         worker.join().unwrap();
+        assert!(wakeups.try_recv().is_ok(), "the terminal event must wake the companion window");
         assert!(events.try_recv().is_err(), "terminal event must only be reported once");
     }
 
