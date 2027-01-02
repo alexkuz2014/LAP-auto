@@ -73,3 +73,51 @@ fn changing_avd_folder_or_sdk_never_reuses_previous_profile_name_or_port() {
         assert!(requests.try_recv().is_err());
     }
 }
+
+#[test]
+fn refreshed_inventory_retains_matching_profile_but_never_substitutes_a_missing_one() {
+    for names in [vec![], vec!["Other"], vec!["A", "B"], vec!["Other", "Expected"]] {
+        let mut app = LapApp::new();
+        let (worker, requests) = mpsc::channel();
+        app.worker = worker;
+        app.worker_join.take().unwrap().join().unwrap();
+        let ctx = egui::Context::default();
+        design::configure(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        app.emulator_path = "fixture-sdk".into();
+        app.avd_root = Some("fixture-root".into());
+        app.avd_name = "Expected".into();
+        app.avd_choices = vec!["Expected".into()];
+        app.grpc_port = "8557".into();
+        click(&mut app, &ctx, "Найти AVD");
+        let Ok(Work::ListAvds(path, root)) = requests.try_recv() else { panic!("no list request"); };
+        let present = names.contains(&"Expected");
+        let names = names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        app.tx.send(Event::Avds(path,root,Ok(names.clone()))).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.avd_choices, names);
+        if present {
+            assert_eq!(app.avd_name, "Expected");
+            assert_eq!(app.grpc_port, "8557");
+        } else {
+            assert!(app.avd_name.is_empty(), "a refreshed list no longer contains Expected");
+            assert_eq!(app.grpc_port, "0");
+            for button in ["Запустить выбранный AVD", "Видимый Google-вход"] {
+                click(&mut app, &ctx, button);
+            }
+            assert!(requests.try_recv().is_err(), "never silently select a replacement");
+            assert!(app.avd_root.is_some(), "refreshing the list does not change the root");
+            if names.len() == 1 {
+                click(&mut app, &ctx, "Найти AVD");
+                let Ok(Work::ListAvds(path, root)) = requests.try_recv() else { panic!("no refresh"); };
+                app.tx.send(Event::Avds(path,root,Ok(names.clone()))).unwrap();
+                app.drain_events(&ctx);
+                assert!(app.avd_name.is_empty(), "refresh is not explicit consent to change guest");
+                click(&mut app, &ctx, "Выберите AVD");
+                click(&mut app, &ctx, "Other");
+                assert_eq!(app.avd_name, "Other");
+                assert!(requests.try_recv().is_err(), "selecting does not launch the AVD");
+            }
+        }
+    }
+}

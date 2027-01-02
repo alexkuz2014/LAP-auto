@@ -604,6 +604,7 @@ struct LapApp {
     emulator_path: String,
     avd_name: String,
     avd_choices: Vec<String>,
+    require_manual_avd_choice: bool,
     grpc_port: String,
     token: String,
     allowed: String,
@@ -669,7 +670,7 @@ impl LapApp {
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
             provision_stop: None, avd_root: None,
-            emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
+            emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), require_manual_avd_choice: false, grpc_port: "0".into(),
             token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
             pairing_stop: None, pairing_command: None, pairing_id: None, telegram_issue: None,
@@ -1053,16 +1054,25 @@ impl LapApp {
                         continue;
                     }
                     match result {
-                        Ok(names) if names.is_empty() => {
-                            self.avd_choices.clear();
-                            self.status = "Существующие AVD не найдены. Создайте устройство в Android Studio → Device Manager.".into();
-                        }
                         Ok(names) => {
+                            let old = self.avd_name.trim();
+                            let missing = !old.is_empty() && !names.iter().any(|name| name == old);
                             self.avd_choices = names;
-                            if self.avd_choices.len() == 1 && self.avd_name.trim().is_empty() {
+                            if missing {
+                                // A successful refresh disproves the old selection.
+                                // Do not silently substitute even a sole remaining guest.
+                                self.avd_name.clear();
+                                self.manual_binding_changed();
+                            } else if !self.require_manual_avd_choice && self.avd_choices.len() == 1 && old.is_empty() {
                                 self.avd_name = self.avd_choices[0].clone();
                             }
-                            self.status = format!("Найдено AVD: {}. Проверьте выбор перед запуском.", self.avd_choices.len());
+                            self.status = if self.avd_choices.is_empty() {
+                                "Существующие AVD не найдены. Создайте устройство в Android Studio → Device Manager.".into()
+                            } else if missing {
+                                "Прежнего AVD больше нет в списке. Выберите нужный профиль перед запуском.".into()
+                            } else {
+                                format!("Найдено AVD: {}. Проверьте выбор перед запуском.", self.avd_choices.len())
+                            };
                         }
                         Err(_) => {
                             self.avd_choices.clear();
@@ -1317,6 +1327,8 @@ impl LapApp {
         self.status = "Источник AVD изменён. Найдите или введите имя профиля заново.".into();
     }
     fn manual_binding_changed(&mut self) {
+        // Subsequent refreshes must not reverse the explicit deselection.
+        self.require_manual_avd_choice = true;
         self.grpc_port = "0".into();
         self.setup = SetupState::Unknown;
         self.keyboard = Default::default();
