@@ -52,7 +52,7 @@ fn same_managed_path(actual:&Path,expected:&Path)->bool {
         use std::path::{Component,Prefix};
         fn drive(c:Option<Component<'_>>)->Option<u8>{match c {Some(Component::Prefix(p))=>match p.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>Some(d.to_ascii_uppercase()),_=>None},_=>None}}
         let mut a=actual.components();let mut b=expected.components();
-        let d=drive(a.next()); d.is_some() && d==drive(b.next()) && a.eq(b)
+        let d=drive(a.next()); d.is_some() && d==drive(b.next()) && (a.eq(b) || fs::canonicalize(expected).ok().as_deref()==Some(actual))
     }
     #[cfg(not(windows))] {false}
 }

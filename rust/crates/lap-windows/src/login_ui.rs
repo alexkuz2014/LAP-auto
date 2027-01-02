@@ -55,6 +55,12 @@ pub(super) struct KeyboardUi {
     pending_enable: Option<(u64, ProvisionedRuntime, VisibleGraphics)>,
 }
 
+impl KeyboardUi {
+    pub(super) fn select(&mut self, target: &ProvisionedRuntime, state: ManagedKeyboardState) {
+        self.needs_enable = (state == ManagedKeyboardState::NeedsEnable).then(|| target.clone());
+    }
+}
+
 pub(super) fn keyboard_work(privacy: &Privacy, epoch: u64, stopped: bool, target: &ProvisionedRuntime, op: KeyboardWork) -> ManagedKeyboardState {
     use ManagedKeyboardState::*;
     let Ok(_guard) = privacy.gate.lock() else { return Unavailable };
@@ -85,7 +91,7 @@ impl LapApp {
             self.busy = false;
         }
         if self.privacy.mode() != IDLE || self.privacy.epoch() != epoch || !self.is_selected_keyboard_target(&target) { return; }
-        self.keyboard.needs_enable = (state == ManagedKeyboardState::NeedsEnable).then_some(target);
+        self.keyboard.select(&target,state);
         if let (KeyboardWork::Enable, Some(mode)) = (op, requested) {
             if state == ManagedKeyboardState::Enabled && self.can_start_login() {
                 self.open_login_once(mode);
