@@ -4,7 +4,7 @@ use lap_field_guide::reader::{default_provider, read_png_focused, Language};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition]";
+const USAGE: &str = "Использование: lap-auto-linux --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition|tutorial]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let [path, lang, tail @ ..] = args else {
@@ -55,7 +55,11 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(None) => {
-            println!("Экран не распознан. Касаний не было.");
+            if focus == lap_field_guide::Focus::Tutorial {
+                println!("Подсказка обучения не распознана. Это не означает, что обучение закончено. Касаний не было.");
+            } else {
+                println!("Экран не распознан. Касаний не было.");
+            }
             ExitCode::from(3)
         }
         Err(msg) => {

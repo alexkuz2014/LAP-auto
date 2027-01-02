@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 pub const HELP: &str = "LAP-auto Linux (без ADB)\n\n\
 Использование: lap-auto-linux [параметры]\n\
   --help                  Показать справку без доступа к устройству или сети\n\
-  --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition]   Распознать один локальный игровой кадр без касаний, Android или Telegram\n\
+  --inspect-game-image FILE.png en|ru [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition|tutorial]   Распознать один локальный игровой кадр без касаний, Android или Telegram\n\
+  --compare-tutorial BEFORE.png AFTER.png en|ru   Сравнить подсказки на двух игровых кадрах офлайн\n\
   --demo-city-stock all|workshops|grain|timber|herb|antitoxin|cloth|gearstone   Сбор выбранной продукции на локальном стенде\n\
   --expedition caravan|covert|gather|thieves ...   Стенд: караваны, операции, автосбор и воры\n\
   --event-overlap НАЧАЛОД КОНЕЦД НАЧАЛОБ КОНЕЦБ both|?   Окна событий, минуты от одного замера\n\

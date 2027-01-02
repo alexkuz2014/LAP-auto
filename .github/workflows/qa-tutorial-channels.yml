@@ -1,0 +1,68 @@
+name: Disposable tutorial CLI and private adapter readback
+on:
+  push:
+    branches: ['qa/tutorial-channels-20270102']
+    paths: ['.github/workflows/qa-tutorial-channels.yml']
+permissions: { contents: read }
+jobs:
+  tutorial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal
+      - name: Install system OCR EN + RU and image converter on disposable runner
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus webp
+          tesseract --version | head -1
+      - name: Fetch three content-pinned public reference images into the runner temp only
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/lap-tutorial-ref"
+          mkdir "$dir"; cd "$dir"
+          get() {
+            curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --retry 2 --max-time 40 --max-filesize 3000000 --location --output "$2" "$1"
+            printf '%s  %s\n' "$3" "$2" | sha256sum -c -
+          }
+          get 'https://lastasylum-guide.ru/img/lechebnica/ochered.webp' first.webp 9503d177cadf8124f48b25d872337d1b815d05776a1fedc106225a6c0e0e3e75
+          get 'https://lastasylum-guide.ru/img/lechebnica/lekarstvo.webp' second.webp b4c363db2a15254d1c2485a996e362589a1757174fc640823c0b29db3a312700
+          get 'https://cdn-bgp.bluestacks.com/blog-images/com.phs.global/LastAsylumPlague_Guide_BeginnersGuide_EN03_2026-03-03_11%3A58%3A18.png' tavern.png 7f9fc6b950e79eb30a63d0a4d6a21c672927cd86ef567cf2633fa27bc1ad5e93
+          dwebp -quiet first.webp -o first.png
+          dwebp -quiet second.webp -o second.png
+      - name: Build native Linux CLI and tests
+        run: cargo +1.101.0 test --locked -p lap-linux --test tutorial_cli -p lap-field-guide --test telegram_tutorial_replay --no-run
+      - name: Verified plain CLI, actual game screenshots in two languages, no account or device
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/lap-tutorial-ref"
+          run_one() {
+            local seconds=$SECONDS
+            out=$(target/debug/lap-auto-linux --inspect-game-image "$1" "$2" tutorial)
+            printf '%s\n' "$out" | grep -F "$3"
+            printf 'one-file %s finished in %ss\n' "$2" "$((SECONDS-seconds))"
+          }
+          run_one "$dir/first.png" ru 'Экран: Обучение · забрать лекарство'
+          run_one "$dir/second.png" ru 'Экран: Обучение · ожидание лекарства'
+          run_one "$dir/tavern.png" en 'Экран: Обучение · таверна построена'
+          LAP_TEST_TUTORIAL_FIRST_PNG="$dir/first.png" LAP_TEST_TUTORIAL_SECOND_PNG="$dir/second.png" LAP_TEST_TUTORIAL_LANG=ru cargo +1.101.0 test --locked -p lap-linux --test tutorial_cli different_visible -- --ignored
+          LAP_TEST_TUTORIAL_A_PNG="$dir/tavern.png" cargo +1.101.0 test --locked -p lap-linux --test tutorial_cli real_hint_same -- --ignored
+          cargo +1.101.0 test --locked -p lap-linux --test tutorial_cli unknown_before -- --ignored
+      - name: Strict owner adapter uses stock capture, OCR and delivery deadlines without contacting Telegram
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/lap-tutorial-ref"
+          for fixture in first second tavern; do
+            lang=ru; if [[ $fixture == tavern ]]; then lang=en; fi
+            LAP_TEST_TUTORIAL_A_PNG="$dir/$fixture.png" LAP_TEST_TUTORIAL_LANG="$lang" cargo +1.101.0 test --locked -p lap-field-guide --test telegram_tutorial_replay authorized_tutorial_once -- --ignored
+          done
+          cargo +1.101.0 test --locked -p lap-field-guide --test telegram_tutorial_replay tutorial_does_not_capture
+          cargo +1.101.0 test --locked -p lap-core tutorial_only_dispatches_a_new_private_owner_request
