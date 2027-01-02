@@ -108,6 +108,17 @@ impl EmulatorResources {
     }
 }
 
+/// A startup-only observation, not the requested launch option or a
+/// measurement of current frame rate. Unknown never implies hardware.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisibleGraphicsObservation {
+    #[default]
+    Unknown,
+    /// The official SDK reported its initialized SwiftShader GL adapter.
+    /// Other graphics workloads and hardware selection remain unverified.
+    SoftwareAdapterReported,
+}
+
 /// A local process observation for the visible, single-AVD sign-in flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisibleProcessStatus {
@@ -902,6 +913,25 @@ impl ManagedEmulator {
         *state = None;
         Ok(VisibleProcessStatus::Exited { launcher_exit_code })
     }
+    /// A typed observation of the current retained visible invocation's
+    /// bounded native startup output only. No scan, path, model, guest access
+    /// or extra waiting. Unknown is not evidence of hardware or guest boot.
+    pub fn visible_graphics_observation(&self) -> VisibleGraphicsObservation {
+        if self.config.headless || self.registry_identity.is_some() {
+            return VisibleGraphicsObservation::Unknown;
+        }
+        #[cfg(windows)]
+        {
+            if self.lock().ok().is_some_and(|state|match state.as_ref() {
+                Some(owned) if owned.visible_only && !owned.exited => {
+                    let OwnedChild::WindowsJob(child)=&owned.child;
+                    child.capture.software_adapter_observed()
+                }
+                _=>false,
+            }) {return VisibleGraphicsObservation::SoftwareAdapterReported;}
+        }
+        VisibleGraphicsObservation::Unknown
+    }
     /// Last failed launch, containing only enum-derived guidance and an optional
     /// launcher exit code. A new successful launch clears the previous result.
     pub fn startup_diagnostic(&self) -> Option<StartupDiagnostic> {
@@ -1368,6 +1398,18 @@ mod tests {
             let hidden = ManagedEmulator::new(config()).unwrap().with_visible_graphics(graphics);
             assert!(!args(&hidden).iter().any(|a| a == "-gpu"));
         }
+    }
+
+    #[test]
+    fn graphics_request_cannot_be_mistaken_for_observation() {
+        for headless in [true,false] {
+            for policy in [VisibleGraphics::Auto,VisibleGraphics::Host,VisibleGraphics::Software] {
+                let mut c=config();c.headless=headless;
+                let controller=ManagedEmulator::new(c).unwrap().with_visible_graphics(policy);
+                assert_eq!(controller.visible_graphics_observation(),VisibleGraphicsObservation::Unknown);
+            }
+        }
+        assert_eq!(VisibleGraphicsObservation::default(),VisibleGraphicsObservation::Unknown);
     }
 
     #[test]
