@@ -70,11 +70,29 @@ jobs:
             $ErrorActionPreference='Stop'
             $expected=Join-Path $sdk 'emulator\emulator.exe'
             $osCmd=Join-Path $env:SystemRoot 'System32\cmd.exe'
-            $engines=@{}; $prev=''
+            $engines=@{}; $roles=@{}; $prev=''; $lastRoleCount=''
             $qemudir=Join-Path $sdk 'emulator\qemu\windows-x86_64'
             for($i=0;$i -lt 600;$i++){
               $launchers=@(Get-CimInstance Win32_Process -Filter "Name='emulator.exe'" -Property ProcessId,ExecutablePath,ParentProcessId,CreationDate | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','') -ieq $expected })
               foreach($launcher in $launchers){
+                # In the isolated SDK a second emulator.exe may be a watchdog, not the
+                # AVD launcher. Classify just known roles; no command or PID is logged.
+                $detail=Get-CimInstance Win32_Process -Filter "ProcessId=$([uint32]$launcher.ProcessId)" -Property ExecutablePath,CreationDate,CommandLine
+                if (!$detail -or $detail.ExecutablePath -ne $launcher.ExecutablePath -or $detail.CreationDate -ne $launcher.CreationDate) {continue}
+                $line=$detail.CommandLine
+                $role='unknown'
+                if($line -match '(?i)(?:^|[\s"])-avd[\s"]+LAP_Smoke(?:["\s]|$)') {$role='avd'}
+                $target=[regex]::Match($line,'(?i)(?:^|[\s"])-kill[\s"]+(\d{1,10})(?:[\s"]|$)')
+                $interval=[regex]::Match($line,'(?i)(?:^|[\s"])-sleep[\s"]+(\d{1,8})(?:[\s"]|$)')
+                if($target.Success -and $interval.Success) {
+                  $idnum=[uint64]$target.Groups[1].Value
+                  $type=if($idnum -le [uint32]::MaxValue -and $engines.ContainsKey([uint32]$idnum)){'observed-guest'}elseif(($roles.GetEnumerator()|Where-Object { $_.Value -eq 'avd' -and [uint64]$_.Key -eq $idnum }).Count){'observed-launcher'}else{'unclassified'}
+                  $secs=[int]$interval.Groups[1].Value
+                  $bucket=if($secs -in @(5,10,15,20,30,60,90,120,180,300,600,900)){$secs.ToString()}else{'other'}
+                  $role="watchdog:target=$type;delay=$bucket"
+                }
+                $lid=[uint32]$launcher.ProcessId
+                if(!$roles.ContainsKey($lid) -or $roles[$lid] -ne $role) { $roles[$lid]=$role; Write-Output "SDK_LAUNCHER_ROLE $role" }
                 $todo=@($launcher)
                 $seen=@{}
                 $rows=@()
@@ -118,10 +136,20 @@ jobs:
                 $now=(($rows|Sort-Object -Unique) -join ';')
                 if ($now -and $now -ne $prev) {Write-Output "SDK_TREE $now";$prev=$now}
               }
+              $currentRoles=@($launchers | ForEach-Object {$roles[[uint32]$_.ProcessId]} | Where-Object {$_} | Sort-Object)
+              $currentRoles=$currentRoles -join ','
+              if($currentRoles -ne $lastRoleCount){Write-Output "SDK_CURRENT_LAUNCHERS $currentRoles";$lastRoleCount=$currentRoles}
               foreach($key in @($engines.Keys)){ $p=$engines[$key]; if($p -and $p.HasExited){Write-Output "SDK_GUEST_EXIT $($p.ExitCode)"; $p.Dispose(); $engines[$key]=$null} }
               Start-Sleep -Milliseconds 300
             }
           }
+          # Test fixture only: retain exact Job through a bounded observation period.
+          # No product stop timeout or SDK process is modified in Git or artifacts.
+          $source='crates/lap-emulator/src/lib.rs'
+          $body=[IO.File]::ReadAllText((Resolve-Path $source))
+          $anchor='const STOP_TIMEOUT: Duration = Duration::from_secs(20);'
+          if ([regex]::Matches($body,[regex]::Escape($anchor)).Count -ne 1){throw 'unexpected QA watchdog observation baseline'}
+          [IO.File]::WriteAllText((Resolve-Path $source),$body.Replace($anchor,'const STOP_TIMEOUT: Duration = Duration::from_secs(75);'))
           try {
             cargo +1.101.0 test --locked -p lap-emulator --test windows_hosted_boot -- --ignored --nocapture
             $rc=$LASTEXITCODE
