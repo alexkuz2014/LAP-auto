@@ -4,13 +4,15 @@
 
 ## Готовые загрузки
 
-[Предварительный релиз 0.2.0 Preview · b2d99eb (Windows hotfix)](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.b2d99eb) — Windows x64, Linux x64 и ARM64, включая контрольные суммы целых ZIP `SHA256SUMS`. Архивы опубликованы без пересборки и соответствуют [проверенному исходному коммиту b2d99eb](https://github.com/alexkuz2014/LAP-auto/commit/b2d99eb1e275f2793805d19ae7a84022934fb657). Ранее опубликованный [7812bb4](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270101.7812bb4) сохранён. Другие сборки на странице [GitHub Releases](https://github.com/alexkuz2014/LAP-auto/releases).
+**[Скачать для Windows x64 (ZIP)](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Windows-x64-f0e2a49.zip)** · [Linux x64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Linux-x64-f0e2a49.zip) · [Linux ARM64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Linux-arm64-f0e2a49.zip)
+
+[Релиз Preview · f0e2a49](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270102.f0e2a49) содержит контрольные суммы целых архивов и инструкции. Опубликованы без пересборки проверенные ZIP из [нативной сборки 53220258713](https://github.com/alexkuz2014/LAP-auto/actions/runs/53220258713), [исходный коммит f0e2a49](https://github.com/alexkuz2014/LAP-auto/commit/f0e2a4946e0769661be39e758417e1c122d997e8). [Предыдущие версии](https://github.com/alexkuz2014/LAP-auto/releases) сохранены.
 
 В сборке b2d99eb исправлен состав SDK. В текущих исходниках также исправлен ранний выход официального Windows launcher при загрузке графики: LAP передаёт Windows другой вид пути **к тому же проверенному EXE**. На [реальном Windows Server 2022](https://github.com/alexkuz2014/LAP-auto/actions/runs/53219374850/job/164806116316) нажатие **Войти в Google** открыло окно и с AOSP, и с официальным образом Google Play API 35. Проверялись видимость и принадлежность окна, а не вход в аккаунт или игра. На отдельной проверке фонового Windows-сеанса приватный канал не подтвердил готовность; открытое окно не означает, что фоновое управление уже доступно. На машине пользователя причина прежнего кода 1 остаётся неподтверждённой.
 
 ## Быстрый старт на Windows
 
-1. Распакуйте **весь** Windows x64 ZIP из [успешной сборки Rust native packages](https://github.com/alexkuz2014/LAP-auto/actions/workflows/rust-package.yml) в отдельную папку, запустите `lap-auto.exe`. Папка `ocr` должна остаться рядом.
+1. Распакуйте **весь [Windows x64 ZIP](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Windows-x64-f0e2a49.zip)** в отдельную папку, запустите `lap-auto.exe`. Папка `ocr` должна остаться рядом.
 2. На **Главной** следуйте одной основной кнопке: настройка → подготовка недостающих официальных компонентов после согласия с лицензией → вход Google в официальном окне → запуск в фоне. Существующий AVD и данные не удаляйте. Если не хватает только Platform-Tools, установщик восстанавливает этот пакет отдельно ([как именно](docs/windows-sdk-repair.md)).
 3. Когда Android готов к управлению, нажмите **Открыть игровой экран**. Программа сначала остановит удалённый доступ, если он включён. Telegram необязателен: ссылка **Подключить Telegram** откроет его настройку. План доступен отдельно; [ручной перенос профиля](docs/PLAN-TRANSFER.md) защищает ваши временные задачи.
 
