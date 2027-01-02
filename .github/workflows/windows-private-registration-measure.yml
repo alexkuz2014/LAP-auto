@@ -7,13 +7,17 @@ on:
 permissions: { contents: read }
 jobs:
   measure:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.host }}
     timeout-minutes: 18
     env: { LAP_DISPOSABLE_BOOT_CI: '1' }
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 95b20eed67e563a7169f4b10dfa5ecc561245817
+          ref: c9c8bfefe4962a94732233d06306af610c2eba4b
           persist-credentials: false
       - name: Verify native toolchain and official x86_64 AOSP-only image
         shell: pwsh
@@ -101,6 +105,13 @@ jobs:
           if(!$old.Contains($mark)){throw 'Capture probe could not be wired'}
           Set-Content -Encoding utf8 -LiteralPath $path -Value $old.Replace($mark,$mark+$capture)
           Add-Content -Encoding utf8 -LiteralPath crates/lap-emulator/src/lib.rs -Value $test
+          $core='crates/lap-emulator/src/lib.rs'
+          $orig=Get-Content -Raw -LiteralPath $core
+          $m='let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());'
+          $r='#[cfg(windows)] let root = if self.config.headless { let t=root.join("Temp"); fs::create_dir(&t).map_err(|_|err("Could not create disposable control directory."))?; t }else{root};'
+          $end='private_discovery_env(&mut command,&root,self.config.headless);'
+          $out=$orig.Replace($m,$r+"`n"+$m).Replace($end,$end+' #[cfg(windows)] if self.config.headless { command.env("LOCALAPPDATA",root.parent().unwrap()); }')
+          Set-Content -LiteralPath $core -Encoding utf8 -Value $out
           $path='crates/lap-emulator/src/lib.rs'
           $old=Get-Content -LiteralPath $path -Raw
           $probe=@'
