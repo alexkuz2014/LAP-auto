@@ -47,3 +47,13 @@ fn windows_refuses_locked_redirected_and_hardlinked_originals(){
     fs::write(c.avd_root.join("LAP_Auto.ini"),format!("path={}\n",tmp.path().display())).unwrap();assert!(native::enable(&c,&r,false).is_err());
     assert_eq!(fs::read(cfg).unwrap(),orig);
 }
+
+#[cfg(windows)]
+#[test]
+fn absolute_dos_and_verified_verbatim_spelling_are_the_same_selection(){
+    let(_tmp,c,mut r,_)=sample();
+    let package=c.sdk_root.join("emulator");fs::create_dir_all(&package).unwrap();fs::write(&r.emulator_path,b"fixture").unwrap();
+    r.emulator_path=fs::canonicalize(&r.emulator_path).unwrap();r.avd_root=Some(fs::canonicalize(&c.avd_root).unwrap());
+    assert!(is_selected(&c,&r));
+    assert_eq!(state(&c,&r),ManagedKeyboardState::NeedsEnable);
+}

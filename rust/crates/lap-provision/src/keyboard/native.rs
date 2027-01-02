@@ -1,7 +1,7 @@
 use super::*;
 use std::io::ErrorKind;
 use std::os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle};
-use winapi::um::{fileapi::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION},winbase::{ReplaceFileW,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT},winnt::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
+use winapi::um::{fileapi::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION},winbase::{ReplaceFileW,MoveFileW,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT},winnt::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
 
 fn ordinary(f:&File,dir:bool)->Result<(),ProvisionError>{
     let md=f.metadata().map_err(|_|err(BAD))?;
@@ -51,7 +51,7 @@ pub(super) fn enable(c:&ProvisionConfig,r:&ProvisionedRuntime,setup_holds_lock:b
     let _reg=file(&c.avd_root.join(format!("{MANAGED_AVD}.ini")),FILE_SHARE_READ)?;
     let profile=exact_profile(c,r)?; if profile!=dir {return Err(err(BAD));}
     let config=dir.join("config.ini");
-    let orig=file(&config,FILE_SHARE_READ)?;
+    let mut orig=file(&config,FILE_SHARE_READ|FILE_SHARE_DELETE)?;
     let before=read_original(&orig)?;
     let Some(after)=change(&before)? else{return Ok(())};
     // These are directory/file ownership markers. Never delete stale locks,
@@ -67,17 +67,23 @@ pub(super) fn enable(c:&ProvisionConfig,r:&ProvisionedRuntime,setup_holds_lock:b
     let backup=tempfile::Builder::new().prefix("lap-keyboard-backup-").tempdir_in(&dir).map_err(|_|err(BAD))?;
     let backup_file=backup.path().join("config.ini");
     let (a,b,bak)=(wide(&config)?,wide(&staged)?,wide(&backup_file)?);
-    // A concurrent editor with a live writer makes this read/replace ineligible.
-    // Re-check the exact original immediately before the single atomic Replace.
-    drop(orig);
-    let checked=file(&config,FILE_SHARE_READ|FILE_SHARE_DELETE)?;
-    if read_original(&checked)?!=before{return Err(err(BAD));}
-    // ReplaceFileW preserves the original ACL and streams. It may require
-    // write access to the original; don't keep a share-denying handle across it.
-    drop(checked);
+    // Keep this handle through ReplaceFileW. The original opens for READ +
+    // DELETE + SYNCHRONIZE; sharing read/delete permits replacement but denies
+    // any competing data writer. All LAP writers share the provision lock.
+    orig.rewind().map_err(|_|err(BAD))?;
+    if read_original(&orig)?!=before{return Err(err(BAD));}
+    let _backup_dir=pin_directories(backup.path())?;
     let ok=unsafe{ReplaceFileW(a.as_ptr(),b.as_ptr(),bak.as_ptr(),0,std::ptr::null_mut(),std::ptr::null_mut())};
-    // Preserve original even for a partial Windows ReplaceFile failure.
-    if backup_file.exists() {let _saved=backup.keep();}
-    if ok==0{return Err(err("Windows не подтвердил замену настройки клавиатуры. Существующую резервную копию сохранили."));}
+    if ok==0 {
+        // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 can leave the original under
+        // its backup name. MoveFileW never replaces a concurrently created
+        // config. If restoration fails, retain the original in its backup.
+        if matches!(fs::symlink_metadata(&config),Err(e) if e.kind()==ErrorKind::NotFound) {
+            unsafe{MoveFileW(bak.as_ptr(),a.as_ptr());}
+        }
+        if backup_file.exists() {let _saved=backup.keep();}
+        return Err(err("Windows не подтвердил замену настройки. Резервная копия, если она потребовалась, сохранена."));
+    }
+    let _saved=backup.keep();
     Ok(())
 }

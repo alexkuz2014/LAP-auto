@@ -43,9 +43,22 @@ fn change(text: &str) -> Result<Option<String>, ProvisionError> {
     if new.len() as u64 > MAX_METADATA { return Err(err(BAD)); }
     Ok(Some(new))
 }
+fn same_managed_path(actual:&Path,expected:&Path)->bool {
+    if actual==expected{return true;}
+    // The launcher verifies canonical Win32 paths; a fresh/UI-discovered
+    // runtime can carry the ordinary drive form instead. Accept exactly
+    // these two spellings, not junctions, arbitrary aliases, or UNC roots.
+    #[cfg(windows)] {
+        use std::path::{Component,Prefix};
+        fn drive(c:Option<Component<'_>>)->Option<u8>{match c {Some(Component::Prefix(p))=>match p.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>Some(d.to_ascii_uppercase()),_=>None},_=>None}}
+        let mut a=actual.components();let mut b=expected.components();
+        let d=drive(a.next()); d.is_some() && d==drive(b.next()) && a.eq(b)
+    }
+    #[cfg(not(windows))] {false}
+}
 fn is_selected(c: &ProvisionConfig, r: &ProvisionedRuntime) -> bool {
-    r.avd_name == MANAGED_AVD && r.avd_root.as_ref() == Some(&c.avd_root)
-        && r.emulator_path == c.sdk_root.join("emulator").join(exe_name("emulator"))
+    r.avd_name == MANAGED_AVD && r.avd_root.as_deref().is_some_and(|p|same_managed_path(p,&c.avd_root))
+        && same_managed_path(&r.emulator_path,&c.sdk_root.join("emulator").join(exe_name("emulator")))
 }
 fn exact_profile(c: &ProvisionConfig, r: &ProvisionedRuntime) -> Result<PathBuf, ProvisionError> {
     if !is_selected(c,r) {return Err(err(BAD));}
