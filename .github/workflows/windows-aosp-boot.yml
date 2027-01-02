@@ -64,21 +64,7 @@ jobs:
           # Only a one-use credential-free Actions image and uniquely copied source SDK.
           # Poll the exact test SDK launcher and its immediate descendants. No PIDs,
           # raw paths/arguments, raw command output or environment are emitted.
-          if ((Split-Path -Leaf $env:ANDROID_HOME) -notmatch '^lap-ordinary-sdk-[0-9a-f]{32}
-      - name: Confirm no SDK guest process remains in the isolated physical copy
-        if: always()
-        shell: pwsh
-        run: |
-          $prefix=$env:ANDROID_HOME.TrimEnd('\')+'\'
-          if (!(Split-Path -Leaf $env:ANDROID_HOME).StartsWith('lap-ordinary-sdk-')) {throw 'Isolated test SDK not selected'}
-          $end=(Get-Date).AddSeconds(30)
-          do {
-            $remaining=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','').StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and $_.Name -match '^(emulator|qemu-system-x86_64.*)\.exe$' })
-            if (!$remaining.Count) {Write-Host 'No test SDK guest processes remain.';exit 0}
-            Start-Sleep -Seconds 1
-          } while ((Get-Date) -lt $end)
-          throw 'An owned SDK guest process remains'
-) { throw 'not an isolated SDK' }
+          if ((Split-Path -Leaf $env:ANDROID_HOME) -notmatch '^lap-ordinary-sdk-[0-9a-f]{32}$') { throw 'not an isolated SDK' }
           $observer=Start-Job -ArgumentList $env:ANDROID_HOME -ScriptBlock {
             param($sdk)
             $ErrorActionPreference='Stop'
