@@ -92,6 +92,7 @@ impl HostSample {
 #[derive(Default)]
 pub(super) struct HostBudgetUi {
     pending: Option<Receiver<HostSample>>,
+    accept_pending: bool,
     last: Option<HostSample>,
     copied: bool,
 }
@@ -108,21 +109,32 @@ impl HostBudgetUi {
             let _ = tx.send(sample_host());
             ctx.request_repaint();
         }).is_ok();
-        if started { self.pending = Some(rx); } else { self.last = Some(HostSample::default()); }
+        if started { self.accept_pending = true; self.pending = Some(rx); } else { self.last = Some(HostSample::default()); }
     }
     fn poll(&mut self) {
         let Some(pending) = &self.pending else { return; };
         match pending.try_recv() {
             Ok(sample) => {
-                self.last = Some(sample);
+                if self.accept_pending { self.last = Some(sample); }
                 self.pending = None;
+                self.accept_pending = false;
             }
             Err(TryRecvError::Disconnected) => {
-                self.last = Some(HostSample::default());
+                if self.accept_pending { self.last = Some(HostSample::default()); }
                 self.pending = None;
+                self.accept_pending = false;
             }
             Err(TryRecvError::Empty) => (),
         }
+    }
+    pub(super) fn hide(&mut self) {
+        // A quick reopen must not revive the old view's result. Keep the
+        // receiver until the one bounded worker actually finishes: this
+        // also prevents starting a fresh thread on every show/hide.
+        self.accept_pending = false;
+        self.last = None;
+        self.copied = false;
+        self.poll();
     }
     pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll();
@@ -193,14 +205,32 @@ mod tests {
         assert!(ui.last.is_none() && ui.pending.is_none());
         let ctx=egui::Context::default();
         let (tx,rx)=mpsc::channel();
-        ui.pending=Some(rx);
+        ui.pending=Some(rx);ui.accept_pending=true;
         ui.begin(&ctx); // cannot duplicate an in-flight sample
         let sample=HostSample { cpu_percent:Some(27), physical_memory:None };
         tx.send(sample).unwrap();
         ui.poll();
         assert_eq!(ui.last,Some(sample));assert!(ui.pending.is_none());
-        let (tx,rx)=mpsc::channel();ui.pending=Some(rx);drop(tx);
+        let (tx,rx)=mpsc::channel();ui.pending=Some(rx);ui.accept_pending=true;drop(tx);
         ui.poll();assert_eq!(ui.last,Some(HostSample::default()));
+    }
+    #[test]
+    fn closing_drops_the_old_result_without_allowing_concurrent_sample_workers() {
+        let mut budget=HostBudgetUi::default();
+        let sample=HostSample { cpu_percent:Some(95), physical_memory:None };
+        let (tx,rx)=mpsc::channel();
+        budget.pending=Some(rx);
+        budget.accept_pending=true;
+        budget.last=Some(sample);
+        budget.copied=true;
+        budget.hide();
+        assert!(!budget.copied && budget.last.is_none() && budget.pending.is_some());
+        // The panel is immediately reopened; its old worker may still be
+        // running. Do not start a parallel read or reattach its old result.
+        budget.begin(&egui::Context::default());
+        tx.send(sample).unwrap();
+        budget.poll();
+        assert!(budget.last.is_none() && budget.pending.is_none());
     }
     #[test]
     fn shown_controls_wait_for_a_click_and_copy_the_measured_snapshot() {

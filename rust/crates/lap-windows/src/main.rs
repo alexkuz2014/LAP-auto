@@ -681,6 +681,7 @@ impl LapApp {
         self.post(Work::ListAvds(path,self.avd_root.clone()));
     }
     fn begin_attempt(&mut self) {
+        self.host_budget.hide();
         self.attempt = self.attempt.wrapping_add(1);
         self.incident = Incident::NoIncident;
         self.detail = None;
@@ -1048,6 +1049,7 @@ impl LapApp {
                         }
                         None => self.status = "Не удалось проверить процесс Android. Сеанс не изменён.".into(),
                         Some(result) => {
+                            self.host_budget.hide();
                             self.runtime = None;
                             self.clear_preview();
                             self.privacy.set(IDLE);
@@ -1190,6 +1192,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
+        if self.tab != tab { self.host_budget.hide(); }
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Settings && tab != Tab::Settings { self.local_ui.suspend_lab(); self.guide.reset(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
