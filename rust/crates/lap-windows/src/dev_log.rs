@@ -467,6 +467,9 @@ mod native {
             for (event,class,code) in [
                 (DevEvent::LaunchFinished,DevClass::ProcessLive,None),
                 (DevEvent::VisibleStatus,DevClass::ProcessLive,None),
+                (DevEvent::VisibleGraphicsRequested,DevClass::HostGraphics,None),
+                (DevEvent::VisibleGraphicsObserved,DevClass::SoftwareAdapterReported,None),
+                (DevEvent::VisibleGraphicsObserved,DevClass::Unknown,None),
                 (DevEvent::VisibleStatus,DevClass::NoOwnedProcess,None),
                 (DevEvent::VisibleStatus,DevClass::Unavailable,None),
                 (DevEvent::VisibleStatus,DevClass::ExitObserved,Some(n as i32)),
@@ -475,7 +478,11 @@ mod native {
             }
             drop(session);
             let record=std::fs::read(path).map_err(|_|ReadBack)?;
+            let has_event=|row:&[u8]| record.windows(row.len()).any(|window|window==row);
             if !valid_log(&record) || record.len() as u64>FILE_LIMIT ||
+                !has_event(b"event=VisibleGraphicsRequested class=HostGraphics exit=-\n") ||
+                !has_event(b"event=VisibleGraphicsObserved class=SoftwareAdapterReported exit=-\n") ||
+                !has_event(b"event=VisibleGraphicsObserved class=Unknown exit=-\n") ||
                 !record.ends_with(format!("event=VisibleStatus class=ExitObserved exit={n}\n").as_bytes()) {
                 return Err(RecordFormat);
             }
