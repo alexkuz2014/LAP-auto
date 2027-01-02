@@ -1,0 +1,133 @@
+//! CI-only: app's actual entry points and controlled AOSP system timeout state.
+//! Never accesses a user profile or issues ADB. No Google account or credentials.
+use super::*;
+use std::io::Cursor;
+use std::time::Instant;
+
+fn draw(app:&mut LapApp,ctx:&egui::Context,events:Vec<egui::Event>)->egui::FullOutput{
+    ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(420.,860.))),events,..Default::default()},|ctx|{app.render(ctx);})
+}
+fn labels(app:&mut LapApp,ctx:&egui::Context,names:&[&str])->Option<(usize,egui::Pos2)>{
+    draw(app,ctx,vec![]).shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t)=>{
+            let pos=t.visual_bounding_rect().center();
+            names.iter().position(|name|t.galley.text()==*name).filter(|_|s.clip_rect.contains(pos)).map(|j|(j,pos))
+        },_=>None,
+    })
+}
+fn click(app:&mut LapApp,ctx:&egui::Context,names:&[&str]){
+    let end=Instant::now()+Duration::from_secs(30);
+    let pos=loop{if let Some((_,pos))=labels(app,ctx,names){break pos}
+        assert!(Instant::now()<end,"actual expected Home button not found");thread::sleep(Duration::from_millis(200));};
+    for pressed in [true,false]{let _=draw(app,ctx,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+}
+fn pump(app:&mut LapApp,ctx:&egui::Context){
+    let end=Instant::now()+Duration::from_secs(240);
+    while app.busy&&Instant::now()<end{let _=draw(app,ctx,vec![]);thread::sleep(Duration::from_millis(200));}
+    let _=draw(app,ctx,vec![]);
+    assert!(!app.busy,"actual app worker exceeded bounded response deadline");
+}
+fn wait_ready(ctl:&ManagedEmulator){
+    let end=Instant::now()+Duration::from_secs(240);
+    loop {let state=ctl.status().expect("authenticated owned guest status failed");
+        if state=="ready"{break;} assert!(state=="booting"&&Instant::now()<end,"guest readiness not established");
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+#[derive(Clone,Debug)]
+struct Word{cx:u32,cy:u32,val:String}
+fn words(ctl:&ManagedEmulator)->(Vec<Word>,u32,u32){
+    let frame=ctl.screenshot().expect("private authenticated frame missing");
+    let (w,h)=(frame.width,frame.height);assert!(w>=240&&h>=300&&w<=3000&&h<=4000);
+    let img=image::load_from_memory(&frame.png).unwrap().resize_exact(w*2,h*2,image::imageops::FilterType::Lanczos3);
+    let ocr=PathBuf::from(std::env::var_os("LAP_TEST_OCR").unwrap());
+    // Absolute binary verified by package digest in CI. OCR local screenshot
+    // remains inside this runner, and neither image nor arbitrary text is logged.
+    let mut bytes=Cursor::new(Vec::new());img.write_to(&mut bytes,image::ImageFormat::Png).unwrap();
+    let file=tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+    std::fs::write(file.path(),bytes.into_inner()).unwrap();
+    let cmd=std::process::Command::new(&ocr).arg(file.path()).arg("stdout").arg("--tessdata-dir")
+        .arg(ocr.parent().unwrap().join("tessdata")).args(["-l","eng","--psm","11","-c","tessedit_create_tsv=1"]).output().unwrap();
+    assert!(cmd.status.success(),"test frame OCR failed");
+    let mut words=vec![];
+    for line in String::from_utf8_lossy(&cmd.stdout).lines(){
+        let a:Vec<_>=line.split('\t').collect();
+        if a.len()!=12||a[0]!="5"||a[10].parse::<f32>().unwrap_or(-1.)<35.{continue;}
+        let (Ok(x),Ok(y),Ok(dx),Ok(dy))=(a[6].parse::<u32>(),a[7].parse::<u32>(),a[8].parse::<u32>(),a[9].parse::<u32>())else{continue;};
+        let cx=(x+dx/2)/2;let cy=(y+dy/2)/2;
+        if cx>=w||cy>=h{continue;} words.push(Word{cx,cy,val:a[11].to_ascii_lowercase()})
+    }
+    assert!(!words.iter().any(|s|matches!(s.val.as_str(),"password"|"captcha")),"unexpected non-fixture account UI");
+    (words,w,h)
+}
+fn phrase(seq:&[Word],a:&str,b:Option<&str>)->Option<Word>{
+    seq.iter().enumerate().find_map(|(i,x)|(x.val==a&&b.is_none_or(|b|seq.get(i+1).is_some_and(|y|y.val==b&&y.cy.abs_diff(x.cy)<15)))
+        .then(||x.clone()))
+}
+fn contains(seq:&[Word],names:&[&str])->bool{seq.iter().any(|x|names.contains(&x.val.as_str()))}
+fn wait_phrase(ctl:&ManagedEmulator,a:&str,b:Option<&str>,context:&[&str],scroll:bool)->Word{
+    for i in 0..25 {
+        let (v,w,h)=words(ctl);
+        if context.is_empty()||contains(&v,context){if let Some(p)=phrase(&v,a,b){return p;}}
+        if scroll&&i%4==3 {ctl.swipe(w/2,h*82/100,w/2,h/4,450).unwrap();}
+        thread::sleep(Duration::from_secs(1));
+    }
+    panic!("expected safe guest control not observed: {a}")
+}
+fn verify_timeout(ctl:&ManagedEmulator){
+    wait_ready(ctl);
+    ctl.key(ControlKey::Home).unwrap();thread::sleep(Duration::from_secs(2));
+    let (_,w,h)=words(ctl);ctl.swipe(w/2,h*83/100,w/2,h/5,450).unwrap();
+    let settings=wait_phrase(ctl,"settings",None,&["search","apps"],true);
+    ctl.tap(settings.cx,settings.cy).unwrap();thread::sleep(Duration::from_secs(1));
+    let display=wait_phrase(ctl,"display",None,&["settings","battery","storage","notifications","sound","network","apps"],true);
+    ctl.tap(display.cx,display.cy).unwrap();thread::sleep(Duration::from_secs(1));
+    let _=wait_phrase(ctl,"screen",Some("timeout"),&["display","brightness","theme","colors","font"],true);
+    let (v,_,_)=words(ctl);
+    assert!(phrase(&v,"10",Some("minutes")).is_some(),"persisted 10-minute settings summary not observed");
+    assert!(!phrase(&v,"15",Some("seconds")).is_some()&&!phrase(&v,"30",Some("seconds")).is_some(),"option list is not proof of selected timeout");
+    println!("VERIFIED authenticated local frame contains Display's 10-minute timeout summary after cold guest boot.");
+}
+#[test]
+#[ignore="explicit disposable Windows AOSP only; real visible-to-headless state preservation"]
+fn real_visible_to_headless_handoff(){
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+    assert_eq!(std::env::var("LAP_DISPOSABLE_BOOT_CI").as_deref(),Ok("1"));
+    let avd=PathBuf::from(std::env::var_os("ANDROID_AVD_HOME").unwrap());
+    let root=PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).canonicalize().unwrap();
+    let dir=avd.canonicalize().unwrap();assert!(dir.starts_with(&root)&&dir!=root);
+    let raw=std::fs::read_to_string(avd.join("LAP_Auto.avd/config.ini")).unwrap().replace('\\',"/");
+    assert!(raw.lines().any(|l|l.strip_prefix("image.sysdir.1=").is_some_and(|p|p.trim_end_matches('/')=="system-images/android-34/default/x86_64")));
+    assert!(raw.lines().any(|l|l.trim()=="fastboot.forceColdBoot=yes")&&raw.lines().any(|l|l.trim()=="fastboot.forceFastBoot=no"));
+    let sdk=PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap());
+    let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+    app.accept_provisioned_runtime(ProvisionedRuntime{emulator_path:sdk.join("emulator/emulator.exe"),avd_name:"LAP_Auto".into(),avd_root:Some(avd.clone())});
+    click(&mut app,&ctx,&["Войти в Google"]);pump(&mut app,&ctx);
+    let status=app.incident.summary(app.detail);
+    let visible=app.runtime.as_ref().filter(|r|r.ready && !r.settings.headless).map(|r|r.control.clone())
+        .unwrap_or_else(||panic!("actual native visible launch failed: {status}"));
+    assert_eq!(visible.visible_process_status().unwrap(),VisibleProcessStatus::Running);
+    assert!(visible.screenshot().is_err(),"visible sign-in must never expose LAP's control capture channel");
+    let script=PathBuf::from(std::env::var_os("GITHUB_WORKSPACE").unwrap()).join("qa/windows-handoff/set-visible-timeout.ps1");
+    assert!(script.is_file());
+    assert!(std::process::Command::new("powershell.exe").args(["-NonInteractive","-NoProfile","-File"]).arg(&script)
+        .env("LAP_SMOKE_TEST_PID",std::process::id().to_string()).status().unwrap().success(),"native Settings fixture not established");
+    let end=Instant::now()+Duration::from_secs(180);
+    while visible.is_owned_running().unwrap(){assert!(Instant::now()<end,"normal visible window close did not finish owned processes");thread::sleep(Duration::from_millis(500));}
+    assert!(matches!(visible.visible_process_status().unwrap(),VisibleProcessStatus::Exited{launcher_exit_code:Some(0)}|VisibleProcessStatus::Exited{launcher_exit_code:None}));
+    drop(visible);
+    println!("VERIFIED ordinary Android window close and exact owner exit.");
+    if std::env::var("LAP_HANDOFF_PHASE").as_deref()==Ok("visible-fixture"){return;}
+    for second_boot in [false,true]{
+        click(&mut app,&ctx,&["Запустить в фоне",LOGIN_DONE,"Запустить Android снова","Запустить Android"]);pump(&mut app,&ctx);
+        let status=app.incident.summary(app.detail);
+        let hidden=app.runtime.as_ref().filter(|r|r.ready&&r.settings.headless).map(|r|r.control.clone())
+            .unwrap_or_else(||panic!("actual hidden launch is not confirmed: {status}"));
+        verify_timeout(&hidden);
+        if second_boot {println!("VERIFIED durable setting also survived a separate headless shutdown and cold relaunch.");}
+        click(&mut app,&ctx,&["Остановить Android"]);pump(&mut app,&ctx);
+        assert!(app.runtime.is_none()&&!hidden.is_owned_running().unwrap(),"app did not verify normal full shutdown; do not relaunch");
+        assert_eq!(hidden.status().unwrap(),"stopped");drop(hidden);
+        println!("VERIFIED product Home stop completed and owned processes exited.");
+    }
+}
