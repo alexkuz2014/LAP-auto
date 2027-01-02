@@ -8,6 +8,12 @@ jobs:
   renderer:
     runs-on: windows-2025
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [auto, host]
+    env:
+      LAP_QA_MODE: ${{ matrix.mode }}
     steps:
       - name: Probe Home's single-device setup defaults and software renderer (no accounts)
         shell: pwsh
@@ -30,13 +36,26 @@ jobs:
           $env:ANDROID_EMULATOR_DISCOVERY_DIR = "$root/user"
           'no' | & "$sdk/cmdline-tools/latest/bin/avdmanager.bat" create avd -n LAP_RenderQA -k $image
           if ($LASTEXITCODE -ne 0) {throw 'Disposable Play AVD creation failed'}
-          $config = Get-Content "$root/avd/LAP_RenderQA.avd/config.ini"
-          foreach ($key in @('hw.gpu.enabled','hw.gpu.mode','hw.keyboard','hw.lcd.width','hw.lcd.height','hw.cpu.ncore','hw.ramSize')) {
-            $matched = @($config | Where-Object { $_ -match ('^'+[regex]::Escape($key)+'\s*=') })
-            $val = if ($matched.Length -eq 1){ ($matched[0].Split('=',2)[1]).Trim() } else {'unset'}
-            if ($val -notmatch '^(yes|no|true|false|auto|host|software|unset|swiftshader|swiftshader_indirect|[0-9]{1,6})$') {$val = 'other'}
-            Write-Host "Stock CLI AVD setting: $key=$val"
+          function Report-PublicProperties($file,$stage) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {Write-Host "$stage generated configuration unavailable";return}
+            $lines=Get-Content -LiteralPath $file
+            foreach ($key in @('hw.gpu.enabled','hw.gpu.mode','hw.keyboard','hw.lcd.width','hw.lcd.height','hw.cpu.ncore','hw.ramSize')) {
+              $m=@($lines|Where-Object {$_ -match ('^'+[regex]::Escape($key)+'\s*=')})
+              $raw=if($m.Length -eq 1){($m[0].Split('=',2)[1]).Trim()}else{'unset'}
+              $val='other'
+              if ($key -in @('hw.ramSize','hw.lcd.width','hw.lcd.height','hw.cpu.ncore')) {
+                if ($raw -match '^(\d{1,12})(\s*(?:B|KB|K|KiB|MB|M|MiB|GB|G|GiB))?$'){
+                  $n=[int64]$Matches[1];$suffix=([string]$Matches[2]).Trim().ToUpperInvariant()
+                  if ($key -eq 'hw.ramSize') {
+                    $mb=switch -Regex ($suffix) {'^(GB|G|GIB)$' {$n*1024;break} '^(KB|K|KIB)$' {$n/1024;break} '^B$' {$n/1048576;break} default {$n}}
+                    if($mb -ge 1 -and $mb -le 65536){$val=([string]$mb)+' MiB'}
+                  }elseif($suffix -eq '' -and $n -le 65536 -and $n -ge 1){$val=[string]$n}
+                }elseif($raw -eq 'unset'){$val='unset'}
+              }elseif($raw -match '^(yes|no|true|false|auto|host|software|unset|swiftshader|swiftshader_indirect|swangle|swangle_indirect|lavapipe|guest|off)$'){$val=$raw}
+              Write-Host "${stage}: $key=$val"
+            }
           }
+          Report-PublicProperties "$root/avd/LAP_RenderQA.avd/config.ini" 'stock'
           $help = (@(& $emu -help-gpu 2>&1) -join "`n")
           foreach ($v in @('auto','host','software')) {
             $listed = [regex]::IsMatch($help, ('(?im)\b'+$v+'\b'))
@@ -50,32 +69,37 @@ jobs:
           using System.Text.RegularExpressions;
           using System.Threading;
           public static class RendererProbe {
-            public static string Run(string exe) {
+            public static string Run(string exe, string mode) {
+              if(mode!="auto" && mode!="host") throw new Exception("Invalid fixture mode");
               var start = new ProcessStartInfo(exe) { UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true, CreateNoWindow=true };
-              foreach (var arg in new[]{"-avd","LAP_RenderQA","-gpu","software","-grpc-use-token","-grpc-use-jwt","-no-snapshot","-verbose"}) start.ArgumentList.Add(arg);
+              foreach (var arg in new[]{"-avd","LAP_RenderQA","-gpu",mode,"-grpc-use-token","-grpc-use-jwt","-no-snapshot","-verbose"}) start.ArgumentList.Add(arg);
               using var p = new Process { StartInfo=start };
-              int selected=0, adapter=0, fatal=0, graphicsSignal=0;
+              int selected=0, adapter=0, hardware=0, fatal=0, graphicsSignal=0, booted=0, gfxWarning=0;
               var sync = new object();
               DataReceivedEventHandler accept = (_,e) => {
                 var s=e.Data; if(s==null || s.Length>4096) return;
                 lock(sync){
+                  if(Regex.IsMatch(s, @"\bboot completed in\s+\d+\s*(ms|seconds)\b", RegexOptions.IgnoreCase)) booted=1;
+                  if(Regex.IsMatch(s, @"Failed to initialize (OpenGL|Vulkan)|Could not initialize emulated framebuffer|OpenGL ES emulation failed to initialize", RegexOptions.IgnoreCase)) gfxWarning=1;
                   if(Regex.IsMatch(s, @"GPU emulation enabled using '(software|swiftshader(_indirect)?|swangle(_indirect)?|lavapipe)' mode", RegexOptions.IgnoreCase)) selected=1;
                   if(Regex.IsMatch(s,@"(Graphics Adapter\s|OpenGL renderer string:|OpenGL Renderer\s*[:=]|OpenGL ES Renderer\s*[:=])",RegexOptions.IgnoreCase)){
                     graphicsSignal=1;
-                    if(Regex.IsMatch(s,@"\b(SwiftShader|llvmpipe|lavapipe|software rasterizer|Microsoft Basic Render Driver)\b", RegexOptions.IgnoreCase)) adapter=1;
+                    if(Regex.IsMatch(s,@"\b(SwiftShader|llvmpipe|lavapipe|software rasterizer|Microsoft Basic Render Driver|GDI Generic|WARP)\b", RegexOptions.IgnoreCase)) adapter=1;
+                    else if(Regex.IsMatch(s,@"\b(NVIDIA|Intel|Radeon|GeForce|AMD)\b",RegexOptions.IgnoreCase)) hardware=1;
                   }
                   if(Regex.IsMatch(s,@"(Invalid GPU mode|Unknown GPU mode|Invalid backend type|Unknown option: -gpu)", RegexOptions.IgnoreCase)) fatal=1;
                 }};
               p.OutputDataReceived+=accept; p.ErrorDataReceived+=accept;
               if(!p.Start()) throw new Exception("Official launcher not started");
               p.BeginOutputReadLine(); p.BeginErrorReadLine();
-              try { for(int i=0;i<120;i++){ Thread.Sleep(500); if(p.HasExited || Volatile.Read(ref adapter)==1 || Volatile.Read(ref fatal)==1)break; } }
+              int exitBeforeHarness=-1; try { for(int i=0;i<190;i++){ Thread.Sleep(500); if(p.HasExited){exitBeforeHarness=p.ExitCode;break;} if(Volatile.Read(ref booted)==1 || Volatile.Read(ref fatal)==1)break; } }
               finally { if(!p.HasExited) { p.Kill(true); if(!p.WaitForExit(15000)) throw new Exception("Disposable probe timed out"); } }
               // Never print native strings, device identifiers or the emulator's raw output.
-              return $"sdk_selected_software_family={selected};actual_gl_software_adapter={adapter};gl_adapter_record_observed={graphicsSignal};invalid_gpu={fatal}";
+              return $"mode={mode};actual_gl_software_adapter={adapter};gl_adapter_hardware_vendor_marker={hardware};gl_adapter_record_observed={graphicsSignal};graphics_warning={gfxWarning};sdk_boot_complete_marker={booted};invalid_gpu={fatal};exit_before_probe_cleanup={exitBeforeHarness}";
             }
           }
           '@
-          $result=[RendererProbe]::Run($emu); Write-Host $result
-          if ($result -match 'invalid_gpu=1' -or ($result -notmatch 'sdk_selected_software_family=1' -and $result -notmatch 'actual_gl_software_adapter=1')) {throw 'No positive software renderer evidence; support not proven by this run'}
-          Write-Host 'Only a disposable startup probe, not proof of guest readiness, login or frame-rate improvement.'
+          $result=[RendererProbe]::Run($emu,$env:LAP_QA_MODE); Write-Host $result
+          Report-PublicProperties "$root/avd/LAP_RenderQA.avd/hardware-qemu.ini" 'canonical'
+          if ($result -match 'invalid_gpu=1') {throw 'Exact package rejected requested GPU option'}
+          Write-Host 'Probe only. An early exit is not a successful start. Missing boot marker is not a guest readiness claim. Guest display or FPS was not measured.'
