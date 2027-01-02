@@ -57,7 +57,7 @@ fn managed_play_keyboard_ui() {
         // Inspection is deliberately non-blocking; wait for its UI result, never synthesize an Event.
         let end=Instant::now()+Duration::from_secs(8);
         loop {
-            let frame=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(390.,720.))),..Default::default()},|ctx|app.render(ctx));
+            let frame=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(390.,720.))),..Default::default()},|ctx|{app.render(ctx);});
             let shown=frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Включить клавиатуру и войти"));
             if shown{break} assert!(Instant::now()<end,"consent button not available on real managed disabled keyboard");std::thread::sleep(Duration::from_millis(100));
         }

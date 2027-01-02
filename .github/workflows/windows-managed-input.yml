@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 5da91d6023c69dbd7be812b0e691496a3beaa958
+          ref: ab223cbced377b80201434d0bf1be7f8c447571a
           path: stable
           persist-credentials: false
       - name: Verify native toolchain and official x86_64 Google Play API35 image
