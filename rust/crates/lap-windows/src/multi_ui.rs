@@ -7,6 +7,9 @@ use eframe::egui;
 mod group;
 #[path="multi_capacity.rs"]
 mod capacity;
+#[path="multi_inspect.rs"]
+mod inspect;
+use lap_field_guide::reader::Language;
 use lap_core::ControlKey;
 use lap_multi_config::{plan_multi_config,BudgetConfig,HostAssessment,HostCapacity,InstanceSpec,MultiConfig,MultiPlan,MultiSummary,RegistryInput,CONFIG_VERSION};
 use lap_provision::{estimate_managed_avds,plan_managed_avds,probe_managed_disk,provision_managed_avds_with_disk_fallback,ManagedDiskSpace,ManagedAvdAction,ManagedAvdInstance,ManagedAvdPlan,ManagedAvdSpec,ProvisionConfig,ProvisionEvent,ProvisionedRuntime};
@@ -32,7 +35,7 @@ pub fn production_builder()->Option<RegistryBuilder>{None}
 struct PreparedRow { id:String,instance:ManagedAvdInstance }
 struct Prepared { summary:MultiSummary,rows:Vec<PreparedRow> }
 #[derive(Clone)]
-enum Manual { Frame,Tap(u32,u32),Swipe(u32,u32,u32,u32),Key(ControlKey) }
+enum Manual { Frame,Inspect(Language),Tap(u32,u32),Swipe(u32,u32,u32,u32),Key(ControlKey) }
 enum Work {
     Plan(Vec<ManagedAvdSpec>),
     Provision{expected:ManagedAvdPlan,manual_host:capacity::Manual,manual_disk:Option<u64>,licenses:bool,cancel:Arc<AtomicBool>},
@@ -51,6 +54,7 @@ enum Event {
     Preview{snapshot:OwnerSnapshot,target:InstanceId,ok:bool,generation:u64},
     StoppedAll{snapshot:Option<OwnerSnapshot>,message:String},
     Frame(ViewportTicket,Result<PreviewPixels,String>),
+    Hint(ViewportTicket,inspect::ResultHint),
     Manual(ViewportTicket,bool),
     Released(bool,String),
     Telegram(group::State),
@@ -80,7 +84,8 @@ fn stop_owned(registry:&SessionRegistry)->bool{
     }confirmed_stopped(registry)
 }
 fn permit(gate:&Mutex<Option<ViewportTicket>>,ticket:&ViewportTicket)->bool{gate.lock().map(|v|v.as_ref()==Some(ticket)).unwrap_or(false)}
-fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gate:Arc<Mutex<Option<ViewportTicket>>>,runner:Option<group::Runner>) {
+fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gate:Arc<Mutex<Option<ViewportTicket>>>,runner:Option<group::Runner>,reader:inspect::Reader) {
+    let mut inspection=inspect::Slot::default();
     let mut prepared:Option<(Vec<ManagedAvdInstance>,MultiPlan)>=None;
     let mut active:Option<(Arc<SessionRegistry>,RegistryLimits)>=None;
     let mut seq=0_u64; let mut telegram=group::Group::default();
@@ -173,6 +178,20 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
                     let result=registry.ok_or_else(||"Приватный просмотр закрыт.".into()).and_then(|r|r.screenshot(owner,Some(id)).map_err(msg)).and_then(|frame|PreviewPixels::decode(frame).map_err(msg));
                     if permit(&gate,&ticket){let _=tx.send(Event::Frame(ticket,result));}else{let _=tx.send(Event::Manual(ticket,false));}
                 }
+                Manual::Inspect(lang)=>{
+                    if !inspection.available(){
+                        let _=tx.send(Event::Hint(ticket,Err("Предыдущий разбор завершается. Повторите через несколько секунд.")));continue;
+                    }
+                    // Capture through the selected registry's explicit owner+ID;
+                    // a vanished session is never replaced with a default.
+                    let px=registry.and_then(|r|r.screenshot(owner,Some(id)).ok())
+                        .and_then(|frame|PreviewPixels::decode(frame).ok());
+                    if !permit(&gate,&ticket){continue;}
+                    match px {
+                        Some(px)=>inspection.start(ticket,lang,px,gate.clone(),tx.clone(),reader.clone()),
+                        None=>{let _=tx.send(Event::Hint(ticket,Err("Нет подтверждённого кадра выбранного AVD.")));}
+                    }
+                }
                 Manual::Tap(x,y)=>{let ok=registry.is_some_and(|r|r.tap(owner,Some(id),x,y).is_ok());let _=tx.send(Event::Manual(ticket,ok));}
                 Manual::Swipe(x1,y1,x2,y2)=>{let ok=registry.is_some_and(|r|r.swipe(owner,Some(id),x1,y1,x2,y2,400).is_ok());let _=tx.send(Event::Manual(ticket,ok));}
                 Manual::Key(key)=>{let ok=registry.is_some_and(|r|r.key(owner,Some(id),key).is_ok());let _=tx.send(Event::Manual(ticket,ok));}
@@ -199,6 +218,7 @@ pub struct MultiUi {
     license:bool,provision_consent:bool,registry_consent:bool,
     cancel:Option<Arc<AtomicBool>>,busy:bool,mutating:bool,stopping:bool,registry_active:bool,
     selector:InstanceSelector,preview_generation:u64,gate:Arc<Mutex<Option<ViewportTicket>>>,display:Option<Display>,drag_start:Option<(u32,u32)>,manual_busy:bool,
+    hint:Option<(ViewportTicket,inspect::ResultHint)>,game_lang:Language,
     stage:String,status:String,login_request:Option<ProvisionedRuntime>,
     telegram:group::Panel, telegram_busy:bool, telegram_stop:Option<Arc<AtomicBool>>,
 }
@@ -207,15 +227,18 @@ fn optional<T:std::str::FromStr>(raw:&str)->Result<Option<T>,()> {let raw=raw.tr
 impl MultiUi {
     pub fn new(builder:Option<RegistryBuilder>)->Self{Self::with_runner(builder,group::production_runner())}
     fn with_runner(builder:Option<RegistryBuilder>,runner:Option<group::Runner>)->Self{
+        Self::with_reader(builder,runner,inspect::game_reader())
+    }
+    fn with_reader(builder:Option<RegistryBuilder>,runner:Option<group::Runner>,reader:inspect::Reader)->Self{
         let telegram_available=runner.is_some();let available=builder.is_some();let (tx,work_rx)=mpsc::channel();let(event_tx,rx)=mpsc::channel();let gate=Arc::new(Mutex::new(None));let worker_gate=gate.clone();
-        let join=thread::spawn(move||worker(work_rx,event_tx,builder,worker_gate,runner));
-        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,measured:capacity::Measured::default(),disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None,telegram:group::Panel::new(telegram_available),telegram_busy:false,telegram_stop:None}
+        let join=thread::spawn(move||worker(work_rx,event_tx,builder,worker_gate,runner,reader));
+        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,measured:capacity::Measured::default(),disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,hint:None,game_lang:Language::Russian,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None,telegram:group::Panel::new(telegram_available),telegram_busy:false,telegram_stop:None}
     }
     pub fn owns_registry(&self)->bool{self.registry_active}
     pub fn telegram_pending_or_running(&self)->bool{self.telegram_busy||self.telegram.running()}
     pub fn blocks_single(&self)->bool{self.registry_active||self.mutating||self.stopping}
     pub fn take_login_request(&mut self)->Option<ProvisionedRuntime>{self.login_request.take()}
-    pub fn close_preview(&mut self){self.preview_generation=self.preview_generation.wrapping_add(1);self.selector.close_preview();if let Ok(mut gate)=self.gate.lock(){*gate=None;}self.display=None;self.drag_start=None;self.manual_busy=false;}
+    pub fn close_preview(&mut self){self.preview_generation=self.preview_generation.wrapping_add(1);self.selector.close_preview();if let Ok(mut gate)=self.gate.lock(){*gate=None;}self.display=None;self.hint=None;self.drag_start=None;self.manual_busy=false;}
     pub fn cancel(&mut self){if let Some(cancel)=&self.cancel{cancel.store(true,Ordering::Release);}}
     fn request_telegram_stop(&self){if let Some(stop)=&self.telegram_stop{stop.store(true,Ordering::Release);}}
     pub fn stop_all(&mut self){self.request_telegram_stop();self.close_preview();self.cancel();if (self.registry_active||self.mutating)&&!self.stopping{self.stopping=true;let _=self.tx.send(Work::StopAll);}}
@@ -236,7 +259,7 @@ impl MultiUi {
         Event::Registry{snapshot,message}=>{
             self.busy=false;self.mutating=false;self.status=message;
             if let Some(snapshot)=snapshot{self.registry_active=true;self.selector.apply_snapshot(snapshot);}
-            if self.selector.preview_ticket().is_none(){self.display=None;self.drag_start=None;if let Ok(mut gate)=self.gate.lock(){*gate=None;}}
+            if self.selector.preview_ticket().is_none(){self.display=None;self.hint=None;self.drag_start=None;if let Ok(mut gate)=self.gate.lock(){*gate=None;}}
         }
         Event::StoppedAll{snapshot,message}=>{
             self.busy=false;self.mutating=false;self.stopping=false;self.status=message;self.close_preview();
@@ -247,14 +270,17 @@ impl MultiUi {
         Event::Frame(ticket,result)=>{if self.selector.accepts_frame(&ticket)&&permit(&self.gate,&ticket){self.manual_busy=false;match result{
             Ok(frame)=>{let image=egui::ColorImage::from_rgba_unmultiplied([frame.width as usize,frame.height as usize],&frame.rgba);self.display=Some(Display{texture:ctx.load_texture("multi-manual-preview",image,egui::TextureOptions::LINEAR),width:frame.width,height:frame.height});self.status="Получен один приватный кадр.".into();},Err(error)=>{self.display=None;self.status=error;}
         }}}
+        Event::Hint(ticket,result)=>{if self.selector.accepts_frame(&ticket)&&permit(&self.gate,&ticket){
+            self.manual_busy=false;self.hint=Some((ticket,result));self.status="Локальный разбор завершён.".into();
+        }}
         Event::Manual(ticket,ok)=>{if self.selector.accepts_frame(&ticket){self.manual_busy=false;self.status=if ok{"Действие выполнено. Обновите кадр вручную."}else{"Действие не подтверждено; проверьте сеанс."}.into();}}
-        Event::Released(ok,message)=>{self.busy=false;self.mutating=false;self.status=message;if ok{self.registry_active=false;self.selector=InstanceSelector::default();self.approved.clear();self.registry_consent=false;self.telegram.reset();self.telegram_busy=false;self.telegram_stop=None;}}
+        Event::Released(ok,message)=>{self.busy=false;self.mutating=false;self.status=message;if ok{self.registry_active=false;self.selector.clear_registry();self.approved.clear();self.registry_consent=false;self.telegram.reset();self.telegram_busy=false;self.telegram_stop=None;}}
         Event::Telegram(state)=>{self.telegram.apply(state);self.telegram_busy=false;}
     }}}
     fn manual(&mut self,action:Manual){
         if self.manual_busy||self.busy||self.stopping||self.telegram_busy{return;}
         let Some(ticket)=self.selector.preview_ticket().cloned()else{return;};if !permit(&self.gate,&ticket){return;}
-        self.display=None;self.drag_start=None;if self.tx.send(Work::Manual(ticket,action)).is_ok(){self.manual_busy=true;}
+        self.display=None;self.hint=None;self.drag_start=None;if self.tx.send(Work::Manual(ticket,action)).is_ok(){self.manual_busy=true;}
     }
     fn preview(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         let Some(ticket)=self.selector.preview_ticket().cloned()else{return;};
@@ -268,6 +294,27 @@ impl MultiUi {
                 if design::icon_button(ui,Icon::Home,"Домой",!self.manual_busy).clicked(){self.manual(Manual::Key(ControlKey::Home));}
                 if self.manual_busy{ui.spinner();}
             });
+            ui.add_enabled_ui(!self.manual_busy,|ui|{
+                ui.horizontal(|ui|{
+                    design::muted(ui,"Язык игры");
+                    for (lang,label) in [(Language::Russian,"RU"),(Language::English,"EN")] {
+                        if ui.selectable_value(&mut self.game_lang,lang,label).changed(){self.hint=None;}
+                    }
+                });
+            });
+            if design::action(ui,"Распознать экран",Icon::Search,false,!self.manual_busy).clicked(){
+                self.manual(Manual::Inspect(self.game_lang));
+            }
+            design::muted(ui,"Один свежий игровой кадр выбранного AVD. Только подсказка, без нажатий и отправки в Telegram.");
+            if let Some((origin,result))=&self.hint {
+                if origin==&ticket {
+                    match result{
+                        Ok(Some(hint))=>{ui.strong(hint.scene);design::muted(ui,hint.detail);},
+                        Ok(None)=>design::muted(ui,"Экран не распознан. Шаг или его завершение не подтверждены."),
+                        Err(error)=>design::muted(ui,*error),
+                    }
+                }
+            }
             if let Some(frame)=&self.display{
                 let (w,h,texture)=(frame.width,frame.height,frame.texture.clone());
                 design::muted(ui,format!("{w} × {h} px · ручной клик или свайп"));
@@ -473,10 +520,18 @@ mod telegram_ui_tests {
     use lap_core::{Control, ControlError, Frame};
     use lap_session_registry::{InstanceBackend, InstanceConfig, LiveBinding, ResourceBudget, ValidatedInstance};
     use std::{num::NonZeroU64, sync::atomic::AtomicUsize, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-    struct Fake { binding:LiveBinding, ready:AtomicBool, touches:AtomicUsize, marker:u32 }
+    struct Fake { binding:LiveBinding, ready:AtomicBool, touches:AtomicUsize, marker:u32, captures:Option<Arc<AtomicUsize>> }
     impl Control for Fake {
         fn status(&self)->Result<String,ControlError>{Ok("ready".into())}
-        fn screenshot(&self)->Result<Frame,ControlError>{Ok(Frame{png:b"\x89PNG\r\n\x1a\n".to_vec(),width:self.marker,height:1})}
+        fn screenshot(&self)->Result<Frame,ControlError>{
+            if let Some(captures)=&self.captures {
+                captures.fetch_add(1,Ordering::SeqCst);
+                let mut png=std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(160,240,image::Rgba([self.marker as u8,0,0,255])))
+                    .write_to(&mut png,image::ImageFormat::Png).unwrap();
+                Ok(Frame{png:png.into_inner(),width:160,height:240})
+            }else{Ok(Frame{png:b"\x89PNG\r\n\x1a\n".to_vec(),width:self.marker,height:1})}
+        }
         fn tap(&self,_:u32,_:u32)->Result<(),ControlError>{self.touches.fetch_add(1,Ordering::SeqCst);Ok(())}
         fn swipe(&self,_:u32,_:u32,_:u32,_:u32,_:u32)->Result<(),ControlError>{self.tap(0,0)}
         fn key(&self,_:ControlKey)->Result<(),ControlError>{self.tap(0,0)}
@@ -497,6 +552,89 @@ mod telegram_ui_tests {
     #[test]
     fn group_transport_remains_separately_gated(){assert_eq!(group::production_runner().is_some(),cfg!(feature="multi-telegram-preview"));}
     #[test]
+    fn private_scan_clicks_bind_to_exact_profile_and_discard_a_late_result() {
+        let owner=local_owner();let root=tempfile::tempdir().unwrap();
+        let devices=[InstanceId::parse("device-1").unwrap(),InstanceId::parse("device-2").unwrap()];
+        let limits=RegistryLimits{max_slots:2,budget:ResourceBudget{ram_mib:6144,cpu_millicores:4000}};
+        let configs=devices.iter().map(|id|{
+            let avd_root=root.path().join(id.as_str());std::fs::create_dir(&avd_root).unwrap();
+            InstanceConfig{owner,id:id.as_str().into(),avd_name:id.as_str().into(),avd_root,expected_grpc_port:None,resources:ResourceBudget{ram_mib:3072,cpu_millicores:2000}}
+        }).collect();
+        let counters=[Arc::new(AtomicUsize::new(0)),Arc::new(AtomicUsize::new(0))];
+        let backends=Mutex::new(Vec::new());
+        let registry=Arc::new(SessionRegistry::new(limits,configs,&|spec:&ValidatedInstance|->Result<Arc<dyn InstanceBackend>,ControlError>{
+            let marker=if spec.id()==&devices[0]{1}else{2};
+            let n=NonZeroU64::new(marker).unwrap();
+            let b=Arc::new(Fake{binding:LiveBinding{instance_id:spec.id().clone(),avd_name:spec.avd_name().into(),canonical_avd_root:spec.avd_root().into(),owned_process_instance:n,local_grpc_port:8500+marker as u16,opaque_auth_scope:n,process_owned:true,loopback_only:true,authenticated:true},marker:marker as u32,ready:AtomicBool::new(false),touches:AtomicUsize::new(0),captures:Some(counters[(marker-1) as usize].clone())});
+            backends.lock().unwrap().push(b.clone());Ok(b)
+        }).unwrap());
+        for id in &devices{registry.start(owner,Some(id.as_str())).unwrap();}
+        registry.select(owner,devices[0].as_str()).unwrap();
+        let (seen_tx,seen_rx)=mpsc::channel();let (release_tx,release_rx)=mpsc::channel();
+        let release_rx=Mutex::new(release_rx);let (late_tx,late)=mpsc::channel();
+        let inspect:inspect::Reader=Arc::new(move|px,lang,allowed|{
+            let marker=px.rgba[0];assert_eq!((px.width,px.height),(160,240));
+            seen_tx.send((marker,lang)).unwrap();
+            if marker==1{
+                // Deliberately return an obsolete "found" after changing AVD.
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+                late_tx.send(allowed()).unwrap();
+            }
+            Ok(Some(inspect::Hint{scene:if marker==1{"A-private"}else{"B-private"},detail:"Fixture only."}))
+        });
+        let mut p=MultiUi::with_reader(None,None,inspect);
+        p.tx.send(Work::FixtureRegistry(registry.clone(),limits)).unwrap();
+        let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|v|v.animation_time=0.);
+        let wait=|p:&mut MultiUi, pred:&dyn Fn(&MultiUi)->bool| {
+            let deadline=Instant::now()+Duration::from_secs(8);
+            loop{p.drain(&ctx);if pred(p){break;}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+        };
+        let draw=|p:&mut MultiUi,events|ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(395.,2000.))),events,..Default::default()
+        },|ctx|{egui::CentralPanel::default().show(ctx,|ui|p.draw(ui,ctx,true));});
+        let click=|p:&mut MultiUi,label:&str|{
+            let at=draw(p,vec![]).shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None,
+            }).unwrap_or_else(||panic!("missing {label}"));
+            for pressed in [true,false]{draw(p,vec![egui::Event::PointerMoved(at),
+                egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        };
+        wait(&mut p,&|p|p.owns_registry());click(&mut p,"Локальный экран");
+        wait(&mut p,&|p|p.selector.preview_ticket().is_some());assert_eq!(counters[0].load(Ordering::Acquire),0);
+        let old=p.selector.preview_ticket().unwrap().clone();
+        click(&mut p,"Распознать экран");
+        assert_eq!(recv(&seen_rx),(1,Language::Russian));assert!(p.manual_busy);
+        p.close_preview();assert!(p.hint.is_none());
+        click(&mut p,"Выбрать сеанс");wait(&mut p,&|p|!p.busy);
+        click(&mut p,"Локальный экран");wait(&mut p,&|p|p.selector.preview_ticket().is_some());
+        assert_eq!(p.selector.preview_ticket().unwrap().target,devices[1]);
+        click(&mut p,"EN");
+        // The worker is still responsive, but a second OCR job/capture cannot start.
+        click(&mut p,"Распознать экран");wait(&mut p,&|p|!p.manual_busy);
+        assert!(p.hint.as_ref().is_some_and(|(_,h)|h.is_err()));
+        assert_eq!(counters[1].load(Ordering::Acquire),0);
+        release_tx.send(()).unwrap();assert!(!recv(&late));
+        let deadline=Instant::now()+Duration::from_secs(8);
+        loop {
+            assert!(Instant::now()<deadline);click(&mut p,"Распознать экран");wait(&mut p,&|p|!p.manual_busy);
+            if p.hint.as_ref().is_some_and(|(_,h)|matches!(h,Ok(Some(_)))){break;}
+        }
+        assert_eq!(recv(&seen_rx),(2,Language::English));
+        let all=draw(&mut p,vec![]).shapes;
+        let has=|value:&str|all.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==value));
+        assert!(has("B-private")&&!has("A-private"));
+        assert!(counters.iter().all(|n|n.load(Ordering::Acquire)==1));
+        assert!(backends.lock().unwrap().iter().all(|b|b.touches.load(Ordering::Acquire)==0));
+        p.close_preview();assert!(p.hint.is_none()&&!permit(&p.gate,&old));
+        // A subsequent registry can reuse device-1; it cannot reuse a ticket.
+        let mut selector=InstanceSelector::default();registry.select(owner,devices[0].as_str()).unwrap();
+        let mut seq=0;selector.apply_snapshot(snapshot(&registry,limits,&mut seq));
+        let a=selector.accept_preview(&devices[0],true).unwrap();
+        selector.clear_registry();selector.apply_snapshot(snapshot(&registry,limits,&mut seq));
+        let b=selector.accept_preview(&devices[0],true).unwrap();assert_ne!(a,b);assert!(!selector.accepts_frame(&a));
+        p.stop_all();wait(&mut p,&|p|!p.stopping);
+    }
+    #[test]
     fn actual_multi_panel_grants_revokes_and_drains_private_preview_with_real_scoped_parser() {
         let owner=local_owner();let root=tempfile::tempdir().unwrap();
         let devices:Vec<_>=(1..=3).map(|i|InstanceId::parse(&format!("device-{i}")).unwrap()).collect();
@@ -509,7 +647,7 @@ mod telegram_ui_tests {
         let factory=|spec:&ValidatedInstance|->Result<Arc<dyn InstanceBackend>,ControlError>{
             let marker=spec.id().as_str().chars().last().unwrap().to_digit(10).unwrap();
             let number=NonZeroU64::new(u64::from(marker)).unwrap();
-            let backend=Arc::new(Fake{binding:LiveBinding{instance_id:spec.id().clone(),avd_name:spec.avd_name().into(),canonical_avd_root:spec.avd_root().into(),owned_process_instance:number,local_grpc_port:8500+marker as u16,opaque_auth_scope:number,process_owned:true,loopback_only:true,authenticated:true},marker,ready:AtomicBool::new(false),touches:AtomicUsize::new(0)});
+            let backend=Arc::new(Fake{binding:LiveBinding{instance_id:spec.id().clone(),avd_name:spec.avd_name().into(),canonical_avd_root:spec.avd_root().into(),owned_process_instance:number,local_grpc_port:8500+marker as u16,opaque_auth_scope:number,process_owned:true,loopback_only:true,authenticated:true},marker,ready:AtomicBool::new(false),touches:AtomicUsize::new(0),captures:None});
             backends.lock().unwrap().push(backend.clone());Ok(backend)
         };
         let registry=Arc::new(SessionRegistry::new(limits,configs,&factory).unwrap());

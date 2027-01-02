@@ -49,6 +49,11 @@ impl InstanceSelector {
         if selection_changed||preview_no_longer_ready{self.close_preview();}
         self.snapshot=Some(snapshot);self.pending=None;true
     }
+    /// Reusing "device-1" in another registry must not recreate its old
+    /// ticket: a bounded OCR worker can outlive a view or registry.
+    pub fn clear_registry(&mut self) {
+        self.close_preview();self.snapshot=None;self.pending=None;self.latest_requested=0;
+    }
     pub fn close_preview(&mut self){self.epoch=self.epoch.wrapping_add(1);self.preview=None;}
     /// Called only after worker confirms exact-instance private preview, after
     /// remote polling has fully stopped. No frame is accepted until then.
