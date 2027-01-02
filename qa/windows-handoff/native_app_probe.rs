@@ -102,6 +102,16 @@ fn verify_summary(ctl:&ManagedEmulator,expected:&str){
     assert!(phrase(&v,expected,Some("minutes")).is_some(),"persisted timeout summary not observed");
     assert!(!phrase(&v,"15",Some("seconds")).is_some()&&!phrase(&v,"30",Some("seconds")).is_some(),"option list is not proof of selected timeout");
 }
+struct WarmGuard<'a>(&'a ManagedEmulator);
+impl Drop for WarmGuard<'_> {
+    fn drop(&mut self) {
+        // Never reinterpret ordinary stop failure as success. The separate
+        // warm-up AVD is only a disposable negative control, not the tested
+        // subject. On panic, perform the same explicit bounded cleanup.
+        let outcome=self.0.stop();
+        println!("WARM_FIXTURE_STOP normal={} owned_still_running={:?}",outcome.is_ok(),self.0.is_owned_running());
+    }
+}
 #[test]
 #[ignore="explicit disposable Windows AOSP only; real visible-to-headless state preservation"]
 fn real_visible_to_headless_handoff(){
@@ -114,6 +124,16 @@ fn real_visible_to_headless_handoff(){
     assert!(raw.lines().any(|l|l.strip_prefix("image.sysdir.1=").is_some_and(|p|p.trim_end_matches('/')=="system-images/android-34/default/x86_64")));
     assert!(raw.lines().any(|l|l.trim()=="fastboot.forceColdBoot=yes")&&raw.lines().any(|l|l.trim()=="fastboot.forceFastBoot=no"));
     let sdk=PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap());
+    // Independent throwaway AOSP profile starts first, using exactly the
+    // normal product controller and official SDK. No adb commands, helper
+    // suppression or changed executable paths. It owns any daemon the SDK
+    // elects to create, like an already-open independent Android client.
+    let warm_cfg=std::fs::read_to_string(avd.join("LAP_Warm.avd/config.ini")).unwrap().replace('\\',"/");
+    assert!(warm_cfg.lines().any(|l|l.strip_prefix("image.sysdir.1=").is_some_and(|p|p.trim_end_matches('/')=="system-images/android-34/default/x86_64")));
+    let warm=ManagedEmulator::new(EmulatorConfig{emulator_path:sdk.join("emulator/emulator.exe"),avd_name:"LAP_Warm".to_owned(),avd_root:Some(avd.clone()),grpc_port:0,headless:true}).unwrap();
+    warm.start().expect("independent disposable SDK warm-up failed");wait_ready(&warm);
+    println!("PRECONDITION independent owned AOSP guest ready without direct adb use.");
+    let warm_guard=WarmGuard(&warm);
     let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
     app.accept_provisioned_runtime(ProvisionedRuntime{emulator_path:sdk.join("emulator/emulator.exe"),avd_name:"LAP_Auto".into(),avd_root:Some(avd.clone())},None);
     click(&mut app,&ctx,&["Войти в Google"]);pump(&mut app,&ctx);
@@ -150,4 +170,7 @@ fn real_visible_to_headless_handoff(){
         assert_eq!(hidden.status().unwrap(),"stopped");drop(hidden);
         println!("VERIFIED product Home stop completed and owned processes exited.");
     }
+    assert_eq!(warm.status().unwrap(),"ready","the sibling's state must remain untouched by the measured AVD");
+    println!("VERIFIED independent AOSP sibling remained alive across measured profile stops.");
+    drop(warm_guard);
 }
