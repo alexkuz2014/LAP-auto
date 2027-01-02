@@ -9,14 +9,16 @@ pub enum Stage {
     MedicineWait,
     CeliaTreatment,
     TavernReward,
+    ClinicStarsReward,
 }
 impl Stage {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Prologue,
         Self::MedicineObjective,
         Self::MedicineWait,
         Self::CeliaTreatment,
         Self::TavernReward,
+        Self::ClinicStarsReward,
     ];
     pub fn label_ru(self) -> &'static str {
         match self {
@@ -25,6 +27,7 @@ impl Stage {
             Self::MedicineWait => "Обучение · ожидание лекарства",
             Self::CeliaTreatment => "Обучение · процедуры Селии",
             Self::TavernReward => "Обучение · таверна построена",
+            Self::ClinicStarsReward => "Клиника · доступна награда за 17 звёзд",
         }
     }
     pub fn guidance_ru(self) -> &'static str {
@@ -34,6 +37,7 @@ impl Stage {
         Self::MedicineWait=>"На карточке 0/3. У полок видны три знака недоступности. Дождитесь смены состояния.",
         Self::CeliaTreatment=>"Идёт отсчёт лечения Селии: на экране 0 из 5 процедур. Проверьте необходимый предмет в игре; выздоровление не подтверждено.",
         Self::TavernReward=>"На экране задания указано 1/1 и доступна награда. Её получение и окончание обучения не подтверждены.",
+        Self::ClinicStarsReward=>"На шкале клиники показано 17 звёзд и доступна кнопка «Забрать». Это предложение награды, а не подтверждение получения или окончания обучения.",
     }
     }
     fn finding(self) -> Finding {
@@ -213,6 +217,16 @@ fn tavern_reward(f: &Frame<'_>) -> bool {
             }
         })
 }
+// Only the documented RU clinic track: gold central star, filled first two
+// rail segments, unfilled two segments on the right, and green footer action.
+// This read-only layout gate never reveals a click point or acts on a reward.
+fn clinic_track(f: &Frame<'_>) -> bool {
+    let gold = |[r, g, b]: [u8; 3]| r > 165 && g > 110 && r > g && g.saturating_sub(b) > 65;
+    let slate = |[r, g, b]: [u8; 3]| r < 116 && g > r && b > g && b < 146;
+    [(510,635),(475,652),(200,849),(420,849)].into_iter().all(|(x,y)| gold(rgb(f,x,y)))
+        && [(630,570),(850,570),(585,850),(810,850)].into_iter().all(|(x,y)| slate(rgb(f,x,y)))
+        && [(355,946),(609,953)].into_iter().all(|(x,y)| green(rgb(f,x,y)))
+}
 pub(crate) fn blocking_overlay(f: &Frame<'_>) -> bool {
     f.words.iter().any(|w| {
         w.confidence >= 65.0
@@ -272,6 +286,13 @@ pub(crate) fn inspect(f: &Frame<'_>) -> Option<Finding> {
     {
         hits.push(Stage::CeliaTreatment)
     }
+    if clinic_track(f)
+        && ["звезды", "звёзды"].iter().any(|w| has(f,(14,546,246,591),w))
+        && has(f,(449,689,554,729),"17")
+        && has(f,(329,929,669,977),"забрать")
+    {
+        hits.push(Stage::ClinicStarsReward);
+    }
     if tavern_reward(f) {
         hits.push(Stage::TavernReward)
     }
@@ -290,6 +311,13 @@ pub(crate) fn supplement(
         return vec![];
     }
     let mut out = vec![];
+    if clinic_track(f) {
+        crop(f,p,(333,929,669,975),false,&["забрать"],&mut out);
+        if !active() { return vec![]; }
+        // Only the large current balance, never a number from the reward row.
+        crop(f,p,(440,687,563,727),false,&["17"],&mut out);
+        return out;
+    }
     if med_card(f) {
         crop(
             f,
@@ -492,6 +520,25 @@ mod tests {
             assert_eq!((finding.measurement, finding.target), (None, None));
         }
         assert_eq!(tutorial_guidance("Обучение · произвольная строка"), None);
+    }
+    #[test]
+    fn clinic_track_requires_title_current_value_footer_and_consistent_evidence() {
+        let mut p = bg();
+        let mut ws = vec![word("Звезды",130,571),word("17",499,708),word("Забрать",500,953)];
+        assert_eq!(see(&p,&ws),None);
+        for (x,y) in [(510,635),(475,652),(200,849),(420,849)] { px(&mut p,x,y,[239,180,60]); }
+        for (x,y) in [(630,570),(850,570),(585,850),(810,850)] { px(&mut p,x,y,[57,71,91]); }
+        for (x,y) in [(355,946),(609,953)] { px(&mut p,x,y,[117,181,54]); }
+        let stage = Some(Stage::ClinicStarsReward);
+        assert_eq!(see(&p,&ws),stage);
+        for i in 0..3 {
+            let removed=ws.remove(i); assert_eq!(see(&p,&ws),None); ws.insert(i,removed);
+        }
+        let original=ws[1].clone();
+        ws[1]=word("17",499,881); assert_eq!(see(&p,&ws),None); // same number on the reward row only
+        ws[1]=word("18",499,708); assert_eq!(see(&p,&ws),None);
+        ws[1]=original; ws.push(word("Получено",500,415)); assert_eq!(see(&p,&ws),None);
+        ws.pop(); px(&mut p,585,850,[239,180,60]); assert_eq!(see(&p,&ws),None);
     }
     #[test]
     fn time_alone_or_past_zero_is_not_a_procedure() {
