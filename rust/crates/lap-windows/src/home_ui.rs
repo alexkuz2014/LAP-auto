@@ -88,7 +88,7 @@ impl LapApp {
                 Step::CloseLogin=>{
                     ui.heading("Войдите в официальном окне");
                     login_ui::input_help(ui);
-                    design::muted(ui,"После входа закройте только окно Android и вернитесь сюда.");
+                    design::muted(ui,"Запущенный процесс ещё не подтверждает вход. После завершения закройте только Android обычным способом.");
                     if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                     ui.horizontal_wrapped(|ui|{
                         if ui.link("Проверить состояние Android").clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
@@ -118,19 +118,20 @@ impl LapApp {
                 Step::Unconfirmed=>{
                     ui.heading("Состояние не подтверждено");
                     design::muted(ui,"Не считаем Android готовым к работе. Проверьте состояние или остановите сеанс перед новым запуском.");
-                    if design::action(ui,"Проверить состояние Android",Icon::Refresh,true,!self.busy).clicked(){self.post(Work::Status);}
+                    if design::action(ui,"Проверить состояние Android",Icon::Refresh,true,!self.busy).clicked(){self.post(Work::Status(self.privacy.epoch()));}
                     if ui.link("Остановить Android").clicked(){self.transition(Pending::Stop);}
                 }
                 Step::Ready=>{
-                    ui.heading("Android работает в фоне");
+                    ui.heading("Android · фоновое управление");
                     if !self.avd_name.trim().is_empty(){design::muted(ui,format!("Профиль Android: {}",self.avd_name));}
-                    design::muted(ui,"Управляемый сеанс запущен. Загрузка игры и вход в Google ещё не подтверждены.");
+                    design::muted(ui,"При запуске проверен защищённый локальный канал, а не загрузка Android или вход в игру.");
                     if self.bot_state==BotState::Running {design::muted(ui,"Локальный экран сначала остановит Telegram.");}
                     if design::action(ui,"Открыть игровой экран",Icon::Eye,true,!self.busy).clicked(){
                         self.multi_view=false;self.switch_tab(Tab::Device);
                         if self.privacy.mode()!=PREVIEW && !self.busy{self.transition(Pending::Preview);}
                     }
                     ui.horizontal_wrapped(|ui|{
+                        if ui.link("Проверить состояние Android").clicked(){self.post(Work::Status(self.privacy.epoch()));}
                         if ui.link("Остановить Android").clicked(){self.transition(Pending::Stop);}
                         if ui.link("Войти в Google").clicked(){self.request_launch(false);}
                     });
@@ -146,6 +147,9 @@ impl LapApp {
             }
             if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Retry) {
                 self.login_trouble(ui,step==Step::CloseLogin);
+            }
+            if matches!(step, Step::CloseLogin | Step::LoginEnded | Step::Ready) {
+                login_ui::game_access_help(ui);
             }
             // Reasons remain on the same screen as the next safe action. The
             // summary uses a closed diagnostic schema and contains no raw logs.

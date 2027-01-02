@@ -1,6 +1,6 @@
 //! Settings for the next visible Android window. This module never receives
 //! guest input or handles a device, process, clipboard, or Google credential.
-use super::{design, egui, DevClass, Icon, VisibleGraphics};
+use super::{design, egui, DevClass, Icon, VisibleGraphics, VisibleGraphicsObservation};
 
 fn graphics_label(mode: VisibleGraphics) -> &'static str {
     match mode {
@@ -29,8 +29,8 @@ pub(super) fn graphics_settings(ui: &mut egui::Ui, next: &mut VisibleGraphics) {
                 }
             });
         design::muted(ui, match next {
-            VisibleGraphics::Auto => "Эмулятор сам выберет режим. Если окно тормозит, попробуйте видеокарту.",
-            VisibleGraphics::Host => "Эмулятор запросит видеокарту. Если окно станет чёрным, попробуйте программную графику.",
+            VisibleGraphics::Auto => "Эмулятор сам выберет режим и может использовать программную графику.",
+            VisibleGraphics::Host => "Запрос графики компьютера, не гарантия ускорения. При чёрном экране попробуйте совместимость.",
             VisibleGraphics::Software => "Для проблем с видеодрайвером. Этот режим может работать медленнее.",
         });
         design::muted(ui, "Только для следующего открытия окна. Текущий вход не прервётся. После перезапуска LAP снова выберет «Авто».");
@@ -42,6 +42,15 @@ const IME_TIP: &str = "Попробуйте клавиши на экране And
 pub(super) fn input_help(ui: &mut egui::Ui) {
     design::muted(ui, INPUT_TIP);
 }
+
+pub(super) fn game_access_help(ui: &mut egui::Ui) {
+    ui.collapsing("Игра сообщает об ошибке [1051]?", |ui| {
+        design::muted(ui, "Если игра просит создать персонажа в мобильном приложении, это ограничение самой игры. Откройте официальную игру на телефоне.");
+        design::muted(ui, "Проверьте персонажа и привязку к нужному аккаунту. Для нового аккаунта создайте первого персонажа по подсказке в игре. Не отвязывайте и не удаляйте существующего персонажа.");
+        design::muted(ui, "Если ошибка остаётся, обратитесь в игровую поддержку. Смена графики, сброс Android и новый пароль её не исправляют.");
+    });
+}
+
 
 use super::{LapApp, Privacy, ProvisionedRuntime, SetupState, Work, BotState, IDLE};
 use lap_provision::{enable_managed_keyboard, managed_keyboard_state, ManagedKeyboardState};
@@ -156,10 +165,24 @@ impl LapApp {
         true
     }
     pub(super) fn login_trouble(&mut self, ui: &mut egui::Ui, active: bool) {
+        let software = self.observed_graphics == VisibleGraphicsObservation::SoftwareAdapterReported;
+        if software {
+            ui.label(egui::RichText::new("SDK сообщает о программной графике").color(design::WARN).size(12.5));
+        }
+        // Keep the main screen uncluttered; explicit troubleshooting does not
+        // change the active renderer, inspect Google credentials or restart.
         ui.collapsing("Окно тормозит или не печатает?", |ui| {
+            if let Some(runtime) = self.runtime.as_ref().filter(|r| !r.settings.headless) {
+                design::muted(ui, format!("Запрошено: {}", graphics_label(runtime.settings.visible_graphics)));
+            }
+            if software {
+                design::muted(ui, "Это отчёт эмулятора об адаптере, а не замер скорости. Даже запрос видеокарты не гарантирует выбор дискретного GPU.");
+            } else {
+                design::muted(ui, "Фактическая графика пока не определена. Режим «Авто» или «Видеокарта» сам по себе не подтверждает ускорение.");
+            }
             if active {
                 design::muted(ui, IME_TIP);
-                design::muted(ui, "Если всё окно реагирует с задержкой, закройте только Android обычным способом. Здесь можно будет открыть его с видеокартой.");
+                design::muted(ui, "Если тормозит весь Android, закройте только его окно обычным способом. Здесь можно будет открыть его с видеокартой. Если медлит только страница Google, проблема может быть не в графике.");
                 return;
             }
             if !self.can_start_login() { return; }
@@ -172,10 +195,14 @@ impl LapApp {
                 "Открыть с видеокартой"
             };
             if design::action(ui,label,Icon::Play,false,true).clicked() {
-                if let Some(target)=target {self.enable_and_open(target,VisibleGraphics::Host);}
+                if let Some(target)=target.clone() {self.enable_and_open(target,VisibleGraphics::Host);}
                 else {self.open_login_once(VisibleGraphics::Host);}
             }
-            design::muted(ui, "Если на видеокарте окно чёрное, выберите «Программная графика»: Настройки → Дополнительные инструменты.");
+            design::muted(ui, "При чёрном экране, артефактах или закрытии окна попробуйте совместимость. Она может работать медленнее.");
+            if design::action(ui,if target.is_some(){"Клавиатура и совместимость"}else{"Открыть в режиме совместимости"},Icon::Play,false,self.can_start_login()).clicked() {
+                if let Some(target)=target {self.enable_and_open(target,VisibleGraphics::Software);}
+                else {self.open_login_once(VisibleGraphics::Software);}
+            }
         });
     }
 }

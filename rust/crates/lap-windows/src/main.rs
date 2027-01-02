@@ -27,7 +27,7 @@ use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
-use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleGraphics, VisibleProcessStatus, StartupDiagnostic, StartupOutput};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleGraphics, VisibleGraphicsObservation, VisibleProcessStatus, StartupDiagnostic, StartupOutput};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
 use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
@@ -168,7 +168,7 @@ enum Work {
     Keyboard(u64, ProvisionedRuntime, login_ui::KeyboardWork),
     Provision { approved: bool, stop: Arc<AtomicBool> },
     Stop(u64),
-    Status,
+    Status(u64),
     VisibleStatus(u64),
     WatchVisible,
     Barrier(u64),
@@ -204,8 +204,9 @@ enum Event {
     ProvisionFinished(Result<ProvisionedRuntime, String>, Option<lap_provision::ManagedKeyboardState>),
     LaunchCheckFailed(u64, String, Detail),
     StartupFeedback(u64, Incident, String),
-    Status(String),
+    Status(u64, String),
     VisibleStatus(u64, Option<VisibleProcessStatus>, Option<StartupDiagnostic>),
+    GraphicsObserved(u64, VisibleGraphicsObservation),
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
@@ -288,6 +289,9 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
 }
 
 fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration, gui: Option<egui::Context>) {
+    // Current invocation only. The positive-only typed SDK indication is not
+    // guest readiness, a frame-rate benchmark, or physical GPU detection.
+    let mut reported_graphics = VisibleGraphicsObservation::Unknown;
     while let Some(work) = next_worker_command(&rx, runtime.as_ref().is_some_and(|r| !r.settings.headless), visible_interval) {
         match work {
             Work::Keyboard(epoch, target, op) => {
@@ -353,6 +357,7 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     report(&dev, DevEvent::StopFinished, DevClass::Succeeded, None);
                 }
                 runtime = None;
+                reported_graphics = VisibleGraphicsObservation::Unknown;
                 match ManagedEmulator::new(settings.config()) {
                     Ok(emulator) => {
                         let emulator = emulator.with_visible_graphics(settings.visible_graphics);
@@ -444,6 +449,22 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     None => Some(VisibleProcessStatus::NotRunning),
                     Some(_) => None,
                 };
+                if let Some(r) = runtime.as_ref().filter(|r| !r.settings.headless) {
+                    let graphics = r.control.visible_graphics_observation();
+                    let changed = graphics != VisibleGraphicsObservation::Unknown && graphics != reported_graphics;
+                    if changed {
+                        report(&dev, DevEvent::VisibleGraphicsObserved, DevClass::SoftwareAdapterReported, None);
+                        reported_graphics = graphics;
+                    }
+                    // Restore earlier evidence after a manual status request
+                    // (e.g. following a stop attempt not confirmed). Unknown
+                    // never overwrites positive evidence for this invocation.
+                    if changed || !automatic {
+                        if tx.send(Event::GraphicsObserved(epoch, reported_graphics)).is_ok() {
+                            if let Some(ctx) = &gui { ctx.request_repaint(); }
+                        }
+                    }
+                }
                 // A running process is not proof of a window or login. Quiet
                 // heartbeats must not replace the UI hint or fill the dev log.
                 if automatic && matches!(observation, None | Some(VisibleProcessStatus::Running)) { continue; }
@@ -462,15 +483,20 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     if let Some(ctx) = &gui { ctx.request_repaint(); }
                 }
             }
-            Work::Status => {
+            Work::Status(epoch) => {
                 let status = match privacy.gate.lock() {
-                    Ok(_guard) => runtime.as_ref().map_or_else(
-                        || "Эмулятор не запущен через LAP-auto.".to_owned(),
-                        |r| r.control.status().map(safe_status).unwrap_or_else(|_| "Не удалось проверить состояние эмулятора.".to_owned()),
+                    Ok(_guard) if privacy.epoch()==epoch && matches!(privacy.mode(), IDLE | PREVIEW | REMOTE) => runtime.as_ref().filter(|r| r.settings.headless).map_or_else(
+                        || "Фоновый сеанс Android не запущен через LAP-auto.".to_owned(),
+                        |r| match r.control.status().ok().as_deref() {
+                            Some("ready") => "Android подтвердил загрузку при проверке. Вход в Google и доступ к игре не проверены.",
+                            Some("booting") => "Локальный канал ответил. Android ещё загружается.",
+                            Some("stopped") => "Фоновый процесс остановлен. Остановите сеанс в LAP перед новым запуском.",
+                            _ => "Не удалось подтвердить состояние фонового Android.",
+                        }.to_owned(),
                     ),
-                    Err(_) => "Проверка состояния недоступна.".to_owned(),
+                    _ => "Проверка состояния недоступна.".to_owned(),
                 };
-                let _ = tx.send(Event::Status(status));
+                let _ = tx.send(Event::Status(epoch, status));
             }
             Work::Barrier(epoch) => {
                 if privacy.gate.lock().is_ok() && privacy.epoch() == epoch {
@@ -541,6 +567,7 @@ struct LapApp {
     tab: Tab,
     setup_open: bool,
     next_visible_graphics: VisibleGraphics,
+    observed_graphics: VisibleGraphicsObservation,
     keyboard: login_ui::KeyboardUi,
     last_launch_headless: Option<bool>,
     telegram_open: bool,
@@ -632,7 +659,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,keyboard:Default::default(),next_visible_graphics:VisibleGraphics::Auto,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            guide:Default::default(),setup_open: false,keyboard:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -680,6 +707,7 @@ impl LapApp {
     }
     fn begin_attempt(&mut self) {
         self.attempt = self.attempt.wrapping_add(1);
+        self.observed_graphics = VisibleGraphicsObservation::Unknown;
         self.incident = Incident::NoIncident;
         self.detail = None;
         self.support_feedback = Default::default();
@@ -947,7 +975,7 @@ impl LapApp {
                     } else if visible {
                         "Процесс Android запущен. Дождитесь официального окна для входа в Google. Загрузка и вход не проверены."
                     } else if self.runtime.is_some() {
-                        "Скрытый эмулятор запущен. Проверьте состояние перед использованием."
+                        "Защищённый локальный канал подключён. Загрузка Android ещё не проверена."
                     } else { "Эмулятор остановлен." }.into();
                 }
                 Event::StartupFeedback(attempt,incident,reason) if attempt == self.attempt => {
@@ -1036,6 +1064,14 @@ impl LapApp {
                         }
                     }
                 }
+                Event::GraphicsObserved(epoch, observation) if self.privacy.epoch()==epoch
+                    && self.privacy.mode()==LOGIN && self.runtime.as_ref().is_some_and(|r|!r.settings.headless) => {
+                    // Unknown is lack of a new positive diagnostic, never
+                    // evidence that the hardware renderer is active.
+                    if observation != VisibleGraphicsObservation::Unknown {
+                        self.observed_graphics = observation;
+                    }
+                }
                 Event::VisibleStatus(epoch, observed, diagnostic) => {
                     // A late reply must not erase a replacement session or private inputs.
                     if self.privacy.epoch() != epoch || self.privacy.mode() != LOGIN { continue; }
@@ -1066,7 +1102,7 @@ impl LapApp {
                         }
                     }
                 }
-                Event::Status(status) => { self.status = status; }
+                Event::Status(epoch, status) if self.privacy.epoch()==epoch && self.runtime.as_ref().is_some_and(|r|r.settings.headless) => { self.status = status; }
                 Event::PreviewReady(epoch) if self.privacy.mode() == TRANSITION && self.privacy.epoch() == epoch => {
                     self.privacy.set(PREVIEW); self.busy = false;
                     self.status = "Локальный просмотр: Telegram остановлен. Нажмите «Обновить кадр».".into();
@@ -1209,7 +1245,7 @@ impl LapApp {
         if let Some(r) = &self.runtime {
             return if !r.settings.headless { ("Окно входа", design::WARN) }
                 else if !r.ready { ("Не подтверждён", design::WARN) }
-                else { ("В фоне", design::ACCENT) };
+                else { ("Канал в фоне", design::ACCENT) };
         }
         if self.incident!=Incident::NoIncident && !self.busy {
             return if self.incident==Incident::VisibleSessionEnded {("Окно закрыто",design::WARN)} else {("Нужна проверка",design::WARN)};
@@ -1783,6 +1819,67 @@ mod tests {
                 assert!(calls.try_recv().is_err());
             }
         }
+    }
+    #[test]
+    fn renderer_evidence_is_current_and_never_treated_as_boot_or_hardware() {
+        let w=360.;
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::Ready;app.emulator_path="fixture".into();app.avd_name="Fixture_AVD".into();
+        click_label(&mut app,&ctx,w,"Войти в Google");
+        let (attempt,settings)=match calls.try_recv().unwrap(){Work::Reconfigure(a,s,_)=>(a,s),_=>panic!("expected launch")};
+        let runtime=RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true};
+        app.tx.send(Event::Runtime(attempt,Some(runtime),true,None)).unwrap();
+        let notice="SDK сообщает о программной графике";
+        let page=portrait_frame(&mut app,&ctx,w,vec![]);
+        assert!(text_at(&page,notice).is_none());
+        let epoch=app.privacy.epoch();
+        app.tx.send(Event::GraphicsObserved(epoch.wrapping_add(1),VisibleGraphicsObservation::SoftwareAdapterReported)).unwrap();
+        assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),notice).is_none());
+        app.tx.send(Event::GraphicsObserved(epoch,VisibleGraphicsObservation::SoftwareAdapterReported)).unwrap();
+        app.tx.send(Event::GraphicsObserved(epoch,VisibleGraphicsObservation::Unknown)).unwrap();
+        let page=portrait_frame(&mut app,&ctx,w,vec![]);
+        assert!(text_at(&page,notice).is_some());
+        assert_eq!(app.privacy.mode(),LOGIN);
+        assert!(app.status.contains("не проверены"));
+        click_label(&mut app,&ctx,w,"Игра сообщает об ошибке [1051]?");
+        assert!(calls.try_recv().is_err(),"game error advice must not control device or change privacy");
+        app.begin_attempt();
+        assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),notice).is_none());
+    }
+    #[test]
+    fn one_shot_software_is_available_from_home_without_changing_avd_preference() {
+        let w=420.;
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::Ready;app.emulator_path="fixture".into();app.avd_name="Fixture_AVD".into();
+        app.next_visible_graphics=VisibleGraphics::Host;
+        click_label(&mut app,&ctx,w,"Окно тормозит или не печатает?");
+        click_label(&mut app,&ctx,w,"Открыть в режиме совместимости");
+        assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.visible_graphics==VisibleGraphics::Software));
+        assert_eq!(app.next_visible_graphics,VisibleGraphics::Host);
+        assert!(calls.try_recv().is_err());
+    }
+    #[test]
+    fn background_channel_status_can_be_checked_but_never_means_game_ready() {
+        let w=420.;
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::Ready;app.emulator_path="fixture".into();app.avd_name="Fixture_AVD".into();
+        let settings=app.launch_settings(true).unwrap();
+        let runtime=RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true};
+        app.tx.send(Event::Runtime(app.attempt,Some(runtime),true,None)).unwrap();
+        portrait_frame(&mut app,&ctx,w,vec![]);
+        assert!(app.status.contains("Загрузка Android ещё не проверена"));
+        click_label(&mut app,&ctx,w,"Проверить состояние Android");
+        let epoch=app.privacy.epoch();
+        assert!(matches!(calls.try_recv(),Ok(Work::Status(e)) if e==epoch));
+        app.tx.send(Event::Status(epoch.wrapping_add(1),"stale".into())).unwrap();
+        portrait_frame(&mut app,&ctx,w,vec![]);assert!(!app.status.contains("stale"));
+        app.tx.send(Event::Status(epoch,"Android подтвердил загрузку при проверке. Вход в Google и доступ к игре не проверены.".into())).unwrap();
+        portrait_frame(&mut app,&ctx,w,vec![]);
+        assert!(app.status.contains("доступ к игре не проверены"));
+        assert!(calls.try_recv().is_err());
     }
     #[test]
     fn failed_launch_has_inline_retry_and_safe_diagnostic_on_main(){
