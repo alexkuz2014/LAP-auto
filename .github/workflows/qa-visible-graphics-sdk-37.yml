@@ -1,0 +1,81 @@
+name: Disposable official Windows renderer probe
+on:
+  push:
+    branches: ['qa/visible-graphics-sdk-37']
+    paths: ['.github/workflows/qa-visible-graphics-sdk-37.yml']
+permissions: { contents: read }
+jobs:
+  renderer:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Probe Home's single-device setup defaults and software renderer (no accounts)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $image = 'system-images;android-35;google_apis_playstore;x86_64'
+          # Only runner's existing licences; never assent to new terms.
+          '' | & "$sdk/cmdline-tools/latest/bin/sdkmanager.bat" "--sdk_root=$sdk" --install emulator platform-tools $image
+          if ($LASTEXITCODE -ne 0) {throw 'Required official packages unavailable'}
+          $emu = "$sdk/emulator/emulator.exe"
+          if (!(Get-Content "$sdk/emulator/source.properties" | Where-Object {$_ -match '^Pkg\.Revision\s*=\s*37\.3\.10\s*$'})) {throw 'Not exact official 37.3.10; do not infer compatibility'}
+          Write-Host 'Official Windows package revision: 37.3.10'
+          $root = Join-Path $env:RUNNER_TEMP ("lap-render-" + [guid]::NewGuid().ToString("N"))
+          [void](New-Item -ItemType Directory -Path "$root/avd", "$root/user")
+          $env:ANDROID_AVD_HOME = "$root/avd"
+          $env:ANDROID_USER_HOME = "$root/user"
+          $env:ANDROID_EMULATOR_HOME = "$root/user"
+          $env:ANDROID_EMULATOR_DISCOVERY_DIR = "$root/user"
+          'no' | & "$sdk/cmdline-tools/latest/bin/avdmanager.bat" create avd -n LAP_RenderQA -k $image
+          if ($LASTEXITCODE -ne 0) {throw 'Disposable Play AVD creation failed'}
+          $config = Get-Content "$root/avd/LAP_RenderQA.avd/config.ini"
+          foreach ($key in @('hw.gpu.enabled','hw.gpu.mode','hw.keyboard','hw.lcd.width','hw.lcd.height','hw.cpu.ncore','hw.ramSize')) {
+            $matched = @($config | Where-Object { $_ -match ('^'+[regex]::Escape($key)+'\s*=') })
+            $val = if ($matched.Length -eq 1){ ($matched[0].Split('=',2)[1]).Trim() } else {'unset'}
+            if ($val -notmatch '^(yes|no|true|false|auto|host|software|unset|swiftshader|swiftshader_indirect|[0-9]{1,6})$') {$val = 'other'}
+            Write-Host "Stock CLI AVD setting: $key=$val"
+          }
+          $help = (@(& $emu -help-gpu 2>&1) -join "`n")
+          foreach ($v in @('auto','host','software')) {
+            $listed = [regex]::IsMatch($help, ('(?im)\b'+$v+'\b'))
+            Write-Host "SDK help mentions $v : $listed"
+          }
+          # Only this newly created throwaway AVD. No guest commands, authentication,
+          # raw output/artifacts, screenshots, no real credentials. Bounded classifier.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Diagnostics;
+          using System.Text.RegularExpressions;
+          using System.Threading;
+          public static class RendererProbe {
+            public static string Run(string exe) {
+              var start = new ProcessStartInfo(exe) { UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true, CreateNoWindow=true };
+              foreach (var arg in new[]{"-avd","LAP_RenderQA","-gpu","software","-grpc-use-token","-grpc-use-jwt","-no-snapshot","-verbose"}) start.ArgumentList.Add(arg);
+              using var p = new Process { StartInfo=start };
+              int selected=0, adapter=0, fatal=0, graphicsSignal=0;
+              var sync = new object();
+              DataReceivedEventHandler accept = (_,e) => {
+                var s=e.Data; if(s==null || s.Length>4096) return;
+                lock(sync){
+                  if(Regex.IsMatch(s, @"GPU emulation enabled using '(software|swiftshader(_indirect)?|swangle(_indirect)?|lavapipe)' mode", RegexOptions.IgnoreCase)) selected=1;
+                  if(Regex.IsMatch(s,@"(Graphics Adapter\s|OpenGL renderer string:|OpenGL Renderer\s*[:=]|OpenGL ES Renderer\s*[:=])",RegexOptions.IgnoreCase)){
+                    graphicsSignal=1;
+                    if(Regex.IsMatch(s,@"\b(SwiftShader|llvmpipe|lavapipe|software rasterizer|Microsoft Basic Render Driver)\b", RegexOptions.IgnoreCase)) adapter=1;
+                  }
+                  if(Regex.IsMatch(s,@"(Invalid GPU mode|Unknown GPU mode|Invalid backend type|Unknown option: -gpu)", RegexOptions.IgnoreCase)) fatal=1;
+                }};
+              p.OutputDataReceived+=accept; p.ErrorDataReceived+=accept;
+              if(!p.Start()) throw new Exception("Official launcher not started");
+              p.BeginOutputReadLine(); p.BeginErrorReadLine();
+              try { for(int i=0;i<120;i++){ Thread.Sleep(500); if(p.HasExited || Volatile.Read(ref adapter)==1 || Volatile.Read(ref fatal)==1)break; } }
+              finally { if(!p.HasExited) { p.Kill(true); if(!p.WaitForExit(15000)) throw new Exception("Disposable probe timed out"); } }
+              // Never print native strings, device identifiers or the emulator's raw output.
+              return $"sdk_selected_software_family={selected};actual_gl_software_adapter={adapter};gl_adapter_record_observed={graphicsSignal};invalid_gpu={fatal}";
+            }
+          }
+          '@
+          $result=[RendererProbe]::Run($emu); Write-Host $result
+          if ($result -match 'invalid_gpu=1' -or ($result -notmatch 'sdk_selected_software_family=1' -and $result -notmatch 'actual_gl_software_adapter=1')) {throw 'No positive software renderer evidence; support not proven by this run'}
+          Write-Host 'Only a disposable startup probe, not proof of guest readiness, login or frame-rate improvement.'
