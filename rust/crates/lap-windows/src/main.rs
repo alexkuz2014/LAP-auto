@@ -1306,33 +1306,50 @@ impl LapApp {
         let folder=self.dev.lock().ok().and_then(|v|v.as_ref().map(|log|log.folder().to_owned()));
         support_ui::draw(ui,folder.as_deref(),self.incident,self.detail,&mut self.support_feedback);
     }
+    // A name (and a pinned port) identifies a guest only within its SDK/AVD
+    // directory. Never carry that implicit selection across storage sources.
+    // These controls are editable only while the single runtime is stopped.
+    fn manual_source_changed(&mut self) {
+        self.avd_root = None;
+        self.avd_choices.clear();
+        self.avd_name.clear();
+        self.manual_binding_changed();
+        self.status = "Источник AVD изменён. Найдите или введите имя профиля заново.".into();
+    }
+    fn manual_binding_changed(&mut self) {
+        self.grpc_port = "0".into();
+        self.setup = SetupState::Unknown;
+        self.keyboard = Default::default();
+        self.last_launch_headless = None;
+        self.begin_attempt(); // old diagnostics do not describe the new target
+    }
     fn manual_sdk(&mut self, ui:&mut egui::Ui) {
         let editable=self.runtime.is_none()&&!self.busy;
         ui.add_enabled_ui(editable, |ui| {
             design::muted(ui,"Путь к emulator.exe из Android SDK");
             if ui.add(egui::TextEdit::singleline(&mut self.emulator_path).desired_width(ui.available_width()).hint_text("Путь Android SDK")).changed() {
-                self.avd_choices.clear(); self.avd_root=None; self.setup=SetupState::Unknown;
+                self.manual_source_changed();
             }
             if self.avd_root.is_some() {
                 design::muted(ui,"Выбрана локальная управляемая папка AVD. Поиск выполняется именно в ней.");
                 if design::action(ui,"Стандартная папка AVD",Icon::Close,false,true).clicked() {
-                    self.avd_root=None;self.avd_choices.clear();self.setup=SetupState::Unknown;
+                    self.manual_source_changed();
                 }
             }
             if design::action(ui,"Найти AVD",Icon::Search,false,!self.emulator_path.trim().is_empty()).clicked() { self.discover_avds(); }
             design::muted(ui,"Имя существующего AVD");
+            let mut profile_changed = false;
             if !self.avd_choices.is_empty() {
                 egui::ComboBox::from_id_salt("portrait-avd-choice").width(ui.available_width())
                     .selected_text(if self.avd_name.is_empty(){"Выберите AVD"}else{self.avd_name.as_str()})
                     .show_ui(ui, |ui| {
                         for name in &self.avd_choices {
-                            if ui.selectable_value(&mut self.avd_name,name.clone(),name.as_str()).changed() { self.setup=SetupState::Unknown; }
+                            profile_changed |= ui.selectable_value(&mut self.avd_name,name.clone(),name.as_str()).changed();
                         }
                     });
             }
-            if ui.add(egui::TextEdit::singleline(&mut self.avd_name).desired_width(ui.available_width()).hint_text("Имя AVD")).changed() {
-                self.setup=SetupState::Unknown;
-            }
+            profile_changed |= ui.add(egui::TextEdit::singleline(&mut self.avd_name).desired_width(ui.available_width()).hint_text("Имя AVD")).changed();
+            if profile_changed { self.manual_binding_changed(); }
             design::muted(ui,"Ожидаемый локальный gRPC-порт · 0 = авто");
             ui.add(egui::TextEdit::singleline(&mut self.grpc_port).desired_width(ui.available_width()));
             ui.hyperlink_to("Документация Android Studio / AVD","https://developer.android.com/studio/run/managing-avds");
@@ -2378,3 +2395,6 @@ mod tests {
         assert_eq!(pixel_at(rect,egui::pos2(-10.0,-20.0),1080,1920),(0,0));
     }
 }
+
+#[cfg(test)]
+mod avd_source_tests;
