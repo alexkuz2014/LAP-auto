@@ -1,0 +1,84 @@
+name: Publish verified 6bb7357 preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-6bb7357']
+    paths: ['.github/workflows/publish-preview-6bb7357.yml']
+permissions: {}
+concurrency:
+  group: lap-release-6bb7357
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-6bb7357'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: '6bb73570bf4627931e4c6ce0b20ead9485787226'
+      SOURCE_RUN: '53244394256'
+      RELEASE_TAG: 'v0.2.0-preview.20270102.6bb7357'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18444825092 lap-auto-rust-windows-x64 36eec7943ea2428190076541025ca14b5283b4dbd678a7dcf18b78aae92b0558 12195699 LAP-auto-Windows-x64-6bb7357.zip
+          fetch_archive 18443852377 lap-auto-rust-linux-x64 b6a9e72be1b2c5bdf0d6c7a1aad4491bc6315e8fa882cb9c87cdde56bfc16635 4103333 LAP-auto-Linux-x64-6bb7357.zip
+          fetch_archive 18443233392 lap-auto-rust-linux-arm64 5e553aa75f1abe5327206d35b6ebff4d1140af0f52839e22fe32fdbd9bc87388 4058823 LAP-auto-Linux-arm64-6bb7357.zip
+          sha256sum LAP-auto-Linux-arm64-6bb7357.zip LAP-auto-Linux-x64-6bb7357.zip LAP-auto-Windows-x64-6bb7357.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          **Windows: исправлен ввод с клавиатуры в управляемом Android.** В новом профиле физическая клавиатура включена при создании. В существующем профиле включается только по вашему согласию; сохраняется исходная конфигурация, данные аккаунта не стираются.
+          
+          **Если тормозит и не печатает:** закройте окно Android обычным способом. Если в старом LAP открыт важный временный план, сначала экспортируйте его. Распакуйте весь Windows ZIP в новую папку. Откройте lap-auto.exe → **Главная → Окно тормозит или не печатает? → Войти с клавиатурой и видеокартой**. Если профиль не нуждается в ремонте, кнопка называется **Открыть с видеокартой**. Для одного только исправления клавиатуры есть основная кнопка **Включить клавиатуру и войти**. Android и SDK переустанавливать не надо; предпочтение видеокарты действует один видимый запуск. Если с ним чёрный экран, вернитесь к «Авто» или попробуйте программную графику в дополнительных настройках.
+          
+          **Проверена кнопка на настоящем управляемом Google Play AVD.** На [Windows Server 2025, Play API 35](https://github.com/alexkuz2014/LAP-auto/actions/runs/53244313970/job/164886614073) обнаружение оставило старый профиль нетронутым; после явного выбора основная кнопка сохранила точную резервную копию его конфигурации и открыла официальное окно того же профиля. Учетные данные не использовались.
+          
+          **Факты, а не обещание FPS.** На [Windows Server 2025, AOSP API 34](https://github.com/alexkuz2014/LAP-auto/actions/runs/53243663725/job/164884525919) после включения hw.keyboard все 9 тестовых букв через скан-коды клавиатуры Windows появились в обычном поиске Android. На [контрольном профиле с выключенной клавиатурой](https://github.com/alexkuz2014/LAP-auto/actions/runs/53243663725/job/164884526160) этого не произошло. Это не проверка пароля или входа Google. Неактивное окно LAP во время видимого входа теперь перерисовывается реже. Переключатель графики — запрос, не доказательство ускорения: [на сервере без дискретной видеокарты оба режима выбрали SwiftShader](https://github.com/alexkuz2014/LAP-auto/actions/runs/53243700938). Результат на личном ПК зависит от драйвера и оборудования.
+          
+          Если игра показывает **[1051]**, это отдельное указание игры: проверьте персонажа в официальном мобильном клиенте. Эта версия не меняет механизм авторизации или защиты игры. Пароли, коды и снимки входа не передавайте LAP, Telegram или разработчику.
+          
+          [Исходный коммит](https://github.com/alexkuz2014/LAP-auto/commit/6bb73570bf4627931e4c6ce0b20ead9485787226) · [Нативная сборка Windows x64, Linux x64 и Linux ARM64](https://github.com/alexkuz2014/LAP-auto/actions/runs/53244394256). Контрольные суммы целых архивов в SHA256SUMS. На Linux, если нужно: chmod u+x lap-auto-linux lap-multi-check.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux 6bb7357" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-6bb7357.zip LAP-auto-Linux-x64-6bb7357.zip LAP-auto-Linux-arm64-6bb7357.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-6bb7357.zip","LAP-auto-Linux-x64-6bb7357.zip","LAP-auto-Windows-x64-6bb7357.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-6bb7357.zip" and .size == 12195699) and any(.assets[]; .name == "LAP-auto-Linux-x64-6bb7357.zip" and .size == 4103333) and any(.assets[]; .name == "LAP-auto-Linux-arm64-6bb7357.zip" and .size == 4058823)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-6bb7357.zip LAP-auto-Linux-x64-6bb7357.zip LAP-auto-Linux-arm64-6bb7357.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
