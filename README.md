@@ -4,15 +4,15 @@
 
 ## Готовые загрузки
 
-**[Скачать для Windows x64 (ZIP)](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Windows-x64-f0e2a49.zip)** · [Linux x64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Linux-x64-f0e2a49.zip) · [Linux ARM64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Linux-arm64-f0e2a49.zip)
+**[Скачать для Windows x64 (ZIP)](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.6bb7357/LAP-auto-Windows-x64-6bb7357.zip)** · [Linux x64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.6bb7357/LAP-auto-Linux-x64-6bb7357.zip) · [Linux ARM64](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.6bb7357/LAP-auto-Linux-arm64-6bb7357.zip)
 
-[Релиз Preview · f0e2a49](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270102.f0e2a49) содержит контрольные суммы целых архивов и инструкции. Опубликованы без пересборки проверенные ZIP из [нативной сборки 53220258713](https://github.com/alexkuz2014/LAP-auto/actions/runs/53220258713), [исходный коммит f0e2a49](https://github.com/alexkuz2014/LAP-auto/commit/f0e2a4946e0769661be39e758417e1c122d997e8). [Предыдущие версии](https://github.com/alexkuz2014/LAP-auto/releases) сохранены.
+[Релиз Preview · 6bb7357](https://github.com/alexkuz2014/LAP-auto/releases/tag/v0.2.0-preview.20270102.6bb7357) содержит контрольные суммы целых архивов и инструкции. Опубликованы без пересборки проверенные ZIP из [нативной сборки 53244394256](https://github.com/alexkuz2014/LAP-auto/actions/runs/53244394256), [исходный коммит 6bb7357](https://github.com/alexkuz2014/LAP-auto/commit/6bb73570bf4627931e4c6ce0b20ead9485787226). [Предыдущие версии](https://github.com/alexkuz2014/LAP-auto/releases) сохранены.
 
 В сборке b2d99eb исправлен состав SDK. В текущих исходниках также исправлен ранний выход официального Windows launcher при загрузке графики: LAP передаёт Windows другой вид пути **к тому же проверенному EXE**. На [реальном Windows Server 2022](https://github.com/alexkuz2014/LAP-auto/actions/runs/53219374850/job/164806116316) нажатие **Войти в Google** открыло окно и с AOSP, и с официальным образом Google Play API 35. Проверялись видимость и принадлежность окна, а не вход в аккаунт или игра. На отдельной проверке фонового Windows-сеанса приватный канал не подтвердил готовность; открытое окно не означает, что фоновое управление уже доступно. На машине пользователя причина прежнего кода 1 остаётся неподтверждённой.
 
 ## Быстрый старт на Windows
 
-1. Распакуйте **весь [Windows x64 ZIP](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Windows-x64-f0e2a49.zip)** в отдельную папку, запустите `lap-auto.exe`. Папка `ocr` должна остаться рядом.
+1. Распакуйте **весь [Windows x64 ZIP](https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.6bb7357/LAP-auto-Windows-x64-6bb7357.zip)** в отдельную папку, запустите `lap-auto.exe`. Папка `ocr` должна остаться рядом.
 2. На **Главной** следуйте одной основной кнопке: настройка → подготовка недостающих официальных компонентов после согласия с лицензией → вход Google в официальном окне → запуск в фоне. Существующий AVD и данные не удаляйте. Если не хватает только Platform-Tools, установщик восстанавливает этот пакет отдельно ([как именно](docs/windows-sdk-repair.md)).
 3. Когда Android готов к управлению, нажмите **Открыть игровой экран**. Программа сначала остановит удалённый доступ, если он включён. Telegram необязателен: ссылка **Подключить Telegram** откроет его настройку. План доступен отдельно; [ручной перенос профиля](docs/PLAN-TRANSFER.md) защищает ваши временные задачи.
 
@@ -53,6 +53,8 @@ Telegram Bot API: ручные команды состояния, экрана, 
 Открытое окно входа можно закрыть обычным способом, не удаляя Android. В новой версии на **Главной → Окно тормозит или не печатает?** нажмите **Войти с клавиатурой и видеокартой**, если кнопка предлагается. Она запрашивает видеокарту для этого запуска и с вашего согласия включает аппаратную клавиатуру в том же управляемом профиле. Если клавиатура уже включена или профиль внешний, кнопка называется **Открыть с видеокартой** и не меняет профиль. Если нужна только клавиатура, используйте основную кнопку **Включить клавиатуру и войти**. Во время ввода LAP не читает клавиши, пароль, коды или содержимое окна Google.
 
 Видеокарта выбирается драйвером, не LAP. Ни выбранный режим, ни появление окна не подтверждают отзывчивость на конкретном ПК или вход в аккаунт. [Режимы графики, совместимость и сохранность профиля](docs/windows-input-and-graphics.md).
+
+[На Windows проверены](https://github.com/alexkuz2014/LAP-auto/actions/runs/53244313970/job/164886614073) реальная кнопка входа, сохранение исходной конфигурации и открытие того же Google Play AVD; [в AOSP подтверждён ввод девяти тестовых букв](https://github.com/alexkuz2014/LAP-auto/actions/runs/53243663725/job/164884525919). [Уведомление игры о мобильном персонаже (1051)](docs/windows-input-and-graphics.md#игра-открылась-но-показывает-1051) к вводу и графике не относится.
 
 ### Если Android закрылся раньше времени
 
