@@ -95,7 +95,7 @@ jobs:
               int exitBeforeHarness=-1; try { for(int i=0;i<190;i++){ Thread.Sleep(500); if(p.HasExited){exitBeforeHarness=p.ExitCode;break;} if(Volatile.Read(ref booted)==1 || Volatile.Read(ref fatal)==1)break; } }
               finally { if(!p.HasExited) { p.Kill(true); if(!p.WaitForExit(15000)) throw new Exception("Disposable probe timed out"); } }
               // Never print native strings, device identifiers or the emulator's raw output.
-              return $"mode={mode};actual_gl_software_adapter={adapter};gl_adapter_hardware_vendor_marker={hardware};gl_adapter_record_observed={graphicsSignal};graphics_warning={gfxWarning};sdk_boot_complete_marker={booted};invalid_gpu={fatal};exit_before_probe_cleanup={exitBeforeHarness}";
+              return $"mode={mode};sdk_selected_software_family={selected};actual_gl_software_adapter={adapter};gl_adapter_hardware_vendor_marker={hardware};gl_adapter_record_observed={graphicsSignal};graphics_warning={gfxWarning};sdk_boot_complete_marker={booted};invalid_gpu={fatal};exit_before_probe_cleanup={exitBeforeHarness}";
             }
           }
           '@
