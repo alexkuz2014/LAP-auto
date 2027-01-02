@@ -1,0 +1,87 @@
+name: Publish verified 9690102 preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-9690102']
+    paths: ['.github/workflows/publish-preview-9690102.yml']
+permissions: {}
+concurrency:
+  group: lap-release-9690102
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-9690102'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: '9690102cdc3e2f173b219bf6f1324c4152c6a904'
+      SOURCE_RUN: '53291058475'
+      RELEASE_TAG: 'v0.2.0-preview.20270102.9690102'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18463745204 lap-auto-rust-windows-x64 87af1fe9cb348d2458339256adc754f67f204733cbeb7217ffa8167794530a4a 12253776 LAP-auto-Windows-x64-9690102.zip
+          fetch_archive 18461914442 lap-auto-rust-linux-x64 e2c1d3fe5fb40985a69594c6a75d7f6950a575d904a54957dbb8ee6ab44bdb7a 4144211 LAP-auto-Linux-x64-9690102.zip
+          fetch_archive 18461999160 lap-auto-rust-linux-arm64 c3123f77d4b55fdb791f8adaeb133e2961610e6316190fb99a7be8310292b47c 4103705 LAP-auto-Linux-arm64-9690102.zip
+          sha256sum LAP-auto-Linux-arm64-9690102.zip LAP-auto-Linux-x64-9690102.zip LAP-auto-Windows-x64-9690102.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          **Локальный разбор с главной.** Откройте «Главная → Разобрать игровой экран», выберите язык и нажмите «Открыть и разобрать PNG». Один файл обрабатывается локально, без Android и Telegram. Подойдёт игровой PNG, который вы сами сохранили из Google Play Games на ПК. Это не подключение к игре по API и не прямой захват чужого окна. Если уже открыт разрешённый скрытый профиль LAP, можно разово прочитать его текущий кадр. Видимый вход или запущенный Telegram при открытии этой страницы не прерываются. При смене профиля ранее запрошенная подсказка отбрасывается. На [нативном Windows](https://github.com/alexkuz2014/LAP-auto/actions/runs/53290758001/job/165034412737) проверены отмена и повторное открытие системного диалога, выбор реального PNG и распознавание комплектным OCR.
+          
+          **Клиника и штурмы.** Распознаётся узкий экран клиники с 17 звёздами и кнопкой «Забрать» (это доступное предложение, не выданный приз). В режиме «Экспедиции и рейды» различаются русская карточка главаря воров, архивное письмо о групповом бое и ожидание следующей волны. Письмо не объявляется исходом текущего одиночного похода. В Linux доступны локальное сравнение двух PNG командой `lap-auto-linux --compare-expedition BEFORE.png AFTER.png ru` и прежний `--compare-tutorial`. В приватном чате разрешённого владельца: `/inspectgame ru expedition` или `/inspectgame ru tutorial`. Скриншоты, имена и произвольный OCR в Telegram не отправляются. Реальные тесты [клиники](https://github.com/alexkuz2014/LAP-auto/actions/runs/53290659317/job/165034102443) и [штурмов](https://github.com/alexkuz2014/LAP-auto/actions/runs/53290812125/job/165034590880).
+          
+          **Профили.** При смене SDK или исчезновении ранее выбранного AVD LAP не подставляет другой аккаунт без явного выбора. Текущий SDK/AVD не удаляется. Эксперимент фонового холодного перезапуска на Windows не включён, новые средства экранной инспекции ничего не нажимают. Вход в аккаунт и скорость на пользовательском ноутбуке не проверялись.
+          
+          **Обновление.** Сохраните важный временный план, закройте Android обычным способом и распакуйте весь ZIP в отдельную папку. Для просмотра обычного локального PNG переустанавливать SDK не надо. Linux: если архиватор не сохранил атрибуты, `chmod u+x lap-auto-linux lap-multi-check`. Целостность скачанных ZIP можно сверить с SHA256SUMS. [Исходники](https://github.com/alexkuz2014/LAP-auto/commit/9690102cdc3e2f173b219bf6f1324c4152c6a904) · [Нативная сборка](https://github.com/alexkuz2014/LAP-auto/actions/runs/53291058475) · [Windows и Linux CI](https://github.com/alexkuz2014/LAP-auto/actions/runs/53290779232).
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux 9690102" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-9690102.zip LAP-auto-Linux-x64-9690102.zip LAP-auto-Linux-arm64-9690102.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-9690102.zip","LAP-auto-Linux-x64-9690102.zip","LAP-auto-Windows-x64-9690102.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-9690102.zip" and .size == 12253776) and any(.assets[]; .name == "LAP-auto-Linux-x64-9690102.zip" and .size == 4144211) and any(.assets[]; .name == "LAP-auto-Linux-arm64-9690102.zip" and .size == 4103705)' >/dev/null
+          rid=$(gh api "repos/$REPO/releases?per_page=100" | jq -er --arg tag "$RELEASE_TAG" 'map(select(.tag_name == $tag and .draft == true and .prerelease == true)) | if length == 1 then .[0].id else error("unverified draft") end')
+          [[ "$rid" =~ ^[0-9]+$ ]]
+          for attempt in 1 2 3; do
+            if gh api -X PATCH "repos/$REPO/releases/$rid" -F draft=false -F prerelease=true | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null; then break; fi
+            if gh api "repos/$REPO/releases/$rid" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null; then break; fi
+            sleep 3
+          done
+          gh api "repos/$REPO/releases/$rid" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-9690102.zip LAP-auto-Linux-x64-9690102.zip LAP-auto-Linux-arm64-9690102.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
