@@ -1,0 +1,127 @@
+name: Windows visible Android keyboard proof
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/windows-visible-input-jan02']
+    paths: ['.github/workflows/windows-visible-input.yml', 'qa/windows-input/**']
+permissions: { contents: read }
+jobs:
+  measured:
+    name: Visible AOSP input (${{ matrix.keyboard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        keyboard: [as-provisioned, forced-on-positive]
+
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      LAP_DISPOSABLE_BOOT_CI: '1'
+      LAP_QA_KEYBOARD: ${{ matrix.keyboard }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 1e61dcb11381f8bb3ec90554bb94ae9d9d980378
+          path: stable
+          persist-credentials: false
+      - name: Verify native toolchain and official x86_64 AOSP-only image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+          # Only runner's previously accepted licences. Do not assent to new terms.
+          $image='system-images;android-34;default;x86_64'
+          '' | & $manager "--sdk_root=$sdk" --install emulator platform-tools $image
+          if ($LASTEXITCODE -ne 0) { throw 'SDK installation did not complete' }
+          if (!(Test-Path -LiteralPath (Join-Path $sdk 'system-images/android-34/default/x86_64/system.img'))) { throw 'Official AOSP image missing' }
+          # Hosted SDK lives behind a reparse ancestor; LAP deliberately will not execute it.
+          # Make a fresh ordinary per-user test SDK from only the required official packages.
+          $oldSdk=$sdk
+          $sdk=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('lap-ordinary-sdk-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdk | Out-Null
+          $p=Get-Item -LiteralPath $sdk
+          while ($p) {if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Cannot form ordinary local SDK root'}; $p=$p.Parent}
+          foreach ($item in @('emulator','platform-tools','cmdline-tools/latest','system-images/android-34/default/x86_64')) {
+            $to=Join-Path $sdk $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $oldSdk $item) -Destination $to -Recurse
+          }
+          $env:ANDROID_HOME=$sdk;$env:ANDROID_SDK_ROOT=$sdk
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          "LAP_SDK_SOURCE=$oldSdk" >> $env:GITHUB_ENV
+          Write-Host 'Using ordinary local copies of official SDK packages. Production provenance rules remain in force.'
+          $lines=@(& (Join-Path $sdk 'emulator/emulator-check.exe') accel 2>$null)
+          if ($LASTEXITCODE -ne 0 -or ($lines -join "`n") -notmatch '(?ms)^accel:\s*\n0\s*\n.+?\naccel\s*$') { throw 'Official helper did not confirm acceleration; no real boot attempted.' }
+          $root=Join-Path $env:RUNNER_TEMP ('lap-aosp-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root,(Join-Path $root 'avd'),(Join-Path $root 'user') | Out-Null
+          $env:ANDROID_AVD_HOME=Join-Path $root 'avd'
+          $env:ANDROID_USER_HOME=Join-Path $root 'user'
+          "ANDROID_AVD_HOME=$env:ANDROID_AVD_HOME" >> $env:GITHUB_ENV
+          "ANDROID_USER_HOME=$env:ANDROID_USER_HOME" >> $env:GITHUB_ENV
+          'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Auto --package $image --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.avd')
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.ini'))) {throw 'Disposable AOSP AVD not registered'}
+          $config=Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.avd/config.ini'
+          $spec=Get-Content -Raw -LiteralPath $config
+          $keys=@([regex]::Matches($spec,'(?im)^[ \t]*hw\.keyboard[ \t]*=[ \t]*(yes|no|true|false)[ \t]*\r?$') | ForEach-Object {$_.Groups[1].Value.ToLowerInvariant()})
+          $kb=if ($keys.Count -eq 0) {'unspecified'} elseif ($keys.Count -eq 1) {$keys[0]} else {throw 'Ambiguous initial keyboard state'}
+          Write-Host "Stock AVD hardware keyboard: $kb. Disposable guest only."
+          foreach($key in @('hw.gpu.enabled','hw.gpu.mode','hw.lcd.width','hw.lcd.height','hw.ramSize','hw.cpu.ncore')) {
+            $line=[regex]::Match($spec,'(?im)^[ \t]*'+[regex]::Escape($key)+'[ \t]*=[ \t]*([A-Za-z0-9_]{1,24})[ \t]*\r?$')
+            if($line.Success){Write-Host ("Stock "+$key+"="+$line.Groups[1].Value)} else {Write-Host ("Stock "+$key+"=unspecified")}
+          }
+          if ($env:LAP_QA_KEYBOARD -eq 'forced-on-positive') {
+            # Change ONE field only in this throwaway CI case before its first ever boot.
+            $next=[regex]::Replace($spec,'(?im)^[ \t]*hw\.keyboard[ \t]*=.*?\r?$', 'hw.keyboard=yes')
+            if ($next -ceq $spec -and $keys.Count -eq 0) {$next=$spec.TrimEnd()+[Environment]::NewLine+'hw.keyboard=yes'+[Environment]::NewLine}
+            [IO.File]::WriteAllText($config,$next,[Text.UTF8Encoding]::new($false))
+          }
+          $names=@(& (Join-Path $sdk 'emulator/emulator.exe') -list-avds)
+          if ($LASTEXITCODE -ne 0 -or $names -notcontains 'LAP_Auto') {throw 'Official launcher cannot list disposable AVD'}
+          Write-Host 'Official SDK, platform-tools package, disposable AOSP-only AVD and acceleration verified; guest boot not yet verified.'
+      - name: Fetch and verify previously shipped OCR for independent readback
+        shell: pwsh
+        run: |
+          $uri='https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.f0e2a49/LAP-auto-Windows-x64-f0e2a49.zip'
+          $zip=Join-Path $env:RUNNER_TEMP 'fixed-ocr.zip'
+          Invoke-WebRequest $uri -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine '04b50963c05ed80559a1e38fc1d2ed12434bf2a70e8589304d7ad56006f51860') {throw 'Pinned release digest mismatch'}
+          $out=Join-Path $env:RUNNER_TEMP 'fixed-ocr'; Expand-Archive $zip -DestinationPath $out
+          $ocr=@(Get-ChildItem $out -Filter tesseract.exe -File -Recurse)
+          if ($ocr.Count -ne 1 -or !(Test-Path (Join-Path $ocr[0].Directory.FullName 'tessdata/eng.traineddata'))) {throw 'Verified OCR missing'}
+          "LAP_TEST_OCR=$($ocr[0].FullName)" >> $env:GITHUB_ENV
+      - name: Compile real Windows GUI with opt-in test only
+        id: compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src='stable/rust/crates/lap-windows/src'
+          Copy-Item -LiteralPath 'qa/windows-input/native_app_probe.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
+          Add-Content -Encoding utf8 -LiteralPath (Join-Path $src 'main.rs') -Value "`n#[cfg(all(test,windows))] mod lap_hosted_probe;"
+          cd stable/rust
+          rustup toolchain install 1.101.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) {throw 'Rust install failed'}
+          cargo +1.101.0 test --locked -p lap-windows --bin lap-auto --no-run
+          exit $LASTEXITCODE
+      - name: Actual visible Android, native scan-code input and independent OCR
+        shell: pwsh
+        working-directory: stable/rust
+        env: { LAP_SMOKE_MODE: visible }
+        run: cargo +1.101.0 test --locked -p lap-windows --bin lap-auto lap_hosted_probe::windows_hosted_real_app_launch -- --ignored --exact --nocapture
+      - name: Check that the isolated SDK has no remaining test guest processes
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $prefix=[IO.Path]::GetFullPath((Join-Path $env:ANDROID_HOME 'emulator'))+'\'
+          $end=(Get-Date).AddSeconds(30)
+          do {
+            $remaining=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.Name -in @('emulator.exe','qemu-system-x86_64.exe','qemu-system-x86_64-headless.exe') -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) })
+            if (!$remaining.Count) { Write-Host 'No test SDK guest processes remain after the app exited.'; exit 0 }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $end)
+          throw 'Owned guest cleanup not confirmed.'
