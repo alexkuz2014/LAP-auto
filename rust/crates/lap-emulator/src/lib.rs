@@ -71,6 +71,24 @@ pub struct EmulatorConfig {
     pub headless: bool,
 }
 
+/// Command-line rendering preference for the official, visible Android window.
+/// These are requests to the emulator, not measurements of the active GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisibleGraphics {
+    /// Let the SDK evaluate this host, AVD and driver. No forced hardware.
+    #[default]
+    Auto,
+    /// Ask for the host graphics driver. Not an RTX/adapter selector.
+    Host,
+    /// Ask the SDK to select a compatible software rendering backend.
+    Software,
+}
+impl VisibleGraphics {
+    fn argument(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Host => "host", Self::Software => "software" }
+    }
+}
+
 /// Bounded guest resource request for an explicitly selected owned AVD.
 /// These are official launch overrides, not a host reservation or guarantee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +123,7 @@ pub enum VisibleProcessStatus {
 /// One owned emulator invocation. No global process matching or adoption.
 pub struct ManagedEmulator {
     config: EmulatorConfig,
+    visible_graphics: Option<VisibleGraphics>,
     resources: Option<EmulatorResources>,
     registry_identity: Option<RegistryIdentity>,
     owned: Mutex<Option<Owned>>,
@@ -818,7 +837,22 @@ impl ManagedEmulator {
             return Err(err("An existing SDK emulator path and valid AVD name are required."));
         }
         // Construction does not inspect the host or execute the emulator.
-        Ok(Self { config, resources: None, registry_identity: None, owned: Mutex::new(None), last_startup: Mutex::new(None) })
+        Ok(Self { config, visible_graphics: None, resources: None, registry_identity: None, owned: Mutex::new(None), last_startup: Mutex::new(None) })
+    }
+    /// Override graphics for a single local sign-in launch only. No I/O,
+    /// AVD rewrite, restart, snapshot change or automatic fallback/retry.
+    pub fn with_visible_graphics(mut self, graphics: VisibleGraphics) -> Self {
+        self.visible_graphics = Some(graphics);
+        self
+    }
+    fn launch_command(&self, executable: &Path, discovery: &Path, avd_root: Option<&Path>) -> Command {
+        let mut command = emulator_command(&self.config, executable, discovery, avd_root);
+        if !self.config.headless && self.registry_identity.is_none() {
+            if let Some(graphics) = self.visible_graphics {
+                command.args(["-gpu", graphics.argument()]);
+            }
+        }
+        command
     }
     /// Configure fixed, validated per-AVD resource overrides without any I/O.
     pub fn new_with_resources(config:EmulatorConfig,resources:EmulatorResources)->Result<Self,ControlError>{
@@ -917,7 +951,7 @@ impl ManagedEmulator {
         }
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
-        let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
+        let mut command = self.launch_command(&executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
         // A visible single-instance sign-in is deliberately local-only. It
@@ -1313,6 +1347,27 @@ mod tests {
         assert!(service.stop().is_ok());
         let mut c = config(); c.avd_name = "-grpc".into();
         assert!(ManagedEmulator::new(c).is_err());
+    }
+
+    #[test]
+    fn graphics_override_is_bounded_and_only_for_visible_single_guest() {
+        let args = |service: &ManagedEmulator| {
+            service.launch_command(Path::new("emulator"), Path::new("private"), None)
+                .get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let mut visible = config();
+        visible.headless = false;
+        let baseline = args(&ManagedEmulator::new(visible.clone()).unwrap());
+        assert_eq!(baseline, ["-avd","Pixel_8","-grpc-use-token","-grpc-use-jwt"]);
+        assert_eq!(VisibleGraphics::default(), VisibleGraphics::Auto);
+        for (graphics, expected) in [(VisibleGraphics::Auto,"auto"), (VisibleGraphics::Host,"host"), (VisibleGraphics::Software,"software")] {
+            let service = ManagedEmulator::new(visible.clone()).unwrap().with_visible_graphics(graphics);
+            let mut selected = baseline.clone();
+            selected.extend(["-gpu".to_owned(), expected.to_owned()]);
+            assert_eq!(args(&service), selected);
+            let hidden = ManagedEmulator::new(config()).unwrap().with_visible_graphics(graphics);
+            assert!(!args(&hidden).iter().any(|a| a == "-gpu"));
+        }
     }
 
     #[test]

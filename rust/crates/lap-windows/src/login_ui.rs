@@ -1,0 +1,158 @@
+//! Settings for the next visible Android window. This module never receives
+//! guest input or handles a device, process, clipboard, or Google credential.
+use super::{design, egui, DevClass, Icon, VisibleGraphics};
+
+fn graphics_label(mode: VisibleGraphics) -> &'static str {
+    match mode {
+        VisibleGraphics::Auto => "Авто (рекомендуется)",
+        VisibleGraphics::Host => "Видеокарта компьютера",
+        VisibleGraphics::Software => "Программная графика",
+    }
+}
+
+pub(super) fn requested_class(mode: VisibleGraphics) -> DevClass {
+    match mode {
+        VisibleGraphics::Auto => DevClass::AutoGraphics,
+        VisibleGraphics::Host => DevClass::HostGraphics,
+        VisibleGraphics::Software => DevClass::SoftwareGraphics,
+    }
+}
+
+pub(super) fn graphics_settings(ui: &mut egui::Ui, next: &mut VisibleGraphics) {
+    design::card(ui, |ui| {
+        design::title(ui, Icon::Device, "Графика окна Android");
+        egui::ComboBox::from_id_salt("visible-android-graphics")
+            .selected_text(graphics_label(*next))
+            .show_ui(ui, |ui| {
+                for mode in [VisibleGraphics::Auto, VisibleGraphics::Host, VisibleGraphics::Software] {
+                    ui.selectable_value(next, mode, graphics_label(mode));
+                }
+            });
+        design::muted(ui, match next {
+            VisibleGraphics::Auto => "Эмулятор сам выберет режим. Если окно тормозит, попробуйте видеокарту.",
+            VisibleGraphics::Host => "Эмулятор запросит видеокарту. Если окно станет чёрным, попробуйте программную графику.",
+            VisibleGraphics::Software => "Для проблем с видеодрайвером. Этот режим может работать медленнее.",
+        });
+        design::muted(ui, "Только для следующего открытия окна. Текущий вход не прервётся. После перезапуска LAP снова выберет «Авто».");
+    });
+}
+
+const INPUT_TIP: &str = "В Play Маркете нажмите «Войти». Щёлкните в поле ввода внутри окна Android и печатайте там, не в LAP.";
+const IME_TIP: &str = "Попробуйте клавиши на экране Android. Если их нет: в настройках Android откройте «Система → Клавиатура → Физическая клавиатура» и включите экранную клавиатуру, если такой пункт есть.";
+pub(super) fn input_help(ui: &mut egui::Ui) {
+    design::muted(ui, INPUT_TIP);
+}
+
+use super::{LapApp, Privacy, ProvisionedRuntime, SetupState, Work, BotState, IDLE};
+use lap_provision::{enable_managed_keyboard, managed_keyboard_state, ManagedKeyboardState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyboardWork { Inspect, Enable }
+
+#[derive(Default)]
+pub(super) struct KeyboardUi {
+    needs_enable: Option<ProvisionedRuntime>,
+    pending_enable: Option<(u64, ProvisionedRuntime, VisibleGraphics)>,
+}
+
+pub(super) fn keyboard_work(privacy: &Privacy, epoch: u64, stopped: bool, target: &ProvisionedRuntime, op: KeyboardWork) -> ManagedKeyboardState {
+    use ManagedKeyboardState::*;
+    let Ok(_guard) = privacy.gate.lock() else { return Unavailable };
+    if !stopped || privacy.mode() != IDLE || privacy.epoch() != epoch { return Unavailable; }
+    match (managed_keyboard_state(target), op) {
+        (NeedsEnable, KeyboardWork::Enable) => {
+            if enable_managed_keyboard(target).is_ok() { managed_keyboard_state(target) }
+            else { Unavailable }
+        }
+        (state, _) => state,
+    }
+}
+
+impl LapApp {
+    fn is_selected_keyboard_target(&self, target: &ProvisionedRuntime) -> bool {
+        self.setup == SetupState::Ready && self.avd_root.is_some()
+            && self.avd_root == target.avd_root
+            && self.avd_name == target.avd_name
+            && std::path::Path::new(self.emulator_path.trim()) == target.emulator_path
+    }
+    pub(super) fn receive_keyboard(&mut self, epoch: u64, target: ProvisionedRuntime, op: KeyboardWork, state: ManagedKeyboardState) {
+        let requested = self.keyboard.pending_enable.as_ref()
+            .filter(|(e, t, _)| *e == epoch && *t == target)
+            .map(|(_, _, mode)| *mode);
+        if op == KeyboardWork::Enable {
+            if requested.is_none() { return; }
+            self.keyboard.pending_enable = None;
+            self.busy = false;
+        }
+        if self.privacy.mode() != IDLE || self.privacy.epoch() != epoch || !self.is_selected_keyboard_target(&target) { return; }
+        self.keyboard.needs_enable = (state == ManagedKeyboardState::NeedsEnable).then_some(target);
+        if let (KeyboardWork::Enable, Some(mode)) = (op, requested) {
+            if state == ManagedKeyboardState::Enabled && self.can_start_login() {
+                self.open_login_once(mode);
+            } else if state != ManagedKeyboardState::Enabled {
+                self.status = "Не удалось подтвердить, что клавиатура включена. Окно входа не запущено.".into();
+            }
+        }
+    }
+
+    fn can_start_login(&self) -> bool {
+        !self.busy && !self.stop_requested && !self.background.exiting && self.runtime.is_none()
+            && self.privacy.mode() == IDLE && self.bot_state == BotState::Stopped && !self.multi.blocks_single()
+            && self.launch_settings(false).is_some()
+    }
+    fn repair_target(&self) -> Option<ProvisionedRuntime> {
+        self.keyboard.needs_enable.as_ref().filter(|t| self.is_selected_keyboard_target(t)).cloned()
+    }
+    // A one-shot option is captured with this launch only. It never rewrites an AVD
+    // renderer, changes the ordinary preference, or stops an active login.
+    fn open_login_once(&mut self, mode: VisibleGraphics) {
+        if !self.can_start_login() { return; }
+        let Some(mut settings) = self.launch_settings(false) else { return; };
+        settings.visible_graphics = mode;
+        self.last_launch_headless = Some(false);
+        self.transition(super::Pending::Configure(settings));
+    }
+    fn enable_and_open(&mut self, target: ProvisionedRuntime, mode: VisibleGraphics) {
+        if !self.can_start_login() || !self.is_selected_keyboard_target(&target) { return; }
+        let epoch = self.privacy.epoch();
+        self.busy = true;
+        self.keyboard.pending_enable = Some((epoch, target.clone(), mode));
+        if !self.post(Work::Keyboard(epoch, target, KeyboardWork::Enable)) {
+            self.keyboard.pending_enable = None;
+        }
+    }
+    /// Returns true if this replaces the ordinary primary sign-in button.
+    pub(super) fn keyboard_repair_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(target) = self.repair_target() else { return false; };
+        if !self.can_start_login() { return false; }
+        design::muted(ui, "В профиле LAP выключена клавиатура ПК. Кнопка включит её для этого профиля и откроет тот же Android.");
+        if design::action(ui,"Включить клавиатуру и войти",Icon::Play,true,true).clicked() {
+            self.enable_and_open(target,self.next_visible_graphics);
+        }
+        if ui.link("Открыть без изменений").clicked() { self.open_login_once(self.next_visible_graphics); }
+        true
+    }
+    pub(super) fn login_trouble(&mut self, ui: &mut egui::Ui, active: bool) {
+        ui.collapsing("Окно тормозит или не печатает?", |ui| {
+            if active {
+                design::muted(ui, IME_TIP);
+                design::muted(ui, "Если всё окно реагирует с задержкой, закройте только Android обычным способом. Здесь можно будет открыть его с видеокартой.");
+                return;
+            }
+            if !self.can_start_login() { return; }
+            let target = self.repair_target();
+            let label = if target.is_some() {
+                design::muted(ui, "Включит клавиатуру ПК в этом профиле и запросит видеокарту для одного запуска окна. Скорость зависит от драйвера.");
+                "Войти с клавиатурой и видеокартой"
+            } else {
+                design::muted(ui, "На один запуск попросим эмулятор использовать видеокарту вместо автоматического выбора. Настройки профиля не изменятся.");
+                "Открыть с видеокартой"
+            };
+            if design::action(ui,label,Icon::Play,false,true).clicked() {
+                if let Some(target)=target {self.enable_and_open(target,VisibleGraphics::Host);}
+                else {self.open_login_once(VisibleGraphics::Host);}
+            }
+            design::muted(ui, "Если на видеокарте окно чёрное, выберите «Программная графика»: Настройки → Дополнительные инструменты.");
+        });
+    }
+}

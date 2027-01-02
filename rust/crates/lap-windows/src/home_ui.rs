@@ -82,12 +82,13 @@ impl LapApp {
                 Step::SignIn=>{
                     ui.heading("Android подготовлен");
                     design::muted(ui,"Кнопка откроет окно Android. В нём откройте Play Маркет и нажмите «Войти». LAP не получает ваш пароль.");
-                    if design::action(ui,"Войти в Google",Icon::Play,true,normal&&self.launch_settings(false).is_some()).clicked(){self.request_launch(false);}
+                    if !self.keyboard_repair_ui(ui) && design::action(ui,"Войти в Google",Icon::Play,true,normal&&self.launch_settings(false).is_some()).clicked(){self.request_launch(false);}
                     if ui.link("Уже вошли? Запустить в фоне").clicked()&&normal&&self.launch_settings(true).is_some(){self.request_launch(true);}
                 }
                 Step::CloseLogin=>{
                     ui.heading("Войдите в официальном окне");
-                    design::muted(ui,"1. В Android: Play Маркет → Войти. Если уже вошли, откройте игру.\n2. Закончив, закройте только окно Android.\n3. Вернитесь сюда для запуска в фоне.");
+                    login_ui::input_help(ui);
+                    design::muted(ui,"После входа закройте только окно Android и вернитесь сюда.");
                     if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                     ui.horizontal_wrapped(|ui|{
                         if ui.link("Проверить состояние Android").clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
@@ -98,14 +99,14 @@ impl LapApp {
                     ui.heading("Окно Android закрылось");
                     design::muted(ui,"Если вы сами завершили вход, запустите Android в фоне. Если окно исчезло само — повторите вход. Вход не проверен приложением.");
                     if design::action(ui,"Запустить в фоне",Icon::Play,true,normal&&self.launch_settings(true).is_some()).clicked(){self.request_launch(true);}
-                    if ui.link("Повторить вход в Google").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
+                    if !self.keyboard_repair_ui(ui) && ui.link("Повторить вход в Google").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
                 }
                 Step::Retry=>{
                     let headless=self.incident!=Incident::VisibleSessionEnded && self.last_launch_headless.unwrap_or(false);
                     ui.heading(if self.incident==Incident::VisibleSessionEnded{"Окно Android закрылось"}else if self.incident==Incident::NoIncident{"Android остановлен"}else{"Не удалось запустить Android"});
                     if self.incident==Incident::NoIncident { design::muted(ui,"Можно снова открыть существующий Android."); }
                     else { ui.label(egui::RichText::new(&self.status).color(design::WARN).size(12.5)); }
-                    if design::action(ui,if headless{"Запустить Android снова"}else{"Повторить вход в Google"},Icon::Refresh,true,normal&&self.launch_settings(headless).is_some()).clicked(){self.request_launch(headless);}
+                    if (headless || !self.keyboard_repair_ui(ui)) && design::action(ui,if headless{"Запустить Android снова"}else{"Повторить вход в Google"},Icon::Refresh,true,normal&&self.launch_settings(headless).is_some()).clicked(){self.request_launch(headless);}
                     if headless && ui.link("Открыть видимый Android для входа").clicked()&&normal&&self.launch_settings(false).is_some(){self.request_launch(false);}
                 }
                 Step::Busy=>{
@@ -142,6 +143,9 @@ impl LapApp {
                     design::muted(ui,"Управляйте отдельными сеансами и их доступом в списке устройств.");
                     if design::action(ui,"Открыть список аккаунтов",Icon::Device,true,true).clicked(){self.multi_view=true;self.switch_tab(Tab::Device);}
                 }
+            }
+            if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Retry) {
+                self.login_trouble(ui,step==Step::CloseLogin);
             }
             // Reasons remain on the same screen as the next safe action. The
             // summary uses a closed diagnostic schema and contains no raw logs.

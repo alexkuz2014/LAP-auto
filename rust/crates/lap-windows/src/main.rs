@@ -5,6 +5,7 @@
 mod design;
 mod field_ui;
 mod home_ui;
+mod login_ui;
 mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
@@ -25,7 +26,7 @@ use link_ui::LinkUi;
 use multi_ui::MultiUi;
 use eframe::egui;
 use lap_core::{discover_user_id, parse_allowlist, run_bot_with_extension, validate_token, BotConfig, BotExtension, ExtensionHub, Control, ControlError, ControlKey, Frame, TelegramReceiverIssue};
-use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleProcessStatus, StartupDiagnostic, StartupOutput};
+use lap_emulator::{list_avds_in, EmulatorConfig, ManagedEmulator, VisibleGraphics, VisibleProcessStatus, StartupDiagnostic, StartupOutput};
 use lap_planner::LocalPlanner;
 use lap_reminders::LocalReminders;
 use lap_local::{LocalAction,LocalSaas,PlannerAction,TrackerAction,Category};
@@ -114,6 +115,7 @@ struct LaunchSettings {
     avd: String,
     grpc_port: u16,
     headless: bool,
+    visible_graphics: VisibleGraphics,
     avd_root: Option<PathBuf>,
 }
 impl LaunchSettings {
@@ -162,6 +164,7 @@ enum Work {
     Reconfigure(u64, LaunchSettings, Arc<AtomicBool>),
     ListAvds(PathBuf, Option<PathBuf>),
     DetectSetup,
+    Keyboard(u64, ProvisionedRuntime, login_ui::KeyboardWork),
     Provision { approved: bool, stop: Arc<AtomicBool> },
     Stop(u64),
     Status,
@@ -195,6 +198,7 @@ enum Event {
     Runtime(u64, Option<RuntimeInfo>, bool, Option<Detail>),
     Avds(PathBuf, Option<PathBuf>, Result<Vec<String>, ControlError>),
     SetupDetected(Result<ProvisionPlan, String>),
+    Keyboard(u64, ProvisionedRuntime, login_ui::KeyboardWork, lap_provision::ManagedKeyboardState),
     ProvisionProgress(ProvisionEvent),
     ProvisionFinished(Result<ProvisionedRuntime, String>),
     LaunchCheckFailed(u64, String, Detail),
@@ -285,6 +289,10 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
 fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration) {
     while let Some(work) = next_worker_command(&rx, runtime.as_ref().is_some_and(|r| !r.settings.headless), visible_interval) {
         match work {
+            Work::Keyboard(epoch, target, op) => {
+                let state = login_ui::keyboard_work(&privacy, epoch, runtime.is_none(), &target, op);
+                let _ = tx.send(Event::Keyboard(epoch, target, op, state));
+            }
             Work::DetectSetup => {
                 report(&dev, DevEvent::SetupDetect, DevClass::Started, None);
                 let result = if runtime.is_none() && privacy.mode() == IDLE {
@@ -344,6 +352,7 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                 runtime = None;
                 match ManagedEmulator::new(settings.config()) {
                     Ok(emulator) => {
+                        let emulator = emulator.with_visible_graphics(settings.visible_graphics);
                         // Detection at startup only lists SDK/AVD files. Probe the official
                         // emulator's accelerator only after an explicit launch request.
                         #[cfg(windows)]
@@ -374,6 +383,10 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                             report(&dev,detail.0,detail.1,detail.2);
                             let _ = tx.send(Event::Runtime(attempt,None,false,Some(detail)));
                             continue;
+                        }
+                        if !settings.headless {
+                            // A requested policy, not a measured GPU, frame rate or keyboard event.
+                            report(&dev, DevEvent::VisibleGraphicsRequested, login_ui::requested_class(settings.visible_graphics), None);
                         }
                         let ctl=Arc::new(emulator);
                         if ctl.start().is_ok() {
@@ -518,6 +531,8 @@ struct DisplayFrame { texture: egui::TextureHandle, width: u32, height: u32 }
 struct LapApp {
     tab: Tab,
     setup_open: bool,
+    next_visible_graphics: VisibleGraphics,
+    keyboard: login_ui::KeyboardUi,
     last_launch_headless: Option<bool>,
     telegram_open: bool,
     advanced_open: bool,
@@ -608,7 +623,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            guide:Default::default(),setup_open: false,keyboard:Default::default(),next_visible_graphics:VisibleGraphics::Auto,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -689,6 +704,11 @@ impl LapApp {
         }
     }
     fn accept_provisioned_runtime(&mut self, runtime: ProvisionedRuntime) {
+        self.keyboard = Default::default();
+        // OS-wide/external AVDs are never candidates for an app-managed edit.
+        if runtime.avd_root.is_some() {
+            self.post(Work::Keyboard(self.privacy.epoch(), runtime.clone(), login_ui::KeyboardWork::Inspect));
+        }
         self.emulator_path = runtime.emulator_path.to_string_lossy().into_owned();
         self.avd_name = runtime.avd_name;
         self.avd_root = runtime.avd_root;
@@ -704,13 +724,14 @@ impl LapApp {
         if let Some(runtime) = &self.runtime {
             let mut settings = runtime.settings.clone();
             settings.headless = headless;
+            settings.visible_graphics = if headless { VisibleGraphics::Auto } else { self.next_visible_graphics };
             return Some(settings);
         }
         let path = self.emulator_path.trim();
         let avd = self.avd_name.trim();
         let grpc_port = self.grpc_port.trim().parse::<u16>().ok()?;
         if path.is_empty() || avd.is_empty() { return None; }
-        Some(LaunchSettings { path: PathBuf::from(path), avd: avd.into(), grpc_port, headless, avd_root: self.avd_root.clone() })
+        Some(LaunchSettings { path: PathBuf::from(path), avd: avd.into(), grpc_port, headless, visible_graphics: if headless { VisibleGraphics::Auto } else { self.next_visible_graphics }, avd_root: self.avd_root.clone() })
     }
     fn transition(&mut self, pending: Pending) {
         if matches!(pending, Pending::Configure(_) | Pending::Stop) { self.begin_attempt(); }
@@ -934,6 +955,7 @@ impl LapApp {
                     // same launch. Re-detect first; downloads still need consent.
                     if detail.0 == DevEvent::SdkPrerequisite { self.setup = SetupState::Failed; }
                 }
+                Event::Keyboard(epoch, target, op, state) => self.receive_keyboard(epoch, target, op, state),
                 Event::SetupDetected(result) => {
                     self.busy = false;
                     match result {
@@ -1016,6 +1038,11 @@ impl LapApp {
                             self.runtime = None;
                             self.clear_preview();
                             self.privacy.set(IDLE);
+                            if self.avd_root.is_some() && self.setup == SetupState::Ready {
+                                let target = ProvisionedRuntime { emulator_path: PathBuf::from(self.emulator_path.trim()),
+                                    avd_name: self.avd_name.clone(), avd_root: self.avd_root.clone() };
+                                self.post(Work::Keyboard(self.privacy.epoch(), target, login_ui::KeyboardWork::Inspect));
+                            }
                             self.setup_open = true;
                             self.incident = Incident::NoIncident;
                             self.support_feedback = Default::default();
@@ -1396,6 +1423,7 @@ impl LapApp {
             if !self.advanced_open{self.guide.reset();self.local_ui.suspend_lab();}
         }
         if self.advanced_open{
+            login_ui::graphics_settings(ui, &mut self.next_visible_graphics);
             design::muted(ui,"Ручные расчёты, обучение, несколько аккаунтов и диагностика. Стенды не управляют настоящей игрой.");
             if let Some(command)=self.local_ui.draw_advanced(ui){self.dispatch_local(command);}
             if self.privacy.mode()==IDLE&&self.bot_state==BotState::Stopped&&!self.multi.blocks_single(){
@@ -1628,6 +1656,78 @@ mod tests {
         }
     }
     #[test]
+    fn graphics_selection_only_applies_to_the_next_visible_launch() {
+        for width in [360.,420.] {
+            let mut app=LapApp::new(); let ctx=egui::Context::default();
+            design::configure(&ctx); ctx.style_mut(|s|s.animation_time=0.);
+            let (work,calls)=mpsc::channel(); app.worker=work; app.worker_join.take().unwrap().join().unwrap();
+            app.setup=SetupState::Ready; app.emulator_path="fixture".into(); app.avd_name="Fixture_AVD".into();
+            let page=portrait_frame(&mut app,&ctx,width,vec![]);
+            assert!(text_at(&page,"Графика окна Android").is_none());
+            click_label(&mut app,&ctx,width,"Настройки");
+            click_label(&mut app,&ctx,width,"Дополнительные инструменты");
+            click_label(&mut app,&ctx,width,"Авто (рекомендуется)");
+            click_label(&mut app,&ctx,width,"Видеокарта компьютера");
+            assert!(calls.try_recv().is_err());
+            assert_eq!(app.next_visible_graphics, VisibleGraphics::Host);
+            assert_eq!(app.launch_settings(true).unwrap().visible_graphics, VisibleGraphics::Auto);
+            click_label(&mut app,&ctx,width,"Главная");
+            click_label(&mut app,&ctx,width,"Войти в Google");
+            let (attempt,settings)=match calls.try_recv().unwrap(){Work::Reconfigure(a,s,_)=>(a,s),_=>panic!("expected launch")};
+            assert!(!settings.headless); assert_eq!(settings.visible_graphics, VisibleGraphics::Host);
+            app.tx.send(Event::Runtime(attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
+            let page=portrait_frame(&mut app,&ctx,width,vec![]);
+            assert!(text_at(&page,"Окно тормозит или не печатает?").is_some());
+            click_label(&mut app,&ctx,width,"Окно тормозит или не печатает?");
+            assert_eq!(app.privacy.mode(),LOGIN);
+            click_label(&mut app,&ctx,width,"Настройки");
+            click_label(&mut app,&ctx,width,"Видеокарта компьютера");
+            click_label(&mut app,&ctx,width,"Программная графика");
+            assert_eq!(app.next_visible_graphics,VisibleGraphics::Software);
+            assert_eq!(app.runtime.as_ref().unwrap().settings.visible_graphics,VisibleGraphics::Host);
+            assert_eq!(app.launch_settings(false).unwrap().visible_graphics,VisibleGraphics::Software);
+            assert!(calls.try_recv().is_err(), "settings and help must not interrupt login");
+        }
+    }
+    #[test]
+    fn keyboard_repair_requires_consent_for_the_selected_idle_profile() {
+        use lap_provision::ManagedKeyboardState::*;
+        use login_ui::KeyboardWork::*;
+        for width in [360.,420.] {
+            let mut app=LapApp::new(); let ctx=egui::Context::default(); design::configure(&ctx);
+            let (work,calls)=mpsc::channel(); app.worker=work; app.worker_join.take().unwrap().join().unwrap();
+            let target=ProvisionedRuntime{emulator_path:"fixture".into(),avd_name:"LAP_Auto".into(),avd_root:Some("owned-fixture".into())};
+            app.accept_provisioned_runtime(target.clone());
+            let epoch=app.privacy.epoch();
+            assert!(matches!(calls.try_recv(),Ok(Work::Keyboard(e, ref t, Inspect)) if e==epoch && *t==target));
+            let btn="Включить клавиатуру и войти";
+            let draw=|app:&mut LapApp|portrait_frame(app,&ctx,width,vec![]);
+            assert!(text_at(&draw(&mut app),btn).is_none());
+            for state in [Unmanaged, Unavailable, Enabled] {
+                app.tx.send(Event::Keyboard(epoch,target.clone(),Inspect,state)).unwrap();
+                assert!(text_at(&draw(&mut app),btn).is_none());
+            }
+            let mut wrong=target.clone(); wrong.avd_name="other".into();
+            app.tx.send(Event::Keyboard(epoch,wrong.clone(),Inspect,NeedsEnable)).unwrap();
+            app.tx.send(Event::Keyboard(epoch.wrapping_add(1),target.clone(),Inspect,NeedsEnable)).unwrap();
+            assert!(text_at(&draw(&mut app),btn).is_none());
+            app.tx.send(Event::Keyboard(epoch,target.clone(),Inspect,NeedsEnable)).unwrap();
+            let page=draw(&mut app);
+            assert!(text_at(&page,btn).is_some() && text_at(&page,"Открыть без изменений").is_some());
+            assert!(calls.try_recv().is_err(), "inspection must not auto-edit or block login");
+            click_label(&mut app,&ctx,width,btn);
+            assert!(matches!(calls.try_recv(),Ok(Work::Keyboard(e, ref t, Enable)) if e==epoch && *t==target));
+            assert!(app.busy && app.runtime.is_none());
+            app.tx.send(Event::Keyboard(epoch,wrong.clone(),Enable,Enabled)).unwrap();
+            app.tx.send(Event::Keyboard(epoch.wrapping_add(1),target.clone(),Enable,Enabled)).unwrap();
+            draw(&mut app);assert!(app.busy,"unrelated results cannot finish the edit");
+            app.tx.send(Event::Keyboard(epoch,target.clone(),Enable,Enabled)).unwrap();
+            let page=draw(&mut app);assert!(app.busy && text_at(&page,btn).is_none());
+            assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.avd==target.avd_name && run.visible_graphics==VisibleGraphics::Auto));
+            assert!(calls.try_recv().is_err(),"one explicit click starts at most one login");
+        }
+    }
+    #[test]
     fn failed_launch_has_inline_retry_and_safe_diagnostic_on_main(){
         let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
@@ -1656,7 +1756,7 @@ mod tests {
         let ctx = egui::Context::default(); design::configure(&ctx);
         let (work, calls) = mpsc::channel();
         app.worker = work;
-        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, avd_root: None };
+        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, visible_graphics: VisibleGraphics::Auto, avd_root: None };
         app.runtime = Some(RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true });
         let epoch = app.privacy.set(LOGIN);
         app.tab = Tab::Device;
@@ -1683,7 +1783,7 @@ mod tests {
     fn visible_worker_notices_missing_owned_process_without_click_or_guest_io() {
         let privacy = Arc::new(Privacy::default());
         let epoch = privacy.set(LOGIN);
-        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, avd_root: None };
+        let settings = LaunchSettings { path: "unused".into(), avd: "Test_AVD".into(), grpc_port: 0, headless: false, visible_graphics: VisibleGraphics::Auto, avd_root: None };
         // A visible-only controller with no child left, not a guest boot fixture.
         let runtime = RuntimeInfo { control: Arc::new(ManagedEmulator::new(settings.config()).unwrap()), settings, ready: true };
         let (work, rx) = mpsc::channel();
@@ -2005,7 +2105,7 @@ mod tests {
         design::configure(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let epoch = app.privacy.set(PREVIEW);
-        let settings=LaunchSettings{path:PathBuf::from("fixture"),avd:"Fixture_AVD".into(),grpc_port:0,headless:true,avd_root:None};
+        let settings=LaunchSettings{path:PathBuf::from("fixture"),avd:"Fixture_AVD".into(),grpc_port:0,headless:true,visible_graphics:VisibleGraphics::Auto,avd_root:None};
         app.runtime=Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true});
 
         // Render the actual device tab tall enough to reach the popup and button.
