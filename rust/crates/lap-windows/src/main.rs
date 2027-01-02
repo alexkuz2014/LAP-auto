@@ -7,6 +7,7 @@ mod field_ui;
 mod home_ui;
 mod login_repaint;
 mod login_ui;
+mod host_budget;
 mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
@@ -571,6 +572,7 @@ struct LapApp {
     next_visible_graphics: VisibleGraphics,
     observed_graphics: VisibleGraphicsObservation,
     keyboard: login_ui::KeyboardUi,
+    host_budget: host_budget::HostBudgetUi,
     last_launch_headless: Option<bool>,
     telegram_open: bool,
     advanced_open: bool,
@@ -661,7 +663,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,keyboard:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -708,6 +710,7 @@ impl LapApp {
         self.post(Work::ListAvds(path,self.avd_root.clone()));
     }
     fn begin_attempt(&mut self) {
+        self.host_budget.hide();
         self.attempt = self.attempt.wrapping_add(1);
         self.observed_graphics = VisibleGraphicsObservation::Unknown;
         self.incident = Incident::NoIncident;
@@ -1084,6 +1087,7 @@ impl LapApp {
                         }
                         None => self.status = "Не удалось проверить процесс Android. Сеанс не изменён.".into(),
                         Some(result) => {
+                            self.host_budget.hide();
                             self.runtime = None;
                             self.clear_preview();
                             self.privacy.set(IDLE);
@@ -1226,6 +1230,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
+        if self.tab != tab { self.host_budget.hide(); }
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Settings && tab != Tab::Settings { self.local_ui.suspend_lab(); self.guide.reset(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
@@ -1861,6 +1866,20 @@ mod tests {
         assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.visible_graphics==VisibleGraphics::Software));
         assert_eq!(app.next_visible_graphics,VisibleGraphics::Host);
         assert!(calls.try_recv().is_err());
+    }
+    #[test]
+    fn host_snapshot_is_opt_in_within_existing_troubleshooting_panel() {
+        let w=420.;
+        let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);ctx.style_mut(|s|s.animation_time=0.);
+        let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+        app.setup=SetupState::Ready;app.emulator_path="fixture".into();app.avd_name="Fixture_AVD".into();
+        let label="Замер нагрузки ПК";
+        assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),label).is_none());
+        click_label(&mut app,&ctx,w,"Окно тормозит или не печатает?");
+        assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),label).is_some());
+        click_label(&mut app,&ctx,w,"Окно тормозит или не печатает?");
+        assert!(text_at(&portrait_frame(&mut app,&ctx,w,vec![]),label).is_none());
+        assert!(calls.try_recv().is_err(),"collapse/reopen should never touch Android");
     }
     #[test]
     fn background_channel_status_can_be_checked_but_never_means_game_ready() {

@@ -171,7 +171,7 @@ impl LapApp {
         }
         // Keep the main screen uncluttered; explicit troubleshooting does not
         // change the active renderer, inspect Google credentials or restart.
-        ui.collapsing("Окно тормозит или не печатает?", |ui| {
+        let panel = ui.collapsing("Окно тормозит или не печатает?", |ui| {
             if let Some(runtime) = self.runtime.as_ref().filter(|r| !r.settings.headless) {
                 design::muted(ui, format!("Запрошено: {}", graphics_label(runtime.settings.visible_graphics)));
             }
@@ -183,9 +183,10 @@ impl LapApp {
             if active {
                 design::muted(ui, IME_TIP);
                 design::muted(ui, "Если тормозит весь Android, закройте только его окно обычным способом. Здесь можно будет открыть его с видеокартой. Если медлит только страница Google, проблема может быть не в графике.");
+                self.host_budget.draw(ui);
                 return;
             }
-            if !self.can_start_login() { return; }
+            if !self.can_start_login() { self.host_budget.hide(); return; }
             let target = self.repair_target();
             let label = if target.is_some() {
                 design::muted(ui, "Проверит клавиатуру ПК и включит её, если она выключена. Запросит видеокарту только для этого запуска.");
@@ -203,6 +204,8 @@ impl LapApp {
                 if let Some(target)=target {self.enable_and_open(target,VisibleGraphics::Software);}
                 else {self.open_login_once(VisibleGraphics::Software);}
             }
+            if self.can_start_login() { self.host_budget.draw(ui); }
         });
+        if panel.body_returned.is_none() || panel.header_response.clicked() { self.host_budget.hide(); }
     }
 }

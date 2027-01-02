@@ -152,6 +152,8 @@ impl LapApp {
             }
             if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Retry) {
                 self.login_trouble(ui,step==Step::CloseLogin);
+            } else {
+                self.host_budget.hide();
             }
             if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Ready) {
                 login_ui::game_access_help(ui);
