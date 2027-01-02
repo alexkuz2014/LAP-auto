@@ -2,7 +2,7 @@ name: Real Windows credential-free Android boot
 on:
   workflow_dispatch:
   push:
-    branches: ["qa/windows-headless-lifecycle-jan02"]
+    branches: ["qa/windows-owned-shell-categories-jan02"]
 permissions: { contents: read }
 jobs:
   boot:
@@ -61,7 +61,90 @@ jobs:
         run: |
           rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE -ne 0) {throw 'Could not install pinned Rust toolchain'}
-          cargo +1.101.0 test --locked -p lap-emulator --test windows_hosted_boot -- --ignored --nocapture
+          # Only a one-use credential-free Actions image and uniquely copied source SDK.
+          # Poll the exact test SDK launcher and its immediate descendants. No PIDs,
+          # raw paths/arguments, raw command output or environment are emitted.
+          if ((Split-Path -Leaf $env:ANDROID_HOME) -notmatch '^lap-ordinary-sdk-[0-9a-f]{32}
+      - name: Confirm no SDK guest process remains in the isolated physical copy
+        if: always()
+        shell: pwsh
+        run: |
+          $prefix=$env:ANDROID_HOME.TrimEnd('\')+'\'
+          if (!(Split-Path -Leaf $env:ANDROID_HOME).StartsWith('lap-ordinary-sdk-')) {throw 'Isolated test SDK not selected'}
+          $end=(Get-Date).AddSeconds(30)
+          do {
+            $remaining=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','').StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and $_.Name -match '^(emulator|qemu-system-x86_64.*)\.exe$' })
+            if (!$remaining.Count) {Write-Host 'No test SDK guest processes remain.';exit 0}
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $end)
+          throw 'An owned SDK guest process remains'
+) { throw 'not an isolated SDK' }
+          $observer=Start-Job -ArgumentList $env:ANDROID_HOME -ScriptBlock {
+            param($sdk)
+            $ErrorActionPreference='Stop'
+            $expected=Join-Path $sdk 'emulator\emulator.exe'
+            $osCmd=Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $engines=@{}; $prev=''
+            $qemudir=Join-Path $sdk 'emulator\qemu\windows-x86_64'
+            for($i=0;$i -lt 600;$i++){
+              $launchers=@(Get-CimInstance Win32_Process -Filter "Name='emulator.exe'" -Property ProcessId,ExecutablePath,ParentProcessId,CreationDate | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('\\?\','') -ieq $expected })
+              foreach($launcher in $launchers){
+                $todo=@($launcher)
+                $seen=@{}
+                $rows=@()
+                for($depth=0;$depth -lt 4 -and $todo.Count;$depth++){
+                  $next=@()
+                  foreach($parent in $todo){
+                    if($seen.ContainsKey([uint32]$parent.ProcessId)){ continue };$seen[[uint32]$parent.ProcessId]=$true
+                    foreach($child in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$([uint32]$parent.ProcessId)" -Property ProcessId,ParentProcessId,Name,CreationDate,ExecutablePath)){
+                      if (!$child.CreationDate -or !$parent.CreationDate -or $child.CreationDate -lt $parent.CreationDate) {continue}
+                      $next+=$child
+                      $pn=if($parent.ProcessId -eq $launcher.ProcessId){'launcher'}elseif($parent.Name -in @('qemu-system-x86_64-headless.exe','qemu-system-x86_64.exe')){'guest'}elseif($parent.Name -eq 'cmd.exe'){'shell'}elseif($parent.Name -eq 'adb.exe'){'sdk-helper'}else{'other'}
+                      $leaf=if($child.Name -in @('qemu-system-x86_64-headless.exe','qemu-system-x86_64.exe')){'guest'}elseif($child.Name -in @('adb.exe','netsimd.exe','conhost.exe','cmd.exe','emulator-crash-service.exe')){$child.Name}else{'other'}
+                      if($leaf -eq 'guest' -and !$engines.ContainsKey([uint32]$child.ProcessId) -and $child.ExecutablePath -and (Split-Path -Parent ($child.ExecutablePath.Replace('\\?\',''))) -ieq $qemudir){
+                        try {
+                          $p=[Diagnostics.Process]::GetProcessById([int]$child.ProcessId)
+                          $null=$p.Handle
+                          if($p.MainModule.FileName.Replace('\\?\','') -ieq $child.ExecutablePath.Replace('\\?\','')) { $engines[[uint32]$child.ProcessId]=$p } else { $p.Dispose() }
+                        } catch { }
+                      }
+                      if ($leaf -eq 'cmd.exe' -and $child.ExecutablePath -ieq $osCmd){
+                        $instance=Get-CimInstance Win32_Process -Filter "ProcessId=$([uint32]$child.ProcessId)" -Property CreationDate,ExecutablePath,CommandLine
+                        if($instance -and $child.CreationDate -eq $instance.CreationDate -and $instance.ExecutablePath -ieq $osCmd){
+                          $arg=$instance.CommandLine
+                          $tags=@()
+                          $rules=[ordered]@{
+                            mode='(?:^|\s)/[ck](?:\s|$)';pause='\bpause\b';timeout='\btimeout\b';ping='\bping\b';start='\bstart\b';exit='\bexit\b';tasklist='\btasklist\b';
+                            adb='\badb(?:\.exe)?\b';qemu='\bqemu-system-';emulator='\bemulator(?:\.exe)?\b';netsim='\bnetsimd\b';crash='\bcrash';batch='\.bat\b';script='\.cmd\b';
+                            wmic='\bwmic\b';taskkill='\btaskkill\b';findstr='\bfindstr\b';sleep='\bsleep\b';tzutil='\btzutil\b';ver='\bver\b';chcp='\bchcp\b';reg='\breg(?:\.exe)?\b'
+                          }
+                          foreach($rule in $rules.GetEnumerator()){if($arg -match $rule.Value){$tags+=$rule.Key}}
+                          if($arg -match '(?i)(?:^|\s)/k(?:\s|$)'){$tags+='keep'}
+                          if(!$tags.Count){$tags+='no-allowlisted-argument'}
+                          $leaf+=':tags='+($tags -join ',')
+                        }
+                      }
+                      $rows+="$pn>$leaf"
+                    }
+                  }
+                  $todo=$next
+                }
+                $now=(($rows|Sort-Object -Unique) -join ';')
+                if ($now -and $now -ne $prev) {Write-Output "SDK_TREE $now";$prev=$now}
+              }
+              foreach($key in @($engines.Keys)){ $p=$engines[$key]; if($p -and $p.HasExited){Write-Output "SDK_GUEST_EXIT $($p.ExitCode)"; $p.Dispose(); $engines[$key]=$null} }
+              Start-Sleep -Milliseconds 300
+            }
+          }
+          try {
+            cargo +1.101.0 test --locked -p lap-emulator --test windows_hosted_boot -- --ignored --nocapture
+            $rc=$LASTEXITCODE
+          } finally {
+            Stop-Job $observer
+            Receive-Job $observer
+            Remove-Job $observer
+          }
+          exit $rc
       - name: Confirm no SDK guest process remains in the isolated physical copy
         if: always()
         shell: pwsh
