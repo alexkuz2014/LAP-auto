@@ -1,13 +1,22 @@
 //! Offline replay. All IDs, reports and energy observations in the stand are
 //! fixtures. There is deliberately no emulator adapter, timer-driven attack,
 //! account control, purchase or action attached to the screen recognizer.
+mod rally;
+pub(crate) const RALLY_CARD_SCENE: &str = "Главарь воров: карточка штурма";
+pub(crate) const RALLY_MAIL_SCENE: &str = "Почта: отчёт о бое с главарём воров";
 use crate::{Finding, Frame};
 
-/// Identify the EN *event search panel*, not a fight, loot, squad or victory.
-/// The wave timer is for a new spawn. It is not a battle timer.
-/// Evidence: https://last-asylum-wiki.com/hero/thief-hunt.webp (dated guide).
+/// Identify distinct event and rally screens. No screen yields an encounter key.
 pub(crate) fn inspect(f: &Frame<'_>) -> Option<Finding> {
     if !f.valid() { return None; }
+    let hunt = inspect_event(f);
+    let rally = rally::inspect(f);
+    match (hunt, rally) {
+        (Some(_), Some(_)) => None,
+        (a, b) => a.or(b),
+    }
+}
+fn inspect_event(f: &Frame<'_>) -> Option<Finding> {
     // Require two correctly ordered rows, not stray Gold/Thief words on a map.
     fn row(f: &Frame<'_>, names: &[&str], top: u32, bottom: u32) -> Option<u32> {
         for first in f.words.iter().filter(|w| w.text.eq_ignore_ascii_case(names[0])
