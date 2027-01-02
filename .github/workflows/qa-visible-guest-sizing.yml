@@ -1,0 +1,99 @@
+name: Compare bounded foreground guest vCPU requests
+on:
+  push:
+    branches: ['qa/visible-guest-sizing-jan02']
+    paths: ['.github/workflows/qa-visible-guest-sizing.yml']
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Alternate 2 and 4 cores on independent disposable Google Play AVDs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sdk = $env:ANDROID_HOME
+          $image = 'system-images;android-35;google_apis_playstore;x86_64'
+          # Only runner's existing licences; never assent to new terms.
+          '' | & "$sdk/cmdline-tools/latest/bin/sdkmanager.bat" "--sdk_root=$sdk" --install emulator platform-tools $image
+          if ($LASTEXITCODE -ne 0) {throw 'Required official packages unavailable'}
+          $emu = "$sdk/emulator/emulator.exe"
+          if (!(Get-Content "$sdk/emulator/source.properties" | Where-Object {$_ -match '^Pkg\.Revision\s*=\s*37\.3\.10\s*$'})) {throw 'Not exact official 37.3.10; do not infer compatibility'}
+          Write-Host 'Official Windows package revision: 37.3.10'
+          $root = Join-Path $env:RUNNER_TEMP ("lap-render-" + [guid]::NewGuid().ToString("N"))
+          [void](New-Item -ItemType Directory -Path "$root/avd", "$root/user")
+          $env:ANDROID_AVD_HOME = "$root/avd"
+          $env:ANDROID_USER_HOME = "$root/user"
+          $env:ANDROID_EMULATOR_HOME = "$root/user"
+          $env:ANDROID_EMULATOR_DISCOVERY_DIR = "$root/user"
+          function Report-PublicProperties($file,$stage) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {Write-Host "$stage generated configuration unavailable";return}
+            $lines=Get-Content -LiteralPath $file
+            foreach ($key in @('hw.gpu.enabled','hw.gpu.mode','hw.keyboard','hw.lcd.width','hw.lcd.height','hw.cpu.ncore','hw.ramSize')) {
+              $m=@($lines|Where-Object {$_ -match ('^'+[regex]::Escape($key)+'\s*=')})
+              $raw=if($m.Length -eq 1){($m[0].Split('=',2)[1]).Trim()}else{'unset'}
+              $val='other'
+              if ($key -in @('hw.ramSize','hw.lcd.width','hw.lcd.height','hw.cpu.ncore')) {
+                if ($raw -match '^(\d{1,12})(\s*(?:B|KB|K|KiB|MB|M|MiB|GB|G|GiB))?$'){
+                  $n=[int64]$Matches[1];$suffix=([string]$Matches[2]).Trim().ToUpperInvariant()
+                  if ($key -eq 'hw.ramSize') {
+                    $mb=switch -Regex ($suffix) {'^(GB|G|GIB)$' {$n*1024;break} '^(KB|K|KIB)$' {$n/1024;break} '^B$' {$n/1048576;break} default {$n}}
+                    if($mb -ge 1 -and $mb -le 65536){$val=([string]$mb)+' MiB'}
+                  }elseif($suffix -eq '' -and $n -le 65536 -and $n -ge 1){$val=[string]$n}
+                }elseif($raw -eq 'unset'){$val='unset'}
+              }elseif($raw -match '^(yes|no|true|false|auto|host|software|unset|swiftshader|swiftshader_indirect|swangle|swangle_indirect|lavapipe|guest|off)$'){$val=$raw}
+              Write-Host "${stage}: $key=$val"
+            }
+          }
+          $help=@(& $emu -help-cores 2>&1) -join "`n"
+          if($help -notmatch '(?i)core'){throw 'Official core flag support not established'}
+          Write-Host "Test host logical cpus: $([Environment]::ProcessorCount). No NVIDIA/AMD gaming-laptop comparison."
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Diagnostics;
+          using System.Threading;
+          using System.Text.RegularExpressions;
+          public static class SampleGuest {
+            public static string Run(string exe,string avd,int cores){
+              if (!Regex.IsMatch(avd,@"^LAP_Size[1-4]$") || (cores!=2 && cores!=4)) throw new ArgumentException();
+              var info=new ProcessStartInfo(exe) {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+              foreach(var arg in new[]{"-avd",avd,"-gpu","auto","-grpc-use-token","-grpc-use-jwt","-no-snapshot","-verbose"}) info.ArgumentList.Add(arg);
+              if(cores==4){info.ArgumentList.Add("-cores");info.ArgumentList.Add("4");}
+              using var p=new Process{StartInfo=info};
+              var clock=Stopwatch.StartNew();int bootMs=-1,bootWall=-1;var gate=new object();
+              DataReceivedEventHandler handle=(_,e)=>{
+                var s=e.Data;if(s==null||s.Length>4096)return;
+                var m=Regex.Match(s,@"\bboot completed in\s+(\d{1,8})\s*(ms|seconds)\b", RegexOptions.IgnoreCase);
+                if(m.Success){lock(gate){if(bootMs<0){
+                  bootMs=int.Parse(m.Groups[1].Value)*(m.Groups[2].Value=="ms"?1:1000);
+                  bootWall=(int)clock.ElapsedMilliseconds;
+                }}}
+              };
+              p.OutputDataReceived+=handle;p.ErrorDataReceived+=handle;
+              if(!p.Start())throw new Exception("SDK did not start");p.BeginOutputReadLine();p.BeginErrorReadLine();
+              int exit=-1;
+              try {while(clock.Elapsed.TotalSeconds<175){if(p.HasExited){exit=p.ExitCode;break;} if(Volatile.Read(ref bootWall)>=0) break;Thread.Sleep(250);}}
+              finally{if(!p.HasExited){p.Kill(true);if(!p.WaitForExit(15000))throw new Exception("Disposable process cleanup failed");}}
+              return $"cores_request={cores};sdk_reported_boot_ms={bootMs};observed_boot_wall_ms={bootWall};exit_before_probe_cleanup={exit}";
+            }
+          }
+          '@
+          # Each AVD is new and empty. Balanced order avoids mistaking a simple
+          # first-vs-last cache trend for an advantage from assigning more cores.
+          $i=0
+          foreach($cores in @(2,4,4,2)) {
+            $i++
+            $name="LAP_Size$i"
+            'no' | & "$sdk/cmdline-tools/latest/bin/avdmanager.bat" create avd -n $name -k $image
+            if ($LASTEXITCODE -ne 0) {throw 'Could not create independent disposable profile'}
+            Report-PublicProperties "$root/avd/$name.avd/config.ini" "stock-$i"
+            $result=[SampleGuest]::Run($emu,$name,$cores)
+            Write-Host "attempt=$i;$result"
+            Report-PublicProperties "$root/avd/$name.avd/hardware-qemu.ini" "effective-$i"
+            if($i -eq 1 -and $result -match '(?:exit_before_probe_cleanup=[1-9]|sdk_reported_boot_ms=-1)'){
+              Write-Host 'No boot-time evidence on this host. Stop without claiming a safe default.';break
+            }
+          }
+          Write-Host 'Disposable cold-boot samples only. This does not measure keyboard latency, FPS, Google authentication or account data; no real user AVD accessed.'
