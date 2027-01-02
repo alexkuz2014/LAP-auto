@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition|tutorial] — один кадр скрытого Android. Примеры: /inspectgame ru tutorial — подсказка обучения; /inspectgame en expedition — признаки экспедиции. Только для личного чата одного владельца. В ответе описание, не снимок; в игре ничего не нажимается.";
+const HELP: &str = "/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition|tutorial] — один кадр скрытого Android. Примеры: /inspectgame ru tutorial или /inspectgame en tutorial — обучение; /inspectgame en expedition — экспедиции. Только для личного чата одного владельца. В ответе описание, не снимок; в игре ничего не нажимается.";
 const UNKNOWN: &str = "Игровой экран не распознан. Ничего не нажато.";
 const UNKNOWN_TUTORIAL: &str = "Подсказка обучения не распознана. Это не означает, что обучение закончено. Ничего не нажато.";
 const FAILED: &str =
