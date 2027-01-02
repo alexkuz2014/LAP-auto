@@ -1,0 +1,87 @@
+name: Publish verified f0e2a49 preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-f0e2a49']
+    paths: ['.github/workflows/publish-preview-f0e2a49.yml']
+permissions: {}
+concurrency:
+  group: lap-release-f0e2a49
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-f0e2a49'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: 'f0e2a4946e0769661be39e758417e1c122d997e8'
+      SOURCE_RUN: '53220258713'
+      RELEASE_TAG: 'v0.2.0-preview.20270102.f0e2a49'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18434346794 lap-auto-rust-windows-x64 04b50963c05ed80559a1e38fc1d2ed12434bf2a70e8589304d7ad56006f51860 12167698 LAP-auto-Windows-x64-f0e2a49.zip
+          fetch_archive 18434142202 lap-auto-rust-linux-x64 42b8bc22e0d2b7e50ddf4a618ae9313d70cc5ca7952e21a827f2a5224f9ce345 4102189 LAP-auto-Linux-x64-f0e2a49.zip
+          fetch_archive 18434245497 lap-auto-rust-linux-arm64 b2571e1ccd019b582d6f997b852839887594d3f3f028ba6987cde61c000c286d 4055375 LAP-auto-Linux-arm64-f0e2a49.zip
+          sha256sum LAP-auto-Linux-arm64-f0e2a49.zip LAP-auto-Linux-x64-f0e2a49.zip LAP-auto-Windows-x64-f0e2a49.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          **Windows: исправлен воспроизведённый ранний выход Android Emulator при загрузке графики.** На Windows Server 2022 кнопки **Настроить Android → Войти в Google** открыли официальное видимое окно Android с образом Google Play API 35 x86_64; также проверен AOSP. До исправления оба окна завершались с кодом 1. В [сквозной проверке](https://github.com/alexkuz2014/LAP-auto/actions/runs/53219374850/job/164806116316) отдельно видны два успешных теста окна и неуспешная проверка фонового режима.
+          
+          **Как проверить:** распакуйте весь Windows ZIP в новую обычную папку, оставьте папку `ocr` рядом с `lap-auto.exe`. Не удаляйте существующие SDK и AVD. Если у старой версии открыт важный временный план, сначала экспортируйте его. На Главной нажмите основную кнопку; в открывшемся Android откройте **Play Маркет → Войти**. Если окно исчезнет, Главная автоматически заметит завершение и предложит повторить вход или скопировать безопасный код. Пароль, код Google и ключ Telegram не присылайте.
+          
+          **Что проверено:** появление и принадлежность окна, а не вход в аккаунт или игра на вашем ПК. Отдельная проверка фонового Windows-сеанса дошла до приватного канала, но готовность не подтвердила. Фоновые команды Telegram/игры на Windows в этом релизе не выдаются за проверенную возможность.
+          
+          **Linux:** исправлен выбор локального адреса собственного эмулятора. На [Ubuntu x64 с KVM](https://github.com/alexkuz2014/LAP-auto/actions/runs/53216116800) AOSP 34 подтвердил готовность, вернул кадр 1080×1920 и остановился. Через исполняемый `lap-auto-linux` отдельно проверены загрузка и остановка помеченного одноразового AVD без Telegram или ADB. Это не проверка чужого VPS, ARM64-гостя, Google или игры.
+          
+          Также:
+          - Ремонт повреждённого SDK больше не выбирает другой Android-профиль вместо существующего; неполная регистрация не затирается.
+          - В ручном сравнении караванов неизвестное количество отличается от нуля; при смене приоритета введённые количества сохраняются.
+          - Офлайн-калькулятор **Настройки → Дополнительные инструменты → Калькуляторы → Окна событий** показывает пересечение двух наблюдаемых интервалов. Не угадывает расписание и не обещает начисление очков. Доступен и в Linux/личном Telegram-планировщике.
+          
+          Пакеты сверены по [исходному коммиту f0e2a49](https://github.com/alexkuz2014/LAP-auto/commit/f0e2a4946e0769661be39e758417e1c122d997e8) и [нативной сборке 53220258713](https://github.com/alexkuz2014/LAP-auto/actions/runs/53220258713). Снаружи `SHA256SUMS` проверяет целые архивы. Linux x64 и ARM64: после распаковки при необходимости `chmod u+x lap-auto-linux lap-multi-check`. Предыдущие релизы сохранены.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux f0e2a49" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-f0e2a49.zip LAP-auto-Linux-x64-f0e2a49.zip LAP-auto-Linux-arm64-f0e2a49.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-f0e2a49.zip","LAP-auto-Linux-x64-f0e2a49.zip","LAP-auto-Windows-x64-f0e2a49.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-f0e2a49.zip" and .size == 12167698) and any(.assets[]; .name == "LAP-auto-Linux-x64-f0e2a49.zip" and .size == 4102189) and any(.assets[]; .name == "LAP-auto-Linux-arm64-f0e2a49.zip" and .size == 4055375)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-f0e2a49.zip LAP-auto-Linux-x64-f0e2a49.zip LAP-auto-Linux-arm64-f0e2a49.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
