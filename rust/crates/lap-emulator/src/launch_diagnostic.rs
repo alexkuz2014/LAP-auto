@@ -172,6 +172,15 @@ fn whpx_partition_failure(line: &[u8]) -> bool {
     if ![b"qemu-system-x86_64.exe".as_slice(), b"qemu-system-x86_64-headless.exe"]
         .iter().any(|name_ok| name.eq_ignore_ascii_case(name_ok)) { return false; }
     if name == path { return true; }
+    // Some official native stderr records decorate the executable with a log
+    // context / use a non-DOS path spelling. Match the exact SDK backend
+    // directory chain, not arbitrary text merely containing WHPX or QEMU.
+    let mut parts = path.rsplit(|b| matches!(b,b'/'|b'\\'));
+    let _basename = parts.next();
+    if parts.next().is_some_and(|p|p.eq_ignore_ascii_case(b"windows-x86_64"))
+        && parts.next().is_some_and(|p|p.eq_ignore_ascii_case(b"qemu"))
+        && parts.next().is_some_and(|p|p.eq_ignore_ascii_case(b"emulator"))
+    {return true;}
     let drive_path = path.strip_prefix(br"\\?\").unwrap_or(path);
     matches!(drive_path, [drive,b':',b'\\'|b'/',..] if drive.is_ascii_alphabetic())
         && !drive_path.iter().any(u8::is_ascii_control)
@@ -364,6 +373,7 @@ mod tests {
             r"C:\PRIVATE\Android SDK\emulator\qemu\windows-x86_64\qemu-system-x86_64.exe: WHPX: Failed to setup partition, hr=80070057",
             r"\\?\C:\PRIVATE\emulator\qemu\windows-x86_64\qemu-system-x86_64-headless.exe: WHPX: Failed to setup partition, hr=c035001e",
             "ERROR | qemu-system-x86_64.exe: WHPX: Failed to create partition, hr=80004005",
+            r"native-context /sdk/emulator/qemu/windows-x86_64/qemu-system-x86_64-headless.exe: WHPX: Failed to setup partition, hr=80070057",
             "WHPX: Failed to setup partition, hr=ABcd1234",
         ] {
             let capture=Capture::default();capture.drain(line.as_bytes());
