@@ -239,7 +239,19 @@ fn classify(line: &[u8]) -> Option<Reason> {
         .find_map(|(reason, p)| line.starts_with(p).then_some(*reason))
 }
 
+// gfxstream host/FrameBuffer.cpp logs the initialized GL adapter as INFO
+// "Graphics Adapter %s". Only a complete, exact recognized software marker
+// is positive; generic "SwiftShader available", mode requests, vendor lines,
+// unknown formats or arbitrary guest/host output are NOT evidence.
+fn software_adapter_record(line: &[u8]) -> bool {
+    let line=line.trim_ascii();
+    let Some(rest)=line.strip_prefix(b"INFO") else {return false;};
+    let Some(rest)=rest.trim_ascii_start().strip_prefix(b"|") else {return false;};
+    rest.trim_ascii_start()==b"Graphics Adapter Android Emulator OpenGL ES Translator (Google SwiftShader)"
+}
+
 pub(super) struct Capture {
+    software_adapter: AtomicBool,
     stopped: AtomicBool,
     complete: AtomicBool,
     reason: AtomicU8,
@@ -248,7 +260,7 @@ pub(super) struct Capture {
     deadline: Instant,
 }
 impl Default for Capture {
-    fn default()->Self {Self{stopped:AtomicBool::new(false),complete:AtomicBool::new(false),reason:AtomicU8::new(0),seen:AtomicBool::new(false),limited:AtomicBool::new(false),deadline:Instant::now()+CLASSIFY_WINDOW}}
+    fn default()->Self {Self{software_adapter:AtomicBool::new(false),stopped:AtomicBool::new(false),complete:AtomicBool::new(false),reason:AtomicU8::new(0),seen:AtomicBool::new(false),limited:AtomicBool::new(false),deadline:Instant::now()+CLASSIFY_WINDOW}}
 }
 impl Capture {
     pub(super) fn start(reader: impl Read + Send + 'static) -> std::io::Result<Arc<Self>> {
@@ -278,7 +290,11 @@ impl Capture {
         else if self.limited.load(Ordering::Acquire){StartupOutput::Limited}
         else{StartupOutput::Unclassified}
     }
+    pub(super) fn software_adapter_observed(&self) -> bool {
+        self.software_adapter.load(Ordering::Acquire)
+    }
     fn observe(&self, line: &[u8]) {
+        if software_adapter_record(line) { self.software_adapter.store(true, Ordering::Release); }
         if let Some(reason) = classify(line) {
             let _ =
                 self.reason
@@ -337,6 +353,36 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_software_record_only_during_fresh_bounded_startup() {
+        let marker = b"INFO    | Graphics Adapter Android Emulator OpenGL ES Translator (Google SwiftShader)\r\n";
+        let capture = Capture::default();
+        for other in [
+            "INFO | -gpu swiftshader", "INFO | SwiftShader available",
+            "INFO | Graphics Adapter Vendor Google SwiftShader",
+            "INFO | Graphics Adapter private_NVIDIA_SwiftShader",
+            "ERROR | Graphics Adapter Android Emulator OpenGL ES Translator (Google SwiftShader)",
+            "INFO | Graphics Adapter Android Emulator OpenGL ES Translator (Google SwiftShader) PRIVATE",
+            "guest: INFO | Graphics Adapter Android Emulator OpenGL ES Translator (Google SwiftShader)",
+        ] {assert!(!software_adapter_record(other.as_bytes()));}
+        assert!(!capture.software_adapter_observed());
+        capture.drain(&marker[..]);
+        assert!(capture.software_adapter_observed());
+        // Different child invocation cannot inherit previous evidence.
+        let other=Capture::default();
+        other.drain(&b"INFO | GPU mode auto\n"[..]);
+        assert!(!other.software_adapter_observed());
+        other.stop_classifying();
+        other.drain(&marker[..]);
+        assert!(!other.software_adapter_observed());
+        let mut expired=Capture::default();expired.deadline=Instant::now();
+        expired.drain(&marker[..]);
+        assert!(!expired.software_adapter_observed());
+        let limited=Capture::default();
+        let mut bytes=vec![b'a';MAX_CLASSIFY+1];bytes.extend(marker);
+        limited.drain(bytes.as_slice());
+        assert!(!limited.software_adapter_observed());
+    }
     #[test]
     fn support_codes_are_fixed_and_never_contain_host_details() {
         for (text, code) in [

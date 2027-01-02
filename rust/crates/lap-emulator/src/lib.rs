@@ -902,6 +902,24 @@ impl ManagedEmulator {
         *state = None;
         Ok(VisibleProcessStatus::Exited { launcher_exit_code })
     }
+    /// A positive software GL adapter report from this retained visible
+    /// invocation's bounded native startup output only. False is unknown, not
+    /// evidence of hardware or successful guest boot. No scan or guest access.
+    pub fn visible_software_adapter_observed(&self) -> bool {
+        if self.config.headless || self.registry_identity.is_some() {return false;}
+        #[cfg(windows)]
+        {
+            self.lock().ok().and_then(|state|match state.as_ref() {
+                Some(owned) if owned.visible_only && !owned.exited => {
+                    let OwnedChild::WindowsJob(child)=&owned.child;
+                    Some(child.capture.software_adapter_observed())
+                }
+                _=>None,
+            }).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {false}
+    }
     /// Last failed launch, containing only enum-derived guidance and an optional
     /// launcher exit code. A new successful launch clears the previous result.
     pub fn startup_diagnostic(&self) -> Option<StartupDiagnostic> {

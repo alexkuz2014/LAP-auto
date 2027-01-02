@@ -21,11 +21,11 @@ macro_rules! log_labels {
 log_labels! { DevEvent {
     AppStart, SetupDetect, Provision, AccelerationCheck, LaunchRequested,
     LaunchFinished, StopRequested, StopFinished, WorkerExit, AppExit,
-    ConsoleSuppression, VisibleStatus, SdkPrerequisite, StartupOutput, VisibleGraphicsRequested,
+    ConsoleSuppression, VisibleStatus, SdkPrerequisite, StartupOutput, VisibleGraphicsRequested, VisibleGraphicsObserved,
 } }
 log_labels! { DevClass {
     Started, Succeeded, Failed, Cancelled, TimedOut, Unavailable, Rejected,
-    AutoGraphics, HostGraphics, SoftwareGraphics, Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
+    AutoGraphics, HostGraphics, SoftwareGraphics, SoftwareAdapterReported, Visible, Headless, Suppressed, Spawn, ExitedEarly, Graphics, AvdLocked,
     AccelUnavailable, HypervisorStartFailed, PrivateChannel, AuthUnavailable, BootTimeout, SdkInvalid,
     ImageMissing, ResourceLimit, Unknown, ProcessLive, NoOwnedProcess, ExitObserved,
     OutputClassified, OutputEmpty, OutputUnclassified, OutputLimited, OutputIncomplete,

@@ -288,6 +288,7 @@ fn emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>,
 }
 
 fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Privacy>, dev: SharedDev, mut runtime: Option<RuntimeInfo>, visible_interval: Duration, gui: Option<egui::Context>) {
+    let mut software_reported=false;
     while let Some(work) = next_worker_command(&rx, runtime.as_ref().is_some_and(|r| !r.settings.headless), visible_interval) {
         match work {
             Work::Keyboard(epoch, target, op) => {
@@ -353,6 +354,7 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     report(&dev, DevEvent::StopFinished, DevClass::Succeeded, None);
                 }
                 runtime = None;
+                software_reported=false;
                 match ManagedEmulator::new(settings.config()) {
                     Ok(emulator) => {
                         let emulator = emulator.with_visible_graphics(settings.visible_graphics);
@@ -444,6 +446,18 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     None => Some(VisibleProcessStatus::NotRunning),
                     Some(_) => None,
                 };
+                // This is an initialized GL software adapter marker, not a
+                // requested graphics policy, full guest readiness or FPS.
+                // Keep automatic reporting to a single positive per invocation;
+                // manual status can report Unknown but never infer hardware.
+                if matches!(observation,Some(VisibleProcessStatus::Running)) && (!automatic || !software_reported) {
+                    let software=runtime.as_ref().is_some_and(|r|r.control.visible_software_adapter_observed());
+                    if software || !automatic {
+                        report(&dev, DevEvent::VisibleGraphicsObserved,
+                            if software{DevClass::SoftwareAdapterReported}else{DevClass::Unknown},None);
+                        if software {software_reported=true;}
+                    }
+                }
                 // A running process is not proof of a window or login. Quiet
                 // heartbeats must not replace the UI hint or fill the dev log.
                 if automatic && matches!(observation, None | Some(VisibleProcessStatus::Running)) { continue; }
