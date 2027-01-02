@@ -86,9 +86,14 @@ impl LapApp {
                     if ui.link("Уже вошли? Запустить в фоне").clicked()&&normal&&self.launch_settings(true).is_some(){self.request_launch(true);}
                 }
                 Step::CloseLogin=>{
-                    ui.heading("Войдите в официальном окне");
-                    login_ui::input_help(ui);
-                    design::muted(ui,"Запущенный процесс ещё не подтверждает вход. После завершения закройте только Android обычным способом.");
+                    if self.runtime.as_ref().is_some_and(|r| r.ready) {
+                        ui.heading("Войдите в официальном окне");
+                        login_ui::input_help(ui);
+                        design::muted(ui,"Запущенный процесс ещё не подтверждает вход. После завершения закройте только Android обычным способом.");
+                    } else {
+                        ui.heading("Состояние окна не подтверждено");
+                        design::muted(ui,"Закройте окно Android обычным способом, если оно ещё открыто. Новый сеанс не запустится до подтверждения остановки.");
+                    }
                     if design::action(ui,LOGIN_DONE,Icon::Check,true,!self.busy).clicked(){self.request_launch(true);}
                     ui.horizontal_wrapped(|ui|{
                         if ui.link("Проверить состояние Android").clicked(){self.post(Work::VisibleStatus(self.privacy.epoch()));}
@@ -148,7 +153,7 @@ impl LapApp {
             if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Retry) {
                 self.login_trouble(ui,step==Step::CloseLogin);
             }
-            if matches!(step, Step::CloseLogin | Step::LoginEnded | Step::Ready) {
+            if matches!(step, Step::SignIn | Step::CloseLogin | Step::LoginEnded | Step::Ready) {
                 login_ui::game_access_help(ui);
             }
             // Reasons remain on the same screen as the next safe action. The

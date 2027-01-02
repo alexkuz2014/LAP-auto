@@ -496,7 +496,9 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     ),
                     _ => "Проверка состояния недоступна.".to_owned(),
                 };
-                let _ = tx.send(Event::Status(epoch, status));
+                if tx.send(Event::Status(epoch, status)).is_ok() {
+                    if let Some(ctx) = &gui { ctx.request_repaint(); }
+                }
             }
             Work::Barrier(epoch) => {
                 if privacy.gate.lock().is_ok() && privacy.epoch() == epoch {
@@ -1243,8 +1245,8 @@ impl LapApp {
         if self.multi.owns_registry() { return ("Группа Android", design::VIOLET); }
         if self.multi.blocks_single() { return ("Подготовка группы", design::WARN); }
         if let Some(r) = &self.runtime {
-            return if !r.settings.headless { ("Окно входа", design::WARN) }
-                else if !r.ready { ("Не подтверждён", design::WARN) }
+            return if !r.ready { ("Не подтверждён", design::WARN) }
+                else if !r.settings.headless { ("Процесс запущен", design::WARN) }
                 else { ("Канал в фоне", design::ACCENT) };
         }
         if self.incident!=Incident::NoIncident && !self.busy {

@@ -167,7 +167,7 @@ impl LapApp {
     pub(super) fn login_trouble(&mut self, ui: &mut egui::Ui, active: bool) {
         let software = self.observed_graphics == VisibleGraphicsObservation::SoftwareAdapterReported;
         if software {
-            ui.label(egui::RichText::new("SDK сообщает о программной графике").color(design::WARN).size(12.5));
+            ui.label(egui::RichText::new(if active {"SDK сообщает о программной графике"} else {"Прошлый запуск: программная графика"}).color(design::WARN).size(12.5));
         }
         // Keep the main screen uncluttered; explicit troubleshooting does not
         // change the active renderer, inspect Google credentials or restart.
