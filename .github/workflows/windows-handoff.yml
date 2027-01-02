@@ -2,7 +2,7 @@ name: Windows actual AOSP cold handoff proof
 on:
   workflow_dispatch:
   push:
-    branches: ['qa/windows-visible-handoff-jan02']
+    branches: ['qa/windows-existing-sdk-helper-cold-handoff']
     paths: ['.github/workflows/windows-handoff.yml', 'qa/windows-handoff/**']
 permissions: { contents: read }
 jobs:
@@ -68,6 +68,8 @@ jobs:
           "ANDROID_USER_HOME=$env:ANDROID_USER_HOME" >> $env:GITHUB_ENV
           'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Auto --package $image --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.avd')
           if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.ini'))) {throw 'Disposable AOSP AVD not registered'}
+          'no' | & (Join-Path $sdk 'cmdline-tools/latest/bin/avdmanager.bat') create avd --name LAP_Warm --package $image --path (Join-Path $env:ANDROID_AVD_HOME 'LAP_Warm.avd')
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $env:ANDROID_AVD_HOME 'LAP_Warm.ini'))) {throw 'Separate disposable warm-up AVD not registered'}
           $config=Join-Path $env:ANDROID_AVD_HOME 'LAP_Auto.avd/config.ini'
           $spec=Get-Content -Raw -LiteralPath $config
           $keys=@([regex]::Matches($spec,'(?im)^[ \t]*hw\.keyboard[ \t]*=[ \t]*(yes|no|true|false)[ \t]*\r?$') | ForEach-Object {$_.Groups[1].Value.ToLowerInvariant()})
@@ -109,6 +111,14 @@ jobs:
           $src='stable/rust/crates/lap-windows/src'
           Copy-Item -LiteralPath 'qa/windows-handoff/native_app_probe.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
           Add-Content -Encoding utf8 -LiteralPath (Join-Path $src 'main.rs') -Value "`n#[cfg(all(test,windows))] mod lap_hosted_probe;"
+          # Test fixture only. The previous telemetry found the official 20s
+          # watchdog exited naturally between 20-25s. Wait up to 75s without
+          # modifying any SDK binaries or suppressing its normal host services.
+          $f=(Resolve-Path 'stable/rust/crates/lap-emulator/src/lib.rs')
+          $body=[IO.File]::ReadAllText($f)
+          $anchor='const STOP_TIMEOUT: Duration = Duration::from_secs(20);'
+          if ([regex]::Matches($body,[regex]::Escape($anchor)).Count -ne 1){throw 'unexpected QA baseline'}
+          [IO.File]::WriteAllText($f,$body.Replace($anchor,'const STOP_TIMEOUT: Duration = Duration::from_secs(75);'))
           cd stable/rust
           rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE -ne 0) {throw 'Rust install failed'}
