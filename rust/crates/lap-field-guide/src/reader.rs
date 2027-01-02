@@ -32,6 +32,11 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
     let mut target:Option<Finding>=None;
     let mut conflict=false;
     let mut readings=ConsistentReadings::default();
+    let mut tutorial_consensus=TutorialConsensus::default();
+    let mut receipt=None;
+    // At most once, even when the general reader uses several scales or OCR modes.
+    let tutorial_mode=matches!(focus,Focus::Any|Focus::Tutorial);
+    let additional=if tutorial_mode {crate::tutorial::supplement(&Frame{width,height,rgba:pixels,words:&[]},provider,&active)} else {Vec::new()};
 
     let mut passes=vec![(fit,true,false),((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),false,false),
         ((o::MAX_CROP_PIXELS as f64/band as f64).sqrt().min(2.0),true,true)];
@@ -64,20 +69,26 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
         }).collect::<Vec<_>>();
         let f=Frame{width,height,rgba:pixels,words:&words};
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
-        if green {
+        if green && focus!=Focus::Tutorial {
             if let Some(extra)=crate::city::prerequisite_words(&f,provider){words.extend(extra);}
-        }else{
+        }else if !green && focus!=Focus::Tutorial{
             let mut extra=crate::survivors::supplement(&f,provider);
             if matches!(focus,Focus::Expedition|Focus::Any){extra.extend(crate::caravan::supplement(&f,provider));}
             crate::survivors::merge_supplement(&mut words,extra);
         }
         if !active(){return Err("Локальная сессия закрыта или время анализа истекло.");}
+        if !additional.is_empty(){crate::survivors::merge_supplement(&mut words,additional.clone());}
         let f=Frame{width,height,rgba:pixels,words:&words};
-        if let Some(result)=crate::inspect_focused(&f,focus) {
+        let candidate=crate::inspect_focused(&f,focus);
+        if tutorial_mode {
+            let tutorial=if focus==Focus::Tutorial {candidate}else{crate::tutorial::inspect(&f)};
+            tutorial_consensus.observe(tutorial, candidate);
+        }
+        if let Some(result)=candidate {
             readings.observe(result);
             // The after-state has precedence over a partially visible underlying
             // panel. Don't lose an explicit receipt behind a weaker earlier pass.
-            if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"|"Город: несколько видов продукции"){return Ok(Some(result));}
+            if matches!(result.scene,"Выжившие распределены"|"Награды тайной операции"|"Город: несколько видов продукции"){if !tutorial_mode{return Ok(Some(result));} receipt.get_or_insert(result);}
             if let Some(t)=result.target{
                 if let Some(prev)=target{
                     if prev.scene!=result.scene || prev.target.is_some_and(|p|p.label!=t.label ||
@@ -87,7 +98,21 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
             if seen.is_none(){seen=Some(Finding{target:None,..result});}
         }
     }
-    Ok(if conflict{None}else{target.or(seen).map(|mut f|{ f.measurement=readings.for_scene(f.scene); f })})
+    Ok(if tutorial_consensus.conflict{None}else if receipt.is_some(){receipt}else if conflict{None}else{target.or(seen).map(|mut f|{ f.measurement=readings.for_scene(f.scene); f })})
+}
+// A known tutorial frame makes conflicting typed OCR passes indeterminate.
+#[derive(Default)]
+struct TutorialConsensus { first:Option<crate::tutorial::Stage>, unrelated:bool, conflict:bool }
+impl TutorialConsensus {
+    fn observe(&mut self, tutorial:Option<Finding>, candidate:Option<Finding>) {
+        if let Some(stage)=tutorial.as_ref().and_then(crate::tutorial::stage_of) {
+            // None from generic inspect on a positive tutorial means a same-pass collision.
+            if self.first.is_some_and(|s|s!=stage)||candidate.as_ref().and_then(crate::tutorial::stage_of)!=Some(stage){self.conflict=true;}
+            self.first=Some(stage);
+        }
+        self.unrelated|=candidate.is_some_and(|f|crate::tutorial::stage_of(&f).is_none());
+        self.conflict|=self.first.is_some() && self.unrelated;
+    }
 }
 // Two consistent layout/scale passes are required even for a typed local number.
 // A disagreeing high-confidence pass suppresses it, rather than choosing a favourite.
@@ -197,4 +222,22 @@ pub fn packaged_smoke()->bool {
                 .is_ok_and(|r|r.lines.into_iter().flat_map(|l|l.words).map(|w|w.text).collect::<String>()==expected);
             exact&&read(w,h,img.as_raw(),&p).is_ok_and(|r|r.is_none())
         })
+}
+
+#[cfg(test)]
+mod tutorial_agreement_tests {
+    use super::*;
+    use crate::tutorial::Stage;
+    fn finding(s: Stage)->Finding {Finding{scene:s.label_ru(),detail:s.guidance_ru(),target:None,measurement:None}}
+    #[test]fn preserves_agreement_and_abstains_on_contradictory_types(){
+        let medicine=Some(finding(Stage::MedicineObjective));
+        let waiting=Some(finding(Stage::MedicineWait));
+        let unrelated=Some(Finding{scene:"Другая сцена",detail:"",target:Some(crate::Target{x:4,y:3,label:"Тест"}),measurement:None});
+        let mut equal=TutorialConsensus::default();
+        for pair in [(medicine,medicine),(None,None),(medicine,medicine)]{equal.observe(pair.0,pair.1);}
+        assert!(!equal.conflict);
+        for pair in [[(medicine,medicine),(waiting,waiting)],[(medicine,medicine),(None,unrelated)],[(None,unrelated),(medicine,medicine)],[(medicine,None),(medicine,medicine)]]{
+            let mut s=TutorialConsensus::default();for item in pair{s.observe(item.0,item.1);}assert!(s.conflict);
+        }
+    }
 }
