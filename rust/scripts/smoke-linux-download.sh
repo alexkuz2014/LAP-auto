@@ -20,7 +20,7 @@ trap 'rm -rf -- "$scratch"' EXIT
     required=(SHA256SUMS lap-auto-linux lap-multi-check README.md
         docs/RUST-RUNTIME.md docs/SAAS-ARCHITECTURE.md docs/MULTI-RUNTIME.md
         docs/AUTOMATION.md docs/RESOURCE-SOURCES.md docs/GAMEPLAY.md
-        docs/TELEGRAM-SETUP.md docs/PLAN-TRANSFER.md docs/multi-telegram-preview.md docs/windows-sdk-repair.md)
+        docs/TELEGRAM-SETUP.md docs/PLAN-TRANSFER.md docs/multi-telegram-preview.md docs/windows-sdk-repair.md docs/windows-input-and-graphics.md)
     # Exact expected reference files from the same commit, never from untrusted artifact paths.
     for src in "$repo_root"/docs/gameplay/*.md; do
         [[ -f $src ]] || exit 1
