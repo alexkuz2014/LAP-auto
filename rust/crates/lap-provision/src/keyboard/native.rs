@@ -1,7 +1,9 @@
 use super::*;
 use std::io::ErrorKind;
+// The legacy winapi 0.3 declaration omits this function’s BOOL return.
+use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 use std::os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle};
-use winapi::um::{fileapi::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION},winbase::{ReplaceFileW,MoveFileW,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT},winnt::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
+use winapi::um::{fileapi::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION},winbase::{MoveFileW,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT},winnt::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
 
 fn ordinary(f:&File,dir:bool)->Result<(),ProvisionError>{
     let md=f.metadata().map_err(|_|err(BAD))?;
