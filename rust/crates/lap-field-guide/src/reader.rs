@@ -33,6 +33,7 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
     let mut conflict=false;
     let mut readings=ConsistentReadings::default();
     let mut tutorial_consensus=TutorialConsensus::default();
+    let mut expedition_consensus=ExpeditionConsensus::default();
     let mut receipt=None;
     // At most once, even when the general reader uses several scales or OCR modes.
     let tutorial_mode=matches!(focus,Focus::Any|Focus::Tutorial);
@@ -85,6 +86,7 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
             tutorial_consensus.observe(tutorial, candidate);
             tutorial_consensus.blocker(crate::tutorial::blocking_overlay(&f));
         }
+        if focus==Focus::Expedition {expedition_consensus.observe(candidate);}
         if let Some(result)=candidate {
             readings.observe(result);
             // The after-state has precedence over a partially visible underlying
@@ -99,7 +101,31 @@ pub fn read_focused_while(width:u32,height:u32,pixels:&[u8],provider:&TesseractP
             if seen.is_none(){seen=Some(Finding{target:None,..result});}
         }
     }
-    Ok(if tutorial_consensus.conflict{None}else if receipt.is_some(){receipt}else if conflict{None}else{target.or(seen).map(|mut f|{ f.measurement=readings.for_scene(f.scene); f })})
+    Ok(if tutorial_consensus.conflict || expedition_consensus.conflict{None}else if receipt.is_some(){receipt}else if conflict{None}else{target.or(seen).map(|mut f|{ f.measurement=readings.for_scene(f.scene); f })})
+}
+// OCR modes run independently. A missing reading is not another scene; two
+// different suggested expedition panels from the *same pixels* are ambiguous.
+#[derive(Default)]
+struct ExpeditionConsensus { first: Option<&'static str>, conflict: bool }
+impl ExpeditionConsensus {
+    fn observe(&mut self, hit: Option<Finding>) {
+        if let Some(f) = hit {
+            if self.first.is_some_and(|s| s != f.scene) { self.conflict = true; }
+            self.first = Some(f.scene);
+        }
+    }
+}
+#[cfg(test)]
+mod expedition_consensus_test {
+    use super::*;
+    #[test]
+    fn contradictory_modes_do_not_select_the_first_rally_scene() {
+        let f = |scene| Some(Finding { scene, detail:"", measurement:None, target:None });
+        let mut c = ExpeditionConsensus::default();
+        for hit in [f("card"),None,f("card")] { c.observe(hit); }
+        assert!(!c.conflict);
+        for hit in [f("mail"),f("card"),None] { c.observe(hit); assert!(c.conflict); }
+    }
 }
 // A known tutorial frame makes conflicting typed OCR passes indeterminate.
 #[derive(Default)]
@@ -149,7 +175,8 @@ pub fn compare_pngs_focused(before:&Path,after:&Path,p:&TesseractProvider,focus:
 pub fn read_png_sized(path:&Path,p:&TesseractProvider)->Result<((u32,u32),Option<Finding>),&'static str>{
     read_png_sized_focused(path,p,Focus::Any)
 }
-fn read_png_sized_focused(path:&Path,p:&TesseractProvider,focus:Focus)->Result<((u32,u32),Option<Finding>),&'static str>{
+/// Decode and inspect the same bounded file descriptor; dimensions and finding belong to one frame.
+pub fn read_png_sized_focused(path:&Path,p:&TesseractProvider,focus:Focus)->Result<((u32,u32),Option<Finding>),&'static str>{
     use std::io::{Read,Cursor};
     #[cfg(not(unix))] use std::fs::File;
     #[cfg(windows)]

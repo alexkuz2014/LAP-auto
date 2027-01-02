@@ -73,6 +73,11 @@ expect_exit 2 bin/lap-auto-linux "--check-build=$GITHUB_SHA" --start
 # including on the ARM64 package with no OCR installed. No user's image needed.
 expect_exit 0 bin/lap-auto-linux --help
 grep -Fq -- '--compare-tutorial BEFORE.png AFTER.png en|ru' stdout
+grep -Fq -- '--compare-expedition BEFORE.png AFTER.png en|ru' stdout
+expect_exit 2 bin/lap-auto-linux --compare-expedition a.png b.png xx
+expect_exit 1 bin/lap-auto-linux --compare-expedition PRIVATE-FRAME.png b.png ru
+grep -Fq 'обычных локальных PNG' stderr
+if grep -Fq 'PRIVATE-FRAME' stderr; then exit 1; fi
 expect_exit 1 bin/lap-auto-linux --inspect-game-image PRIVATE-FRAME.png en tutorial
 grep -Fq 'обычный локальный файл' stderr
 if grep -Fq 'PRIVATE-FRAME' stderr; then exit 1; fi

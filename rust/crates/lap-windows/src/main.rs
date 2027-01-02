@@ -4,6 +4,7 @@
 
 mod design;
 mod field_ui;
+mod home_inspection;
 mod native_file_dialog;
 mod home_ui;
 mod login_repaint;
@@ -176,6 +177,7 @@ enum Work {
     Barrier(u64),
     Refresh(u64),
     InspectGame(u64, GameLanguage, lap_field_guide::Focus),
+    ReadHint(u64, Arc<ManagedEmulator>, GameLanguage, lap_field_guide::Focus),
     Tap(u64, u32, u32),
     Swipe(u64, u32, u32, u32, u32),
     Key(u64, ControlKey),
@@ -212,6 +214,7 @@ enum Event {
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
+    ReadHint(u64,field_ui::Answer),
     LocalAction(u64, bool),
     BotStopped(Result<(), TelegramReceiverIssue>),
     PairingReady(String),
@@ -512,6 +515,12 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     .and_then(PreviewPixels::decode);
                 if privacy.preview(epoch) { let _ = tx.send(Event::Frame(epoch, result)); }
             }
+            Work::ReadHint(epoch,target,lang,focus) => {
+                let answer=home_inspection::read_hint(runtime.as_ref(),&target,&privacy,epoch,lang,focus);
+                if privacy.mode()==home_inspection::READ_HINT && privacy.epoch()==epoch {
+                    let _=tx.send(Event::ReadHint(epoch,answer));
+                }
+            }
             Work::InspectGame(epoch,lang,focus) => {
                 let result = local_call(&runtime,&privacy,epoch,|c|c.screenshot()).and_then(PreviewPixels::decode)
                     .map(|px| {
@@ -581,6 +590,7 @@ struct LapApp {
     multi:MultiUi,
     local_ui: LocalUi,
     guide:field_ui::Guide,
+    home_inspector:home_inspection::HomeInspector,
     local_session: Option<Arc<LocalSaas>>,
     link_ui: LinkUi,
     local_worker: Option<Sender<LocalWork>>,
@@ -604,6 +614,7 @@ struct LapApp {
     emulator_path: String,
     avd_name: String,
     avd_choices: Vec<String>,
+    require_manual_avd_choice: bool,
     grpc_port: String,
     token: String,
     allowed: String,
@@ -664,12 +675,12 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            home_inspector:Default::default(),guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
             provision_stop: None, avd_root: None,
-            emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), grpc_port: "0".into(),
+            emulator_path: default_emulator_path(), avd_name: String::new(), avd_choices: Vec::new(), require_manual_avd_choice: false, grpc_port: "0".into(),
             token: String::new(), allowed: String::new(), tracker_enabled: false, tracker_key: String::new(), runtime: None, privacy, worker,
             worker_join: Some(join), rx, tx, bot_state: BotState::Stopped, bot_stop: None,
             pairing_stop: None, pairing_command: None, pairing_id: None, telegram_issue: None,
@@ -910,6 +921,7 @@ impl LapApp {
     }
     fn apply_window_action(&mut self,action:WindowAction,ctx:&egui::Context){
         if matches!(action,WindowAction::HideToTray|WindowAction::Minimize|WindowAction::Exit){
+            self.close_home_inspection();
             self.local_ui.suspend_lab();
             if self.privacy.mode()==PREVIEW{self.close_preview();}
             self.multi.close_preview();
@@ -1053,16 +1065,25 @@ impl LapApp {
                         continue;
                     }
                     match result {
-                        Ok(names) if names.is_empty() => {
-                            self.avd_choices.clear();
-                            self.status = "Существующие AVD не найдены. Создайте устройство в Android Studio → Device Manager.".into();
-                        }
                         Ok(names) => {
+                            let old = self.avd_name.trim();
+                            let missing = !old.is_empty() && !names.iter().any(|name| name == old);
                             self.avd_choices = names;
-                            if self.avd_choices.len() == 1 && self.avd_name.trim().is_empty() {
+                            if missing {
+                                // A successful refresh disproves the old selection.
+                                // Do not silently substitute even a sole remaining guest.
+                                self.avd_name.clear();
+                                self.manual_binding_changed();
+                            } else if !self.require_manual_avd_choice && self.avd_choices.len() == 1 && old.is_empty() {
                                 self.avd_name = self.avd_choices[0].clone();
                             }
-                            self.status = format!("Найдено AVD: {}. Проверьте выбор перед запуском.", self.avd_choices.len());
+                            self.status = if self.avd_choices.is_empty() {
+                                "Существующие AVD не найдены. Создайте устройство в Android Studio → Device Manager.".into()
+                            } else if missing {
+                                "Прежнего AVD больше нет в списке. Выберите нужный профиль перед запуском.".into()
+                            } else {
+                                format!("Найдено AVD: {}. Проверьте выбор перед запуском.", self.avd_choices.len())
+                            };
                         }
                         Err(_) => {
                             self.avd_choices.clear();
@@ -1114,6 +1135,7 @@ impl LapApp {
                     self.privacy.set(PREVIEW); self.busy = false;
                     self.status = "Локальный просмотр: Telegram остановлен. Нажмите «Обновить кадр».".into();
                 }
+                Event::ReadHint(epoch,answer)=>self.receive_home_hint(epoch,answer),
                 Event::GameFrame(epoch,result) if self.privacy.preview(epoch)=>{
                     self.preview_busy=false;
                     match result{
@@ -1231,7 +1253,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab != tab { self.host_budget.hide(); }
+        if self.tab != tab { self.close_home_inspection(); self.host_budget.hide(); }
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Settings && tab != Tab::Settings { self.local_ui.suspend_lab(); self.guide.reset(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
@@ -1306,33 +1328,52 @@ impl LapApp {
         let folder=self.dev.lock().ok().and_then(|v|v.as_ref().map(|log|log.folder().to_owned()));
         support_ui::draw(ui,folder.as_deref(),self.incident,self.detail,&mut self.support_feedback);
     }
+    // A name (and a pinned port) identifies a guest only within its SDK/AVD
+    // directory. Never carry that implicit selection across storage sources.
+    // These controls are editable only while the single runtime is stopped.
+    fn manual_source_changed(&mut self) {
+        self.avd_root = None;
+        self.avd_choices.clear();
+        self.avd_name.clear();
+        self.manual_binding_changed();
+        self.status = "Источник AVD изменён. Найдите или введите имя профиля заново.".into();
+    }
+    fn manual_binding_changed(&mut self) {
+        // Subsequent refreshes must not reverse the explicit deselection.
+        self.require_manual_avd_choice = true;
+        self.grpc_port = "0".into();
+        self.setup = SetupState::Unknown;
+        self.keyboard = Default::default();
+        self.last_launch_headless = None;
+        self.begin_attempt(); // old diagnostics do not describe the new target
+    }
     fn manual_sdk(&mut self, ui:&mut egui::Ui) {
         let editable=self.runtime.is_none()&&!self.busy;
         ui.add_enabled_ui(editable, |ui| {
             design::muted(ui,"Путь к emulator.exe из Android SDK");
             if ui.add(egui::TextEdit::singleline(&mut self.emulator_path).desired_width(ui.available_width()).hint_text("Путь Android SDK")).changed() {
-                self.avd_choices.clear(); self.avd_root=None; self.setup=SetupState::Unknown;
+                self.manual_source_changed();
             }
             if self.avd_root.is_some() {
                 design::muted(ui,"Выбрана локальная управляемая папка AVD. Поиск выполняется именно в ней.");
                 if design::action(ui,"Стандартная папка AVD",Icon::Close,false,true).clicked() {
-                    self.avd_root=None;self.avd_choices.clear();self.setup=SetupState::Unknown;
+                    self.manual_source_changed();
                 }
             }
             if design::action(ui,"Найти AVD",Icon::Search,false,!self.emulator_path.trim().is_empty()).clicked() { self.discover_avds(); }
             design::muted(ui,"Имя существующего AVD");
+            let mut profile_changed = false;
             if !self.avd_choices.is_empty() {
                 egui::ComboBox::from_id_salt("portrait-avd-choice").width(ui.available_width())
                     .selected_text(if self.avd_name.is_empty(){"Выберите AVD"}else{self.avd_name.as_str()})
                     .show_ui(ui, |ui| {
                         for name in &self.avd_choices {
-                            if ui.selectable_value(&mut self.avd_name,name.clone(),name.as_str()).changed() { self.setup=SetupState::Unknown; }
+                            profile_changed |= ui.selectable_value(&mut self.avd_name,name.clone(),name.as_str()).changed();
                         }
                     });
             }
-            if ui.add(egui::TextEdit::singleline(&mut self.avd_name).desired_width(ui.available_width()).hint_text("Имя AVD")).changed() {
-                self.setup=SetupState::Unknown;
-            }
+            profile_changed |= ui.add(egui::TextEdit::singleline(&mut self.avd_name).desired_width(ui.available_width()).hint_text("Имя AVD")).changed();
+            if profile_changed { self.manual_binding_changed(); }
             design::muted(ui,"Ожидаемый локальный gRPC-порт · 0 = авто");
             ui.add(egui::TextEdit::singleline(&mut self.grpc_port).desired_width(ui.available_width()));
             ui.hyperlink_to("Документация Android Studio / AVD","https://developer.android.com/studio/run/managing-avds");
@@ -1343,7 +1384,7 @@ impl LapApp {
             if design::action(ui,"Видимый Google-вход",Icon::Shield,false,ready).clicked(){self.request_launch(false);}
         }
     }
-    fn overview_view(&mut self,ui:&mut egui::Ui){self.simple_home(ui);}
+    fn overview_view(&mut self,ui:&mut egui::Ui){if self.home_inspector.open{self.home_inspection_view(ui);}else{self.simple_home(ui);}}
     fn device_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         if self.multi.owns_registry(){self.multi_view=true;}
         if self.multi_view {
@@ -1528,7 +1569,7 @@ impl LapApp {
     fn render(&mut self,ctx:&egui::Context)->(f32,f32){
         self.drain_events(ctx);
         self.multi.drain(ctx);
-        if ctx.input(|i|i.viewport().minimized==Some(true)){self.multi.close_preview();}
+        if ctx.input(|i|i.viewport().minimized==Some(true)){self.close_home_inspection();self.multi.close_preview();}
         // Bot settings are immutable while running. If a changed identity set
         // is ever observed, revoke and stop rather than leave a stale route.
         if self.bot_state==BotState::Running&&!self.link_ui.allowlist_matches(parse_allowlist(self.allowed.trim()).ok().as_ref()){
@@ -1682,6 +1723,7 @@ mod tests {
             }]);
         }
     }
+    mod home_inspect_tests { include!("home_inspect_tests.rs"); }
     #[test]
     fn portrait_home_routes_real_clicks_without_android_or_a_token() {
         for w in [360.,390.,420.] {
@@ -2267,7 +2309,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let privacy = Arc::new(Privacy::default());
         let remote = RemoteControl { inner: fake.clone(), privacy: privacy.clone() };
-        for mode in [IDLE, LOGIN, PREVIEW, TRANSITION] {
+        for mode in [IDLE, LOGIN, PREVIEW, TRANSITION, home_inspection::READ_HINT] {
             privacy.set(mode);
             assert!(remote.screenshot().is_err()); assert!(remote.tap(0,0).is_err());
             assert!(remote.swipe(0,0,1,1,300).is_err()); assert!(remote.key(ControlKey::Home).is_err());
@@ -2378,3 +2420,6 @@ mod tests {
         assert_eq!(pixel_at(rect,egui::pos2(-10.0,-20.0),1080,1920),(0,0));
     }
 }
+
+#[cfg(test)]
+mod avd_source_tests;

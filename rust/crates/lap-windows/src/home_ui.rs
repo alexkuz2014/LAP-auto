@@ -176,6 +176,7 @@ impl LapApp {
         });
         // Telegram remains in Settings, but is not a second setup task
         // while the user is trying to recover the Android process.
+        if self.tab==Tab::Overview && ui.link("Разобрать игровой экран").clicked(){self.open_home_inspection();}
         if recovering { return; }
         design::card(ui,|ui|{
             design::title(ui,Icon::Bot,"Telegram");
