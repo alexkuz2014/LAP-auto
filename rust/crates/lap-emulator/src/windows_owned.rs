@@ -149,8 +149,36 @@ impl Drop for HandleAttributes {
     fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.list); } }
 }
 
+// Only the retained Job handle is shared with bounded RPC witnesses. Kernel
+// queries may run concurrently; Arc keeps the handle valid until all queries
+// finish, and OwnedHandle closes it exactly once.
+struct JobHandle(OwnedHandle);
+unsafe impl Sync for JobHandle {}
+
+#[derive(Clone)]
+pub(super) struct JobWitness(Arc<JobHandle>);
+impl PartialEq for JobWitness {
+    fn eq(&self,other:&Self)->bool { Arc::ptr_eq(&self.0,&other.0) }
+}
+impl Eq for JobWitness {}
+impl JobWitness {
+    pub(super) fn contains_live_pid(&self,pid:u32)->Result<bool,ControlError> {
+        if pid==0 {return Ok(false);}
+        let process=OwnedHandle::new(unsafe {OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,0,pid)},"Could not open the advertised owned worker for membership verification.")?;
+        let mut member=0;
+        if unsafe {IsProcessInJob(process.0,self.0.0.0,&mut member)}==0 {
+            return Err(err("Could not verify the advertised worker's owned job membership."));
+        }
+        match unsafe {WaitForSingleObject(process.0,0)} {
+            WAIT_TIMEOUT=>Ok(member!=0),
+            WAIT_OBJECT_0=>Ok(false),
+            _=>Err(err("Could not verify owned worker liveness.")),
+        }
+    }
+}
+
 pub(super) struct WindowsOwnedChild {
-    job: OwnedHandle,
+    job: Arc<JobHandle>,
     launcher: OwnedHandle,
     pub(super) capture: Arc<Capture>,
 }
@@ -223,7 +251,7 @@ impl WindowsOwnedChild {
         }
         drop(primary);
         drop(write);
-        Ok(Self { job, launcher: child, capture })
+        Ok(Self { job: Arc::new(JobHandle(job)), launcher: child, capture })
     }
     pub(super) fn launcher_exit_code(&self)->Option<i32>{
         if unsafe{WaitForSingleObject(self.launcher.0,0)}!=WAIT_OBJECT_0{return None;}
@@ -234,7 +262,7 @@ impl WindowsOwnedChild {
     pub(super) fn is_exited(&self) -> Result<bool, ControlError> {
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: retained exact owned job and accurately sized output buffer.
-        if unsafe { QueryInformationJobObject(self.job.0, JobObjectBasicAccountingInformation,
+        if unsafe { QueryInformationJobObject(self.job.0.0, JobObjectBasicAccountingInformation,
             &mut info as *mut _ as _, std::mem::size_of_val(&info) as u32, ptr::null_mut()) } == 0 {
             return Err(err("Could not verify owned Windows emulator job state."));
         }
@@ -243,20 +271,13 @@ impl WindowsOwnedChild {
     /// Open only the advertised PID read-only; verify membership of the exact
     /// retained private job while the process handle is live (not merely any job).
     pub(super) fn contains_live_pid(&self, pid: u32) -> Result<bool, ControlError> {
-        if pid == 0 { return Ok(false); }
-        if self.is_exited()? { return Ok(false); }
-        // SAFETY: query+synchronize only; no process write/terminate permission.
-        let process = OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) }, "Could not open the advertised owned worker for membership verification.")?;
-        let mut member = 0;
-        if unsafe { IsProcessInJob(process.0, self.job.0, &mut member) } == 0 {
-            return Err(err("Could not verify the advertised worker's owned job membership."));
-        }
-        let live = unsafe { WaitForSingleObject(process.0, 0) };
-        match live { WAIT_TIMEOUT => Ok(member != 0), WAIT_OBJECT_0 => Ok(false), _ => Err(err("Could not verify owned worker liveness.")) }
+        if self.is_exited()? {return Ok(false);}
+        self.witness().contains_live_pid(pid)
     }
+    pub(super) fn witness(&self)->JobWitness {JobWitness(self.job.clone())}
     pub(super) fn terminate_and_wait(&self, timeout: Duration) -> Result<(), ControlError> {
         if self.is_exited()? { return Ok(()); }
-        if unsafe { TerminateJobObject(self.job.0, 1) } == 0 && !self.is_exited()? {
+        if unsafe { TerminateJobObject(self.job.0.0, 1) } == 0 && !self.is_exited()? {
             return Err(err("Could not terminate the owned Windows emulator job."));
         }
         let deadline = Instant::now() + timeout;
