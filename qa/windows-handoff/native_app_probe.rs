@@ -74,7 +74,7 @@ fn wait_phrase(ctl:&ManagedEmulator,a:&str,b:Option<&str>,context:&[&str],scroll
     }
     panic!("expected safe guest control not observed: {a}")
 }
-fn verify_timeout(ctl:&ManagedEmulator){
+fn observe_timeout(ctl:&ManagedEmulator,expected:&str,change_to:Option<&str>){
     wait_ready(ctl);
     ctl.key(ControlKey::Home).unwrap();thread::sleep(Duration::from_secs(2));
     let (_,w,h)=words(ctl);ctl.swipe(w/2,h*83/100,w/2,h/5,450).unwrap();
@@ -82,11 +82,25 @@ fn verify_timeout(ctl:&ManagedEmulator){
     ctl.tap(settings.cx,settings.cy).unwrap();thread::sleep(Duration::from_secs(1));
     let display=wait_phrase(ctl,"display",None,&["settings","battery","storage","notifications","sound","network","apps"],true);
     ctl.tap(display.cx,display.cy).unwrap();thread::sleep(Duration::from_secs(1));
-    let _=wait_phrase(ctl,"screen",Some("timeout"),&["display","brightness","theme","colors","font"],true);
+    let timeout=wait_phrase(ctl,"screen",Some("timeout"),&["display","brightness","theme","colors","font"],true);
+    verify_summary(ctl,expected);
+    println!("VERIFIED authenticated local frame contains Display's {expected}-minute timeout after cold boot.");
+    if let Some(new_marker)=change_to{
+        ctl.tap(timeout.cx,timeout.cy).unwrap();thread::sleep(Duration::from_millis(800));
+        let p=wait_phrase(ctl,new_marker,Some("minutes"),&["seconds","minute","minutes","timeout"],true);
+        ctl.tap(p.cx,p.cy).unwrap();thread::sleep(Duration::from_secs(1));
+        let (v,_,_)=words(ctl);
+        if phrase(&v,"15",Some("seconds")).is_some()||phrase(&v,"30",Some("seconds")).is_some(){ctl.key(ControlKey::Back).unwrap();thread::sleep(Duration::from_secs(1));}
+        let _=wait_phrase(ctl,"screen",Some("timeout"),&["display","brightness","theme","colors","font"],true);
+        verify_summary(ctl,new_marker);
+        println!("VERIFIED benign headless setting changed to {new_marker} minutes before actual Home stop.");
+    }
+}
+fn verify_summary(ctl:&ManagedEmulator,expected:&str){
     let (v,_,_)=words(ctl);
-    assert!(phrase(&v,"10",Some("minutes")).is_some(),"persisted 10-minute settings summary not observed");
+    assert!(phrase(&v,"screen",Some("timeout")).is_some()&&contains(&v,&["display","theme","font","brightness","colors"]),"not the Settings Display screen");
+    assert!(phrase(&v,expected,Some("minutes")).is_some(),"persisted timeout summary not observed");
     assert!(!phrase(&v,"15",Some("seconds")).is_some()&&!phrase(&v,"30",Some("seconds")).is_some(),"option list is not proof of selected timeout");
-    println!("VERIFIED authenticated local frame contains Display's 10-minute timeout summary after cold guest boot.");
 }
 #[test]
 #[ignore="explicit disposable Windows AOSP only; real visible-to-headless state preservation"]
@@ -123,7 +137,7 @@ fn real_visible_to_headless_handoff(){
         let status=app.incident.summary(app.detail);
         let hidden=app.runtime.as_ref().filter(|r|r.ready&&r.settings.headless).map(|r|r.control.clone())
             .unwrap_or_else(||panic!("actual hidden launch is not confirmed: {status}"));
-        verify_timeout(&hidden);
+        observe_timeout(&hidden,if second_boot{"5"}else{"10"},if second_boot{None}else{Some("5")});
         if second_boot {println!("VERIFIED durable setting also survived a separate headless shutdown and cold relaunch.");}
         click(&mut app,&ctx,&["Остановить Android"]);pump(&mut app,&ctx);
         assert!(app.runtime.is_none()&&!hidden.is_owned_running().unwrap(),"app did not verify normal full shutdown; do not relaunch");

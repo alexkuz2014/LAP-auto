@@ -13,14 +13,14 @@ jobs:
     env:
       LAP_DISPOSABLE_BOOT_CI: '1'
       LAP_QA_KEYBOARD: persist-test
-      LAP_HANDOFF_PHASE: visible-fixture
+      LAP_HANDOFF_PHASE: full
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 2ee899b
+          ref: 730aed3fbc663c4cd348c286a7d118393e037db3
           path: stable
           persist-credentials: false
       - name: Verify native toolchain and official x86_64 AOSP-only image
