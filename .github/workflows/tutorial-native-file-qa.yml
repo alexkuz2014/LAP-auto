@@ -1,0 +1,83 @@
+name: Read-only Windows tutorial screenshot replay
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/jan02-windows-tutorial-final-f6be208']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal
+      - uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+          key: lap-cargo-registry-v1-windows-2022-${{ runner.arch }}-1.101.0-${{ hashFiles('rust/Cargo.lock') }}
+      - uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: rust/target/debug
+          key: lap-windows-dependency-objects-v1-ci-windows-2022-${{ runner.arch }}-1.101.0-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml') }}
+      - name: Pinned public OCR kit and external game frames in disposable temp only
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.101.0 clean --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dir=Join-Path $env:RUNNER_TEMP 'lap-tutorial-public-qa'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          function FetchPinned($url, $name, $sha) {
+            $to=Join-Path $dir $name
+            Invoke-WebRequest -Uri $url -OutFile $to
+            if ((Get-FileHash -LiteralPath $to).Hash -ine $sha){throw "Pinned input mismatch ($name)"}
+            return $to
+          }
+          $zip=FetchPinned 'https://github.com/alexkuz2014/LAP-auto/releases/download/v0.2.0-preview.20270102.6ada06a/LAP-auto-Windows-x64-6ada06a.zip' 'prior.zip' '14967eef6f9e4dd194b29d2a2956ee355983acc51d381aa04233e3a9cb2c6a0a'
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $dir 'prior')
+          $ocr=@(Get-ChildItem (Join-Path $dir 'prior') -Recurse -File -Filter 'tesseract.exe')
+          if ($ocr.Count -ne 1 -or $ocr[0].Directory.Name -cne 'ocr') {throw 'Expected one pinned native OCR kit'}
+          "LAP_TEST_OCR_KIT=$($ocr[0].Directory.FullName)"|Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LAP_BUNDLED_OCR_SHA256=$((Get-FileHash -LiteralPath $ocr[0].FullName).Hash.ToLowerInvariant())"|Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          $base='https://cdn-bgp.bluestacks.com/blog-images/com.phs.global/LastAsylumPlague_Guide_BeginnersGuide_EN'
+          $end='_2026-03-03_11%3A58%3A18.png'
+          $a=FetchPinned ($base+'03'+$end) 'positive.png' '7f9fc6b950e79eb30a63d0a4d6a21c672927cd86ef567cf2633fa27bc1ad5e93'
+          $b=FetchPinned ($base+'04'+$end) 'negative.png' 'd344dcd6597178699be3d607d27161bdabaaccd800a640ba175e8f4e2988534b'
+          $c=FetchPinned 'https://lastasylum-guide.ru/img/lechebnica/ochered.webp' 'ru.webp' '9503d177cadf8124f48b25d872337d1b815d05776a1fedc106225a6c0e0e3e75'
+          $converted=Join-Path $dir 'ru-positive.png'
+          if (Get-Command magick -ErrorAction SilentlyContinue) {& magick $c "PNG24:$converted"}
+          elseif (Get-Command ffmpeg -ErrorAction SilentlyContinue){& ffmpeg -loglevel error -i $c -frames:v 1 -pix_fmt rgb24 $converted}
+          else {throw 'No local WebP-to-PNG decoder installed'}
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $converted)){throw 'WebP decode failed'}
+          "LAP_TEST_TUTORIAL_RUS_PNG=$converted"|Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LAP_TEST_TUTORIAL_POSITIVE_PNG=$a"|Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LAP_TEST_TUTORIAL_NEGATIVE_PNG=$b"|Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Drive the Windows inspector and read both original images with packaged OCR
+        run: |
+          $ErrorActionPreference='Stop'
+          $art=@(cargo +1.101.0 test --locked -p lap-windows --features multi-runtime --bin lap-auto --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $test=@($art|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'lap-auto' -and $_.profile.test -and $_.executable})
+          if ($test.Count -ne 1) {throw 'Expected one native Windows test harness'}
+          $portable=Join-Path $env:RUNNER_TEMP 'native replay harness'
+          New-Item -ItemType Directory -Path $portable | Out-Null
+          $exe=Join-Path $portable 'lap-tutorial-ui-test.exe'
+          Copy-Item -LiteralPath $test[0].executable -Destination $exe
+          Copy-Item -LiteralPath $env:LAP_TEST_OCR_KIT -Destination (Join-Path $portable 'ocr') -Recurse
+          & $exe --exact field_ui::tests::real_png_tutorial_picker_replay --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          & $exe --exact field_ui::tests::real_png_russian_tutorial_picker_replay --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          & $exe field_ui::tests
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
