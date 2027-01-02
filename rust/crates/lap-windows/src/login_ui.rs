@@ -52,12 +52,18 @@ pub(super) enum KeyboardWork { Inspect, Enable }
 #[derive(Default)]
 pub(super) struct KeyboardUi {
     needs_enable: Option<ProvisionedRuntime>,
+    uncertain: bool,
     pending_enable: Option<(u64, ProvisionedRuntime, VisibleGraphics)>,
 }
 
 impl KeyboardUi {
     pub(super) fn select(&mut self, target: &ProvisionedRuntime, state: ManagedKeyboardState) {
+        // Preserve only a previously identified target after an inconclusive
+        // repair. No second write or launch without another explicit click.
+        if state == ManagedKeyboardState::Unavailable && self.uncertain
+            && self.needs_enable.as_ref() == Some(target) { return; }
         self.needs_enable = (state == ManagedKeyboardState::NeedsEnable).then(|| target.clone());
+        self.uncertain = false;
     }
 }
 
@@ -91,7 +97,12 @@ impl LapApp {
             self.busy = false;
         }
         if self.privacy.mode() != IDLE || self.privacy.epoch() != epoch || !self.is_selected_keyboard_target(&target) { return; }
-        self.keyboard.select(&target,state);
+        if op == KeyboardWork::Enable && state == ManagedKeyboardState::Unavailable {
+            self.keyboard.needs_enable = Some(target.clone());
+            self.keyboard.uncertain = true;
+        } else {
+            self.keyboard.select(&target,state);
+        }
         if let (KeyboardWork::Enable, Some(mode)) = (op, requested) {
             if state == ManagedKeyboardState::Enabled && self.can_start_login() {
                 self.open_login_once(mode);
@@ -131,8 +142,14 @@ impl LapApp {
     pub(super) fn keyboard_repair_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(target) = self.repair_target() else { return false; };
         if !self.can_start_login() { return false; }
-        design::muted(ui, "В профиле LAP выключена клавиатура ПК. Кнопка включит её для этого профиля и откроет тот же Android.");
-        if design::action(ui,"Включить клавиатуру и войти",Icon::Play,true,true).clicked() {
+        let label = if self.keyboard.uncertain {
+            design::muted(ui, "Не удалось проверить результат. Если профиль открыт в другом окне Android, закройте его обычным способом. Повторная проверка включит клавиатуру, только если она выключена.");
+            "Проверить клавиатуру и войти"
+        } else {
+            design::muted(ui, "В профиле LAP выключена клавиатура ПК. Кнопка включит её для этого профиля и откроет тот же Android.");
+            "Включить клавиатуру и войти"
+        };
+        if design::action(ui,label,Icon::Play,true,true).clicked() {
             self.enable_and_open(target,self.next_visible_graphics);
         }
         if ui.link("Открыть без изменений").clicked() { self.open_login_once(self.next_visible_graphics); }
@@ -148,7 +165,7 @@ impl LapApp {
             if !self.can_start_login() { return; }
             let target = self.repair_target();
             let label = if target.is_some() {
-                design::muted(ui, "Включит клавиатуру ПК в этом профиле и запросит видеокарту для одного запуска окна. Скорость зависит от драйвера.");
+                design::muted(ui, "Проверит клавиатуру ПК и включит её, если она выключена. Запросит видеокарту только для этого запуска.");
                 "Войти с клавиатурой и видеокартой"
             } else {
                 design::muted(ui, "На один запуск попросим эмулятор использовать видеокарту вместо автоматического выбора. Настройки профиля не изменятся.");

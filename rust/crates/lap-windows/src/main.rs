@@ -1761,6 +1761,16 @@ mod tests {
             assert_eq!(app.next_visible_graphics,VisibleGraphics::Auto);
             if matches!(scenario,"reject"|"cancel") {
                 assert!(calls.try_recv().is_err() && app.runtime.is_none() && !app.busy);
+                if scenario=="reject" {
+                    let page=portrait_frame(&mut app,&ctx,width,vec![]);
+                    let retry="Проверить клавиатуру и войти";
+                    assert!(text_at(&page,retry).is_some() && text_at(&page,"Открыть без изменений").is_some());
+                    assert!(text_at(&page,"Включить клавиатуру и войти").is_none(),"do not present uncertain state as confirmed");
+                    assert!(calls.try_recv().is_err(),"no automatic retry");
+                    click_label(&mut app,&ctx,width,retry);
+                    assert!(matches!(calls.try_recv(),Ok(Work::Keyboard(_,ref t,Enable)) if *t==target));
+                    assert!(calls.try_recv().is_err(),"no launch until keyboard readback");
+                }
             } else {
                 assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.avd==target.avd_name && run.visible_graphics==VisibleGraphics::Host));
                 assert!(calls.try_recv().is_err());
