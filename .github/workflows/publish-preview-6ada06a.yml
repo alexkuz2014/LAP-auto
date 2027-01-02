@@ -1,0 +1,86 @@
+name: Publish verified 6ada06a preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-6ada06a']
+    paths: ['.github/workflows/publish-preview-6ada06a.yml']
+permissions: {}
+concurrency:
+  group: lap-release-6ada06a
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-6ada06a'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: '6ada06af8d315effce24eceedccb150c2ac44466'
+      SOURCE_RUN: '53249445014'
+      RELEASE_TAG: 'v0.2.0-preview.20270102.6ada06a'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18445419418 lap-auto-rust-windows-x64 14967eef6f9e4dd194b29d2a2956ee355983acc51d381aa04233e3a9cb2c6a0a 12218077 LAP-auto-Windows-x64-6ada06a.zip
+          fetch_archive 18445912239 lap-auto-rust-linux-x64 d8c2113dc162ccdddd40a318b21f0bad5c1bc16d378d21d8516b09a910865386 4104999 LAP-auto-Linux-x64-6ada06a.zip
+          fetch_archive 18446845138 lap-auto-rust-linux-arm64 53387278ee9eb2d4e5d65769bf6485107854561f66ec0d07a5045b71d498e9bc 4060850 LAP-auto-Linux-arm64-6ada06a.zip
+          sha256sum LAP-auto-Linux-arm64-6ada06a.zip LAP-auto-Linux-x64-6ada06a.zip LAP-auto-Windows-x64-6ada06a.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          **Windows: теперь видно не только запрошенный, но и подтверждённый программный рендерер.** Откройте Главная → **Окно тормозит или не печатает?**. Если официальный SDK сообщает об инициализации SwiftShader, LAP показывает это отдельной надписью и фиксирует только типизированное событие. Нет такой надписи — графика не определена, а не обязательно аппаратная. При чёрном экране доступен разовый режим совместимости после обычного закрытия окна. Выбор видеокарты — запрос, не доказательство конкретного GPU или FPS.
+
+          **Замер нагрузки ПК**: по вашему нажатию один раз проверяет CPU всего Windows и доступную/общую физическую ОЗУ. Кнопка копирует только числовые показатели или unavailable. Автоматического мониторинга, отправки, записи личных данных, изменения RAM/vCPU/разрешения Android нет.
+
+          **Вход и клавиатура.** Предыдущий безопасный ремонт сохранён: при выключенной физической клавиатуре в управляемом остановленном профиле кнопка «Включить клавиатуру и войти» сохраняет оригинальную конфигурацию и открывает тот же профиль. Для обновления закройте Android обычным способом, экспортируйте важный временный план, если он открыт, затем распакуйте весь Windows ZIP в отдельную папку. SDK и Android переустанавливать не надо.
+
+          **Проверено в настоящем Windows Server 2025 с Google Play API 35.** [Нативный тест](https://github.com/alexkuz2014/LAP-auto/actions/runs/53249384087/job/164902892929) подтвердил точную резервную копию штатного профиля с hw.keyboard=no после явного клика, сообщение о фактической программной графике и одну безопасную запись в локальном журнале, реальный однократный замер нагрузки и четырёхстрочное копирование без закрытия Android, штатное закрытие окна и правильную подпись о прошлом запуске. [Протокол](https://github.com/alexkuz2014/LAP-auto/blob/4b1af1272f0fd5d3c57a414e3aab435a6991bcba/docs/qa/2027-01-02-visible-observations.md). [Windows/Linux CI](https://github.com/alexkuz2014/LAP-auto/actions/runs/53249445116) и точные нативные ZIP прошли тесты. Google-аккаунт, игра, FPS на личном ноутбуке, дискретный GPU и многопрофильный фон не проверялись.
+
+          **Фоновый Android:** локальный канал не равен загруженному гостю, а загрузка гостя не равна входу в игру. Кнопка «Проверить состояние Android» явно запрашивает состояние. На тестовой ветке удалось запустить гостя и получить кадр, но дочерние процессы официального SDK оставались в Job после штатного shutdown, в том числе без автостарта adb. Неподтверждённое исправление не включено. [Отчёт диагностики](https://github.com/alexkuz2014/LAP-auto/blob/26b362ba96995952fea5d8edc9078d8de6493456/docs/qa/2027-01-02-windows-owned-helper-lifecycle.md).
+
+          Если игра показывает **[1051]**, откройте отдельную справку на Главной. Это ограничение самой игры: проверьте персонажа и его привязку в официальном мобильном клиенте. Эта версия не меняет механизм авторизации или защиты игры. Пароли, коды и снимки входа не передавайте LAP, Telegram или разработчику.
+
+          [Исходный коммит](https://github.com/alexkuz2014/LAP-auto/commit/6ada06af8d315effce24eceedccb150c2ac44466) · [Нативная сборка Windows x64, Linux x64 и Linux ARM64](https://github.com/alexkuz2014/LAP-auto/actions/runs/53249445014). Контрольные суммы целых архивов в SHA256SUMS. На Linux, если нужно: chmod u+x lap-auto-linux lap-multi-check.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux 6ada06a" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-6ada06a.zip LAP-auto-Linux-x64-6ada06a.zip LAP-auto-Linux-arm64-6ada06a.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-6ada06a.zip","LAP-auto-Linux-x64-6ada06a.zip","LAP-auto-Windows-x64-6ada06a.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-6ada06a.zip" and .size == 12218077) and any(.assets[]; .name == "LAP-auto-Linux-x64-6ada06a.zip" and .size == 4104999) and any(.assets[]; .name == "LAP-auto-Linux-arm64-6ada06a.zip" and .size == 4060850)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-6ada06a.zip LAP-auto-Linux-x64-6ada06a.zip LAP-auto-Linux-arm64-6ada06a.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
