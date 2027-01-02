@@ -79,6 +79,29 @@ fn held(state: ReplayState, message: &'static str) -> ReplayReport {
     }
 }
 
+fn single_tutorial(frame: &[Finding]) -> Result<Option<crate::tutorial::Stage>, ()> {
+    match frame {
+        [] => Ok(None),
+        [f] => crate::tutorial::stage_of(f).map(Some).ok_or(()),
+        _ => Err(()),
+    }
+}
+
+/// Compare only two recognized clue classes, never an action, account or
+/// chapter completion. Shared by Windows and Linux user-facing summaries.
+pub fn tutorial_pair_message(
+    before: Option<crate::tutorial::Stage>,
+    after: Option<crate::tutorial::Stage>,
+) -> &'static str {
+    match (before, after) {
+        (Some(a), Some(b)) if a == b => "На обоих кадрах виден один тип подсказки. Завершение обучения не подтверждено.",
+        (Some(_), Some(_)) => "На кадрах видны разные типы подсказок. Действие игрока и завершение обучения не подтверждены.",
+        (Some(_), None) => "На первом кадре подсказка распознана, на втором нет. Исчезновение подсказки не подтверждает завершение обучения.",
+        (None, Some(_)) => "На втором кадре появилась распознанная подсказка. Предыдущий шаг и завершение обучения не подтверждены.",
+        (None, None) => "Смену подсказки установить нельзя. Завершение обучения не подтверждено.",
+    }
+}
+
 /// No confidence multiplication, guessing, queued actions, or retry on a
 /// missing/ambiguous receipt. `before` and `after` must be findings from
 /// separate analyses, using the same output scale, orientation, and locale.
@@ -100,6 +123,14 @@ pub fn compare(
             ReplayState::Ambiguous,
             "Слишком много совпадений; пара кадров неоднозначна.",
         );
+    }
+    // A tutorial prompt has no touch target or reward receipt. A prior
+    // actionable scenario must keep its own comparison rules; never treat
+    // unrelated, ambiguous or synthetic label-only findings as tutorial steps.
+    if let (Ok(a), Ok(b)) = (single_tutorial(before), single_tutorial(after)) {
+        if a.is_some() || b.is_some() {
+            return held(ReplayState::ReceiptNotEstablished, tutorial_pair_message(a, b));
+        }
     }
     // These are observations without actionable coordinates or a verified current
     // attempt key. Say exactly what the pair cannot establish, rather than
@@ -223,6 +254,30 @@ mod tests {
             "Личные тайные операции",
             Some("Забрать награду за личную операцию"),
         )
+    }
+    #[test]
+    fn tutorial_pairs_need_exact_clues_and_never_report_receipt_or_touch() {
+        use crate::tutorial::Stage;
+        let finding = |s: Stage| Finding {scene:s.label_ru(),detail:s.guidance_ru(),target:None,measurement:None};
+        let prep = finding(Stage::MedicineObjective);
+        let wait = finding(Stage::MedicineWait);
+        for (before, after, hint) in [
+            (vec![prep],vec![prep],"один тип"),
+            (vec![prep],vec![wait],"разные типы"),
+            (vec![prep], vec![], "Исчезновение"),
+            (vec![], vec![wait], "Предыдущий шаг"),
+        ] {
+            let r=run(&before,&after);
+            assert_eq!(r.state,ReplayState::ReceiptNotEstablished);
+            assert!(r.message.contains(hint) && r.message.contains("обучения"));
+            assert!(r.simulated_target.is_none());
+            assert_eq!(r.events,[ReplayEvent::StopWithoutRetry]);
+        }
+        let fake=Finding{detail:"unexpected text",..prep};
+        assert_eq!(run(&[fake],&[]).state,ReplayState::NoCandidate);
+        assert_eq!(run(&[prep,wait],&[wait]).state,ReplayState::NoCandidate);
+        assert_eq!(run(&[surv()],&[wait]).state,ReplayState::ExpectedPanelMissing);
+        assert_eq!(compare(&[prep],&[wait],(320,640),(720,1280)).state,ReplayState::IncompatibleFrames);
     }
     #[test]
     fn exact_survivor_toast_and_report_are_recognized() {

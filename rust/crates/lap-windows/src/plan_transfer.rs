@@ -21,7 +21,7 @@ impl TransferUi {
     pub(super) fn clear(&mut self){self.pending=None;self.new_alias.clear();self.message.clear();}
     fn pick(&mut self,save_name:Option<&str>)->Result<Option<PathBuf>> {
         #[cfg(test)] if let Some(next)=self.picks.pop_front(){return Ok(next);}
-        choose(save_name)
+        crate::native_file_dialog::choose_plan(save_name)
     }
     pub(super) fn draw(&mut self,ui:&mut egui::Ui,session:Option<&LocalSaas>){
         design::title(ui,Icon::Planner,"Ручная копия профиля");
@@ -108,25 +108,3 @@ fn read_copy(path:&Path)->Result<PortablePlan> {
     file.take(MAX_TRANSFER_BYTES as u64+1).read_to_end(&mut bytes).map_err(|_|READ_ERROR)?;
     PortablePlan::read(&bytes).map_err(|_|"Неверный формат или содержимое профиля. Текущий план не изменён.")
 }
-
-#[cfg(windows)]
-fn choose(save_name:Option<&str>)->Result<Option<PathBuf>>{
-    use std::{ffi::OsString,mem::{size_of,zeroed},os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::UI::{Controls::Dialogs::*,Input::KeyboardAndMouse::GetActiveWindow};
-    let mut buffer=vec![0u16;32768];
-    if let Some(name)=save_name {for (to,from) in buffer.iter_mut().zip(name.encode_utf16()){*to=from;}}
-    let filter:Vec<u16>="Профиль LAP-auto (*.lapplan)\0*.lapplan\0\0".encode_utf16().collect();
-    let ext:Vec<u16>="lapplan\0".encode_utf16().collect();
-    let title:Vec<u16>=if save_name.is_some(){"Новый файл профиля LAP-auto\0"}else{"Проверка копии профиля LAP-auto\0"}.encode_utf16().collect();
-    let mut data:OPENFILENAMEW=unsafe{zeroed()};
-    data.lStructSize=size_of::<OPENFILENAMEW>() as u32;data.hwndOwner=unsafe{GetActiveWindow()};
-    data.lpstrFilter=filter.as_ptr();data.lpstrFile=buffer.as_mut_ptr();data.nMaxFile=buffer.len() as u32;
-    data.lpstrDefExt=ext.as_ptr();data.lpstrTitle=title.as_ptr();data.nFilterIndex=1;
-    data.Flags=OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_HIDEREADONLY|OFN_PATHMUSTEXIST|OFN_NOTESTFILECREATE;
-    let ok=if save_name.is_some(){unsafe{GetSaveFileNameW(&mut data)}} else {data.Flags|=OFN_FILEMUSTEXIST;unsafe{GetOpenFileNameW(&mut data)}};
-    if ok==0{return if unsafe{CommDlgExtendedError()}==0{Ok(None)}else{Err("Не удалось открыть окно выбора файла.")}}
-    let end=buffer.iter().position(|v|*v==0).ok_or(FILE_ERROR)?;
-    Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..end]))))
-}
-#[cfg(not(windows))]
-fn choose(_:Option<&str>)->Result<Option<PathBuf>>{Err("Окно выбора файла доступно в приложении Windows.")}

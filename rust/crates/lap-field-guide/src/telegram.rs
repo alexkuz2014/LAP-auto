@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-const HELP:&str="/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition] — один раз распознать экран скрытого Android (по выбранному ресурсу). В Telegram придёт только название известного экрана и наличие подходящей кнопки. Нажатий и отправки снимка нет.";
+const HELP: &str = "/inspectgame [en|ru] [grain|timber|herb|antitoxin|cloth|gearstone|iron|expedition|tutorial] — один кадр скрытого Android. Пример: /inspectgame en tutorial — распознать подсказку обучения. Вернётся только известное описание, без касания и отправки снимка.";
 const UNKNOWN: &str = "Игровой экран не распознан. Ничего не нажато.";
+const UNKNOWN_TUTORIAL: &str = "Подсказка обучения не распознана. Это не означает, что обучение закончено. Ничего не нажато.";
 const FAILED: &str =
     "Распознавание недоступно. Проверьте скрытый Android и комплект OCR на компьютере.";
 const DEADLINE: Duration = Duration::from_secs(35);
@@ -123,17 +124,23 @@ impl BotExtension for InspectGame {
         None
     }
     fn with_reply(&self, owner: i64, command: &str, deliver: &mut dyn FnMut(&str)) -> bool {
-        self.dispatch(owner, command, deliver, analyze)
+        self.dispatch(owner, command, deliver, |frame, lang, focus| {
+            analyze(frame, lang, focus, || (self.current)())
+        })
     }
 }
-fn analyze(frame: Capture, lang: Language,focus:Focus) -> String {
+fn analyze(frame: Capture, lang: Language, focus: Focus, current: impl Fn() -> bool) -> String {
+    // During a slow OCR job, don't start another pass after the owner has
+    // revoked capture or switched sessions. Dispatch also rechecks delivery.
+    if !current() { return FAILED.into(); }
     let Some(img) = decode(frame) else {
         return FAILED.into();
     };
     let Ok(provider) = reader::default_provider(lang) else {
         return FAILED.into();
     };
-    match reader::read_focused_while(img.width(), img.height(), img.as_raw(), &provider,focus,||true) {
+    match reader::read_focused_while(img.width(), img.height(), img.as_raw(), &provider,focus,current) {
+        Ok(None) if focus == Focus::Tutorial => UNKNOWN_TUTORIAL.into(),
         Ok(finding) => safe_label(finding),
         Err(_) => FAILED.into(),
     }
@@ -170,6 +177,11 @@ fn safe_label(finding: Option<Finding>) -> String {
     };
     // Exhaustive explicit outbound allowlist: even a future local recognizer
     // accidentally carrying user/OCR data can't send it in scene, detail, label.
+    // Never echo even a tutorial-prefixed string. Both strings come from an
+    // exact enum variant; an action hint is neither a tap nor a completion.
+    if let Some(stage) = crate::tutorial::stage_of(&f) {
+        return format!("{}. {} Ничего не нажато.", stage.label_ru(), stage.guidance_ru());
+    }
     let scene = match f.scene {
         "Караваны: история атак" => "Архив атак на караваны",
         "Караван: карточка груза" => "Карточка груза каравана",
@@ -360,6 +372,11 @@ mod tests {
             }),
         };
         assert_eq!(safe_label(Some(f)), UNKNOWN);
+        // Similar-looking private data must never become outgoing guidance.
+        assert_eq!(
+            safe_label(Some(Finding { scene: "Обучение · OTP 12345", ..f })),
+            UNKNOWN,
+        );
         let out = safe_label(Some(Finding {
             measurement:Some(crate::Measurement::HerbHourly(984321)),
             scene: "Ежедневные задания",

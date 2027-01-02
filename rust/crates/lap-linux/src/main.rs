@@ -2,6 +2,7 @@ mod config;
 mod build_identity;
 mod verify_disposable;
 mod image_inspect;
+mod tutorial_compare;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -20,6 +21,9 @@ fn run() -> ExitCode {
         return if args.len()==1 && build_identity::matches(expected){ExitCode::SUCCESS}else{ExitCode::from(2)};
     }
     if args.first().is_some_and(|s|s=="--verify-disposable-android"){ return verify_disposable::run(&args[1..]); }
+    if args.first().is_some_and(|s| s == "--compare-tutorial") {
+        return tutorial_compare::run(&args[1..]);
+    }
     if args.first().is_some_and(|s| s == "--inspect-game-image") {
         return image_inspect::run(&args[1..]);
     }
