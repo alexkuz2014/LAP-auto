@@ -249,6 +249,25 @@ fn private_discovery() -> Result<TempDir, ControlError> {
     Ok(directory)
 }
 
+// AOSP ConfigDirs::getDiscoveryDirectory uses LOCALAPPDATA/Temp/avd/running on Windows.
+// The folder only belongs to this launch. Never enumerate the user's ordinary Temp/avd directory.
+#[cfg(windows)]
+fn windows_discovery_root(private_base:&Path,headless:bool)->Result<PathBuf,ControlError> {
+    if !headless {return Ok(private_base.to_path_buf());}
+    let private_temp=private_base.join("Temp");
+    // Refuse to reuse a pre-existing directory, including a junction.
+    fs::create_dir(&private_temp).map_err(|_|err("Could not prepare private Android runtime directory."))?;
+    Ok(private_temp)
+}
+#[cfg(windows)]
+fn windows_child_discovery(command:&mut Command,root:&Path,headless:bool)->Result<(),ControlError> {
+    if headless {
+        let parent=root.parent().filter(|_|root.file_name().is_some_and(|s|s=="Temp"))
+            .ok_or_else(||err("Private Android runtime parent missing."))?;
+        command.env("LOCALAPPDATA",parent);
+    }
+    Ok(())
+}
 fn sensitive_env_name(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM") || key.contains("TRACKER_API_KEY")
@@ -882,13 +901,7 @@ impl ManagedEmulator {
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
         #[cfg(windows)]
-        let root = if self.config.headless {
-            // AOSP ConfigDirs::getDiscoveryDirectory looks under LOCALAPPDATA/Temp/avd/running.
-            // Only our child gets this override, anchored in the per-attempt private directory.
-            let private_temp = root.join("Temp");
-            fs::create_dir(&private_temp).map_err(|_| err("Could not prepare private Android runtime directory."))?;
-            private_temp
-        } else { root };
+        let root = windows_discovery_root(&root,self.config.headless)?;
         let mut command = emulator_command(&self.config, &executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
@@ -900,9 +913,7 @@ impl ManagedEmulator {
         if strict || cfg!(windows) { strict_environment(&mut command,&executable,&root,avd_root.as_deref())?; }
         private_discovery_env(&mut command,&root,self.config.headless);
         #[cfg(windows)]
-        if self.config.headless {
-            command.env("LOCALAPPDATA", root.parent().ok_or_else(||err("Private Android runtime parent missing."))?);
-        }
+        windows_child_discovery(&mut command,&root,self.config.headless)?;
         *phase=Stage::Spawn;
         // Both Windows modes must retain the complete native Job, not only
         // the launcher handle. CREATE_NO_WINDOW suppresses the console, not
@@ -1385,5 +1396,29 @@ fn selected_windows_sdk_root_overrides_stale_environment_child_only(){
     for key in ["ANDROID_HOME","ANDROID_SDK_ROOT"]{
         let value=command.get_envs().find(|(k,_)|*k==key).and_then(|(_,v)|v).unwrap();
         assert_eq!(fs::canonicalize(value).unwrap(),fs::canonicalize(&sdk).unwrap());
+    }
+}
+
+#[cfg(all(test,windows))]
+mod private_windows_discovery_tests {
+    use super::*;
+    #[test]
+    fn headless_aosp_gets_only_an_owned_per_launch_root_and_visible_keeps_profile() {
+        let private=tempfile::tempdir().unwrap();
+        let base=fs::canonicalize(private.path()).unwrap();
+        let original=std::env::var_os("LOCALAPPDATA");
+        let visible=windows_discovery_root(&base,false).unwrap();
+        assert_eq!(visible,base);
+        let mut visible_cmd=Command::new("unused");
+        windows_child_discovery(&mut visible_cmd,&visible,false).unwrap();
+        assert!(!visible_cmd.get_envs().any(|(k,_)|k.eq_ignore_ascii_case("LOCALAPPDATA")));
+        let headless=windows_discovery_root(&base,true).unwrap();
+        assert_eq!(headless,base.join("Temp"));
+        let mut child=Command::new("unused");
+        windows_child_discovery(&mut child,&headless,true).unwrap();
+        assert!(child.get_envs().any(|(k,v)|k.eq_ignore_ascii_case("LOCALAPPDATA") && v==Some(base.as_os_str())));
+        assert_eq!(std::env::var_os("LOCALAPPDATA"),original);
+        assert!(windows_discovery_root(&base,true).is_err(),"must not reuse an existing Temp directory");
+        assert!(windows_child_discovery(&mut child,&base,true).is_err());
     }
 }
