@@ -182,6 +182,16 @@ fn safe_label(finding: Option<Finding>) -> String {
     if let Some(stage) = crate::tutorial::stage_of(&f) {
         return format!("{}. {} Ничего не нажато.", stage.label_ru(), stage.guidance_ru());
     }
+    // A leader card or archived group report is not a current solo battle.
+    // Send no raw text, measurements, names, targets or action suggestions.
+    if matches!(f.scene, "Главарь воров: карточка штурма" | "Почта: отчёт о бое с главарём воров") {
+        if f.measurement.is_some() || f.target.is_some() { return UNKNOWN.into(); }
+        return if f.scene == "Главарь воров: карточка штурма" {
+            "Открыта карточка главаря воров с предложением штурма. Результат боя и получение добычи не подтверждены. Ничего не нажато."
+        } else {
+            "В почте открыт отчёт о групповом бое с главарём воров. Он не подтверждает исход текущего одиночного боя или состояние вашего отряда. Ничего не нажато."
+        }.into();
+    }
     let scene = match f.scene {
         "Караваны: история атак" => "Архив атак на караваны",
         "Караван: карточка груза" => "Карточка груза каравана",
@@ -240,6 +250,21 @@ mod tests {
             png: vec![],
         }
     }
+    #[test]
+    fn rally_card_and_mail_are_fixed_distinct_owner_summaries() {
+        let card = Finding {scene:"Главарь воров: карточка штурма",detail:"PRIVATE-LABEL",target:None,measurement:None};
+        let mail = Finding {scene:"Почта: отчёт о бое с главарём воров",..card};
+        let offer = safe_label(Some(card));
+        let report = safe_label(Some(mail));
+        assert!(offer.contains("предложением штурма") && report.contains("почте открыт отчёт"));
+        for text in [offer, report] {
+            assert!(text.ends_with("Ничего не нажато.") && !text.contains("PRIVATE"));
+        }
+        let target = crate::Target { x: 10, y: 25, label: "PRIVATE-TARGET" };
+        assert_eq!(safe_label(Some(Finding { target: Some(target), ..mail })), UNKNOWN);
+        assert_eq!(safe_label(Some(Finding { measurement: Some(crate::Measurement::CovertMapKingdom(23)), ..card })), UNKNOWN);
+    }
+
     #[test]
     fn published_resource_tools_are_local_include_all_stocks_and_never_echo_errors(){
         let tools=ResourceTools;
