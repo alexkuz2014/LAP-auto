@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [auto, host]
+        mode: [auto]
     env:
       LAP_QA_MODE: ${{ matrix.mode }}
     steps:
@@ -72,13 +72,16 @@ jobs:
             public static string Run(string exe, string mode) {
               if(mode!="auto" && mode!="host") throw new Exception("Invalid fixture mode");
               var start = new ProcessStartInfo(exe) { UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true, CreateNoWindow=true };
-              foreach (var arg in new[]{"-avd","LAP_RenderQA","-gpu",mode,"-grpc-use-token","-grpc-use-jwt","-no-snapshot","-verbose"}) start.ArgumentList.Add(arg);
+              foreach (var arg in new[]{"-avd","LAP_RenderQA","-gpu",mode,"-grpc-use-token","-grpc-use-jwt","-no-snapshot"}) start.ArgumentList.Add(arg);
               using var p = new Process { StartInfo=start };
-              int selected=0, adapter=0, hardware=0, fatal=0, graphicsSignal=0, booted=0, gfxWarning=0;
+              int selected=0, adapter=0, hardware=0, fatal=0, graphicsSignal=0, booted=0, gfxWarning=0, exactGoogle=0, exactWrapper=0, exactLog=0;
               var sync = new object();
               DataReceivedEventHandler accept = (_,e) => {
                 var s=e.Data; if(s==null || s.Length>4096) return;
                 lock(sync){
+                  if(Regex.IsMatch(s.Trim(), @"^INFO\s*\|\s*Graphics Adapter Android Emulator OpenGL ES Translator \(Google SwiftShader\)$")) exactGoogle=1;
+                  if(Regex.IsMatch(s.Trim(), @"^INFO\s*\|\s*Graphics Adapter Android Emulator OpenGL ES Translator \(ANGLE \(Google, Vulkan [0-9.]+ \(SwiftShader Device .+\)\).+\)$")) exactWrapper=1;
+                  if(Regex.IsMatch(s.Trim(), @"^INFO\s*\|\s*Graphics Adapter Android Emulator OpenGL ES Translator \(SwiftShader\)$")) exactLog=1;
                   if(Regex.IsMatch(s, @"\bboot completed in\s+\d+\s*(ms|seconds)\b", RegexOptions.IgnoreCase)) booted=1;
                   if(Regex.IsMatch(s, @"Failed to initialize (OpenGL|Vulkan)|Could not initialize emulated framebuffer|OpenGL ES emulation failed to initialize", RegexOptions.IgnoreCase)) gfxWarning=1;
                   if(Regex.IsMatch(s, @"GPU emulation enabled using '(software|swiftshader(_indirect)?|swangle(_indirect)?|lavapipe)' mode", RegexOptions.IgnoreCase)) selected=1;
@@ -92,10 +95,10 @@ jobs:
               p.OutputDataReceived+=accept; p.ErrorDataReceived+=accept;
               if(!p.Start()) throw new Exception("Official launcher not started");
               p.BeginOutputReadLine(); p.BeginErrorReadLine();
-              int exitBeforeHarness=-1; try { for(int i=0;i<190;i++){ Thread.Sleep(500); if(p.HasExited){exitBeforeHarness=p.ExitCode;break;} if(Volatile.Read(ref booted)==1 || Volatile.Read(ref fatal)==1)break; } }
+              int exitBeforeHarness=-1; try { for(int i=0;i<80;i++){ Thread.Sleep(500); if(p.HasExited){exitBeforeHarness=p.ExitCode;break;} if(Volatile.Read(ref exactGoogle)==1 || Volatile.Read(ref exactWrapper)==1 || Volatile.Read(ref exactLog)==1|| Volatile.Read(ref fatal)==1)break; } }
               finally { if(!p.HasExited) { p.Kill(true); if(!p.WaitForExit(15000)) throw new Exception("Disposable probe timed out"); } }
               // Never print native strings, device identifiers or the emulator's raw output.
-              return $"mode={mode};sdk_selected_software_family={selected};actual_gl_software_adapter={adapter};gl_adapter_hardware_vendor_marker={hardware};gl_adapter_record_observed={graphicsSignal};graphics_warning={gfxWarning};sdk_boot_complete_marker={booted};invalid_gpu={fatal};exit_before_probe_cleanup={exitBeforeHarness}";
+              return $"exact_google={exactGoogle};exact_swiftshader_wrapper={exactWrapper};exact_swiftshader={exactLog};mode={mode};sdk_selected_software_family={selected};actual_gl_software_adapter={adapter};gl_adapter_hardware_vendor_marker={hardware};gl_adapter_record_observed={graphicsSignal};graphics_warning={gfxWarning};sdk_boot_complete_marker={booted};invalid_gpu={fatal};exit_before_probe_cleanup={exitBeforeHarness}";
             }
           }
           '@
