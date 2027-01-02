@@ -115,7 +115,7 @@ fn real_visible_to_headless_handoff(){
     assert!(raw.lines().any(|l|l.trim()=="fastboot.forceColdBoot=yes")&&raw.lines().any(|l|l.trim()=="fastboot.forceFastBoot=no"));
     let sdk=PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap());
     let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
-    app.accept_provisioned_runtime(ProvisionedRuntime{emulator_path:sdk.join("emulator/emulator.exe"),avd_name:"LAP_Auto".into(),avd_root:Some(avd.clone())});
+    app.accept_provisioned_runtime(ProvisionedRuntime{emulator_path:sdk.join("emulator/emulator.exe"),avd_name:"LAP_Auto".into(),avd_root:Some(avd.clone())},None);
     click(&mut app,&ctx,&["Войти в Google"]);pump(&mut app,&ctx);
     let status=app.incident.summary(app.detail);
     let visible=app.runtime.as_ref().filter(|r|r.ready && !r.settings.headless).map(|r|r.control.clone())
