@@ -119,10 +119,27 @@ jobs:
             $c=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,[string]$id)
             return $d.FindFirst([Windows.Automation.TreeScope]::Descendants,$c)
           }
-          function Invoke-DialogButton($d,$id){
-            $b=ById $d $id
-            if ($null -eq $b) {throw "Missing synthetic dialog button $id"}
-            $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class OwnDialog {
+            [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd,int id);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string cls,string title);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd,uint m,IntPtr wp,string val,uint flags,uint timeout,out IntPtr result);
+          }
+          "@
+          function CheckOwner([IntPtr]$h) {
+            [uint32]$owner=0
+            if ($h -eq [IntPtr]::Zero -or [OwnDialog]::GetWindowThreadProcessId($h,[ref]$owner) -eq 0 -or $owner -ne $TargetPid) {throw 'Expected test-owned native control'}
+          }
+          function Invoke-DialogButton($d,[int]$id){
+            $h=[IntPtr]$d.Current.NativeWindowHandle
+            CheckOwner $h
+            $bh=[OwnDialog]::GetDlgItem($h,$id)
+            CheckOwner $bh
+            if (-not [OwnDialog]::PostMessageW($h,0x111,[IntPtr]$id,$bh)){throw 'Failed to signal owned dialog button'}
           }
           $d=Wait-OwnedDialog
           Invoke-DialogButton $d '2'
@@ -130,16 +147,19 @@ jobs:
           while (-not (Test-Path -LiteralPath $env:LAP_TEST_CANCEL_RETURNED) -and [DateTime]::UtcNow -lt $until) {Start-Sleep -Milliseconds 100}
           if (-not (Test-Path -LiteralPath $env:LAP_TEST_CANCEL_RETURNED)) {throw 'Native cancel did not return'}
           $d=Wait-OwnedDialog
-          $field=ById $d '1148'
-          if ($null -eq $field) {throw 'File name combo unavailable'}
-          $vp=$null
-          if (-not $field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp)) {
-              $ec=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
-              $edit=$field.FindFirst([Windows.Automation.TreeScope]::Descendants,$ec)
-              if ($null -eq $edit) {throw 'File name edit unavailable'}
-              $vp=$edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+          $h=[IntPtr]$d.Current.NativeWindowHandle
+          CheckOwner $h
+          $combo=[OwnDialog]::GetDlgItem($h,1148)
+          CheckOwner $combo
+          $edit=[OwnDialog]::FindWindowExW($combo,[IntPtr]::Zero,'Edit',$null)
+          if ($edit -eq [IntPtr]::Zero) {
+            $inside=[OwnDialog]::FindWindowExW($combo,[IntPtr]::Zero,'ComboBox',$null)
+            CheckOwner $inside
+            $edit=[OwnDialog]::FindWindowExW($inside,[IntPtr]::Zero,'Edit',$null)
           }
-          $vp.SetValue($env:LAP_TEST_TUTORIAL_RUS_PNG)
+          CheckOwner $edit
+          $written=[IntPtr]::Zero
+          if ([OwnDialog]::SendMessageTimeoutW($edit,0xC,[IntPtr]::Zero,$env:LAP_TEST_TUTORIAL_RUS_PNG,2,5000,[ref]$written) -eq [IntPtr]::Zero -or $written -eq [IntPtr]::Zero) {throw 'Failed to populate test-owned filename control'}
           Invoke-DialogButton $d '1'
           Write-Host 'Acknowledged Cancel and Open using the test-owned real file chooser only.'
           '@ | Set-Content -Encoding utf8BOM -LiteralPath $uiaScript
