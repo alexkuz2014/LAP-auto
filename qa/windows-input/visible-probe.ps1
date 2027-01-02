@@ -33,7 +33,15 @@ public class LabHostInput {
  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint what);
  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr info);
  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code,uint kind);
- [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flag,UIntPtr info);
+ [StructLayout(LayoutKind.Sequential)] struct Keyboard {public ushort vk,scan;public uint flags,time;public UIntPtr extra;}
+ [StructLayout(LayoutKind.Sequential)] struct Mouse {public int x,y;public uint data,flags,time;public UIntPtr extra;}
+ [StructLayout(LayoutKind.Explicit)] struct U { [FieldOffset(0)]public Keyboard keys; [FieldOffset(0)]public Mouse mouse; }
+ [StructLayout(LayoutKind.Sequential)] struct Input {public uint type;public U u;}
+ [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count, Input[] input, int size);
+ static void Key(ushort scan, bool up) {
+   var e=new Input{type=1,u=new U{keys=new Keyboard{scan=scan,flags=(uint)(up?10:8)}}};
+   if(SendInput(1,new Input[]{e},Marshal.SizeOf(typeof(Input)))!=1)throw new Exception("Test runner rejected native scancode injection");
+ }
  [DllImport("user32.dll")] static extern bool EnumWindows(EnumCb cb,IntPtr user); delegate bool EnumCb(IntPtr h,IntPtr unused);
  public static void Start(){SetProcessDPIAware();}
  public static IntPtr Find(int owner) { IntPtr found=IntPtr.Zero; long best=0;
@@ -65,7 +73,7 @@ public class LabHostInput {
  public static void ClickOcr(IntPtr h,int id,double x,double y){Rect r;GetClientRect(h,out r);
    Move(h,id,x/(2*r.r),y/(2*r.b));mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(60);mouse_event(4,0,0,0,UIntPtr.Zero);}
  public static void TypeMarker(IntPtr h,int id){foreach(char c in "SUNFLOWER"){Focus(h,id);byte scan=(byte)MapVirtualKey((uint)c,0);
-   if(scan==0)throw new Exception("Host scan code unavailable");keybd_event(0,scan,8,UIntPtr.Zero);Thread.Sleep(35);keybd_event(0,scan,10,UIntPtr.Zero);Thread.Sleep(45);}}
+   if(scan==0)throw new Exception("Host scan code unavailable");Key(scan,false);Thread.Sleep(35);Key(scan,true);Thread.Sleep(45);}}
 }
 '@
 [LabHostInput]::Start()
@@ -88,8 +96,22 @@ Write-Host 'Owned native Android window verified. Guest input not yet verified.'
 $scratch=Join-Path $env:RUNNER_TEMP ('visible-field-'+[guid]::NewGuid().ToString('N')+'.png')
 function Words(){
  [LabHostInput]::Frame($h,$owner,$scratch)
- $rows=@(& $env:LAP_TEST_OCR $scratch stdout --tessdata-dir (Join-Path (Split-Path -Parent $env:LAP_TEST_OCR) 'tessdata') -l eng --psm 11 -c tessedit_create_tsv=1 2>$null)
- if ($LASTEXITCODE -ne 0) {throw 'Readback OCR failed'}
+ # Windows PowerShell 5 treats even benign redirected native stderr as a
+ # terminating error with ErrorActionPreference=Stop. Drain it privately.
+ $si=New-Object Diagnostics.ProcessStartInfo
+ $si.FileName=$env:LAP_TEST_OCR
+ $data=Join-Path (Split-Path -Parent $env:LAP_TEST_OCR) 'tessdata'
+ $si.Arguments=('"'+$scratch+'" stdout --tessdata-dir "'+$data+'" -l eng --psm 11 -c tessedit_create_tsv=1')
+ $si.UseShellExecute=$false;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true;$si.CreateNoWindow=$true
+ $native=[Diagnostics.Process]::Start($si)
+ try {
+   $output=$native.StandardOutput.ReadToEndAsync()
+   $discard=$native.StandardError.ReadToEndAsync()
+   if(!$native.WaitForExit(20000)){try{$native.Kill()}catch{}; throw 'Readback OCR timed out'}
+   $rows=$output.GetAwaiter().GetResult() -split [Environment]::NewLine
+   $null=$discard.GetAwaiter().GetResult()
+   if ($native.ExitCode -ne 0) {throw 'Readback OCR returned nonzero'}
+ } finally {$native.Dispose()}
  $objs=@($rows | ConvertFrom-Csv -Delimiter ([char]9) | Where-Object { $_.level -eq '5' -and [double]$_.conf -ge 35 })
  return $objs
 }
