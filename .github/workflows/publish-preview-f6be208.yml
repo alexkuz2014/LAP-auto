@@ -1,0 +1,82 @@
+name: Publish verified f6be208 preview
+# One-time publication of previously tested ZIP files; no build, no checkout,
+# no account/device secrets, no mutable release inputs.
+on:
+  push:
+    branches: ['release/publish-f6be208']
+    paths: ['.github/workflows/publish-preview-f6be208.yml']
+permissions: {}
+concurrency:
+  group: lap-release-f6be208
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'alexkuz2014/LAP-auto' && github.ref == 'refs/heads/release/publish-f6be208'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: 'alexkuz2014/LAP-auto'
+      BUILD_SHA: 'f6be2087dd288fbacd8e1b365a6d033ab610c54b'
+      SOURCE_RUN: '53255814861'
+      RELEASE_TAG: 'v0.2.0-preview.20270102.f6be208'
+    steps:
+      - name: Verify the exact successful source run and retrieve immutable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/lap-release"
+          cd "$RUNNER_TEMP/lap-release"
+          gh api "repos/$REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .name == "Rust native packages" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fetch_archive() {
+            local artifact_id="$1" artifact_name="$2" expected_hash="$3" expected_bytes="$4" file="$5"
+            gh api "repos/$REPO/actions/artifacts/$artifact_id" | jq -e --arg id "$artifact_id" --arg name "$artifact_name" --arg hash "sha256:$expected_hash" --arg bytes "$expected_bytes" --arg run "$SOURCE_RUN" --arg sha "$BUILD_SHA" '(.id|tostring) == $id and .name == $name and .digest == $hash and (.size_in_bytes|tostring) == $bytes and .expired == false and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' >/dev/null
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$file"
+            printf '%s  %s\n' "$expected_hash" "$file" | sha256sum --check --strict -
+            [[ "$(stat -c %s "$file")" == "$expected_bytes" ]]
+            unzip -tq "$file" >/dev/null
+          }
+          fetch_archive 18449331103 lap-auto-rust-windows-x64 80d4a8ed83a24ea94660a11e2cf2a25730e49b2b3f0052fe5eebee24a5d34281 12243572 LAP-auto-Windows-x64-f6be208.zip
+          fetch_archive 18447554341 lap-auto-rust-linux-x64 9888282933caf0b04e1bb21c9eafb9a6e7be6cc9489284dec23ee1d2bba04af6 4129237 LAP-auto-Linux-x64-f6be208.zip
+          fetch_archive 18449141399 lap-auto-rust-linux-arm64 3b35b0b4227bb694aefd0ad35a0ee932c457d5f4c3cbbced7a67721b8f3af965 4090363 LAP-auto-Linux-arm64-f6be208.zip
+          sha256sum LAP-auto-Linux-arm64-f6be208.zip LAP-auto-Linux-x64-f6be208.zip LAP-auto-Windows-x64-f6be208.zip > SHA256SUMS
+      - name: Create unique source tag and preview draft, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          sha256sum --check --strict SHA256SUMS
+          # Ref creation is atomic and fails if this tag already exists; no force.
+          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          cat > RELEASE_NOTES.md <<'NOTES'
+          **Подсказки обучения без записи макросов.** В Windows откройте Настройки → Дополнительные инструменты → Распознавание игры → Проверить по своему снимку (PNG). Выберите язык игры и «Открыть и разобрать PNG». Общий режим сам ищет поддерживаемые признаки; «Обучение» ограничивает поиск ими. Проверены русская реплика доктора, задача «Забрать лекарство» с 0/3 и состояние пустых полок, таймер процедур Селии, а на английском — карточка таверны 1/1 с доступной наградой. Нераспознанный кадр не завершает урок, счётчик или надпись Claim не означает полученную награду. На ширине 320 и 360 px подтверждены реплика доктора, обе подсказки у лекарств и англоязычная карточка таверны. Для Селии проверен исходный кадр 520×1054, не уменьшенный. Поддержка зависит от языка, чёткости и вида экрана; это не автоматическое прохождение сюжета.
+          
+          **Отдельные профили.** В приватном просмотре выбранного AVD кнопка «Распознать экран» разбирает один свежий кадр только этой сессии. Переход на другой профиль отменяет старую подсказку. В мастере 2–5 AVD измеряются общая и доступная память ПК и доступные логические CPU; проверка повторяется перед подготовкой. Это планирование, не гарантия одновременного запуска 2–5 гостей.
+          
+          **Linux и Telegram.** `lap-auto-linux --compare-tutorial BEFORE.png AFTER.png ru` показывает, тот же это тип подсказки, другой или неизвестно. В разрешённой приватной сессии `/inspectgame ru tutorial` присылает только фиксированную подсказку без скриншота, произвольного OCR или игровых нажатий. Telegram не нужен для локального разбора на Windows. [Проверка приватного маршрута и CLI на настоящих кадрах](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255818339/job/164923339479). [Клики Windows и распознавание настоящих RU/EN PNG комплектным OCR](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255913576/job/164923634021).
+          
+          **Обновление.** Сохраните важный временный план, если он открыт, закройте Android обычным способом и распакуйте весь ZIP в отдельную папку. Удалять AVD/аккаунт или заново ставить SDK не нужно. Клавиатура и диагностика рендера/нагрузки из предыдущего релиза сохранены. Экспериментальный Windows headless backend не включён: выход QEMU не доказывает штатное завершение всех помощников или сохранение после холодного старта. Google-аккаунт или живой игровой аккаунт в этих проверках не использовались.
+          
+          [Исходный коммит](https://github.com/alexkuz2014/LAP-auto/commit/f6be2087dd288fbacd8e1b365a6d033ab610c54b) · [Нативные сборки всех трёх платформ](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255814861) · [Windows и Linux CI](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255814841) · [Разбор PNG точным исходным коммитом](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255913576/job/164923634021). Контрольные суммы трёх ZIP находятся в SHA256SUMS. На Linux, если архиватор не сохранил атрибуты, выполните: chmod u+x lap-auto-linux lap-multi-check.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux f6be208" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-f6be208.zip LAP-auto-Linux-x64-f6be208.zip LAP-auto-Linux-arm64-f6be208.zip SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-f6be208.zip","LAP-auto-Linux-x64-f6be208.zip","LAP-auto-Windows-x64-f6be208.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-f6be208.zip" and .size == 12243572) and any(.assets[]; .name == "LAP-auto-Linux-x64-f6be208.zip" and .size == 4129237) and any(.assets[]; .name == "LAP-auto-Linux-arm64-f6be208.zip" and .size == 4090363)' >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+      - name: Verify served release downloads by tag and compare every byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lap-release"
+          mkdir readback
+          test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == false and .isPrerelease == true and (.assets|length) == 4' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$REPO" --dir readback --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS readback/SHA256SUMS
+          for file in LAP-auto-Windows-x64-f6be208.zip LAP-auto-Linux-x64-f6be208.zip LAP-auto-Linux-arm64-f6be208.zip; do cmp "$file" "readback/$file"; done
+          (cd readback && sha256sum --check --strict SHA256SUMS)
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url --jq .url
