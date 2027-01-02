@@ -1,19 +1,19 @@
-name: Windows actual AOSP cold handoff proof
+name: Windows separate AVD close and cold marker
 on:
   workflow_dispatch:
   push:
-    branches: ['qa/windows-existing-sdk-helper-cold-handoff']
+    branches: ['qa/windows-split-close-cold-marker']
     paths: ['.github/workflows/windows-handoff.yml', 'qa/windows-handoff/**']
 permissions: { contents: read }
 jobs:
   measured:
-    name: Actual visible → headless Android through same AVD, durable guest setting
+    name: Verify measured visible Job drain separately from headless guest setting
     runs-on: windows-2025
     timeout-minutes: 55
     env:
       LAP_DISPOSABLE_BOOT_CI: '1'
       LAP_QA_KEYBOARD: persist-test
-      LAP_HANDOFF_PHASE: full
+      LAP_HANDOFF_PHASE: split-marker
     steps:
       - uses: actions/checkout@v7
         with:
@@ -27,13 +27,14 @@ jobs:
         shell: pwsh
         run: |
           $t=$null;$e=$null
-          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE 'qa/windows-handoff/set-visible-timeout.ps1'),[ref]$t,[ref]$e)|Out-Null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE 'qa/windows-handoff/close-visible-drawer.ps1'),[ref]$t,[ref]$e)|Out-Null
           if($e.Count -ne 0){throw 'QA PowerShell syntax invalid; no runtime claim'}
       - name: Verify native toolchain and official x86_64 AOSP-only image
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
+          if (@(Get-Process -Name adb,emulator,qemu-system-x86_64,qemu-system-x86_64-headless -ErrorAction SilentlyContinue).Count) { throw 'Pre-existing SDK guest or helper: isolated runner required' }
           $sdk = $env:ANDROID_HOME
           $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
           # Only runner's previously accepted licences. Do not assent to new terms.
@@ -109,7 +110,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $src='stable/rust/crates/lap-windows/src'
-          Copy-Item -LiteralPath 'qa/windows-handoff/native_app_probe.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
+          Copy-Item -LiteralPath 'qa/windows-handoff/measure_cold_marker.rs' -Destination (Join-Path $src 'lap_hosted_probe.rs')
           Add-Content -Encoding utf8 -LiteralPath (Join-Path $src 'main.rs') -Value "`n#[cfg(all(test,windows))] mod lap_hosted_probe;"
           # Test fixture only. The previous telemetry found the official 20s
           # watchdog exited naturally between 20-25s. Wait up to 75s without
@@ -118,7 +119,19 @@ jobs:
           $body=[IO.File]::ReadAllText($f)
           $anchor='const STOP_TIMEOUT: Duration = Duration::from_secs(20);'
           if ([regex]::Matches($body,[regex]::Escape($anchor)).Count -ne 1){throw 'unexpected QA baseline'}
-          [IO.File]::WriteAllText($f,$body.Replace($anchor,'const STOP_TIMEOUT: Duration = Duration::from_secs(75);'))
+          $body=$body.Replace($anchor,'const STOP_TIMEOUT: Duration = Duration::from_secs(75);')
+          # Do not let an explicit force terminate any live auxiliary. Only a
+          # verified-empty retained Job is a successful test. The hermetic hosted
+          # worker disposes test objects after its own use; never run on user PCs.
+          $old='self.kill_owned()?;'
+          $match=$body.IndexOf('fn close(&mut self)')
+          $tail=$body.IndexOf('impl Drop for Owned',$match)
+          if($match -lt 0 -or $tail -lt $match){throw 'Missing audited ownership section'}
+          $section=$body.Substring($match,$tail-$match)
+          if([regex]::Matches($section,[regex]::Escape($old)).Count -ne 2){throw 'Unknown graceful exit fallback shape'}
+          $section=$section.Replace($old,'self.session=None;')
+          $body=$body.Substring(0,$match)+$section+$body.Substring($tail)
+          [IO.File]::WriteAllText($f,$body)
           cd stable/rust
           rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE -ne 0) {throw 'Rust install failed'}
@@ -128,7 +141,7 @@ jobs:
         shell: pwsh
         working-directory: stable/rust
         env: { LAP_SMOKE_MODE: visible }
-        run: cargo +1.101.0 test --locked -p lap-windows --bin lap-auto lap_hosted_probe::real_visible_to_headless_handoff -- --ignored --exact --nocapture
+        run: cargo +1.101.0 test --locked -p lap-windows --bin lap-auto lap_hosted_probe::separate_close_then_cold_marker -- --ignored --exact --nocapture
       - name: Check that the isolated SDK has no remaining test guest processes
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
