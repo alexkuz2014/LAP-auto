@@ -1,0 +1,72 @@
+name: Real clinic-star PNG via native Linux entry point
+on:
+  push:
+    branches: ['qa/clinic-stars-17-replay']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OMP_THREAD_LIMIT: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: '1a6661ff02f446648853f6d8f88dbb4528088bbf'
+          persist-credentials: false
+      - run: |
+          cd rust
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo test --locked -p lap-field-guide clinic_track_requires
+          cargo build --locked -p lap-linux
+      - name: Fetch documented original game frames only, never archive or upload
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y tesseract-ocr python3-pil
+          cd "$RUNNER_TEMP"
+          curl --retry 2 -fsSLo rus.traineddata 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/rus.traineddata'
+          curl --retry 2 -fsSLo zvezdy.webp 'https://lastasylum-guide.ru/img/novichkam/zvezdy.webp'
+          curl --retry 2 -fsSLo nagrada.webp 'https://lastasylum-guide.ru/img/novichkam/nagrada.webp'
+          echo 'e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225  rus.traineddata' | sha256sum -c
+          echo 'ab0b89f8fad9dc811518d1e87d76af44022c463633d70721886102f54c0fec9c  zvezdy.webp' | sha256sum -c
+          echo '89898b56638cf4a320f879fb46ddb38a38f4dc583ae692295cb2c86cf28a5d5e  nagrada.webp' | sha256sum -c
+          sudo install -m 0644 rus.traineddata /usr/share/tesseract-ocr/5/tessdata/rus.traineddata
+          /usr/bin/python3 - <<'PY'
+          from PIL import Image,ImageDraw
+          im=Image.open('zvezdy.webp').convert('RGB')
+          assert im.size==(520,1054)
+          Image.open('nagrada.webp').convert('RGB').save('receipt.png')
+          for w in [520,360,320]:
+            im.resize((w,round(im.height*w/im.width)), Image.Resampling.LANCZOS).save(f'stars-{w}.png')
+          for n,roi in [('count',(438,685,567,731)),('button',(331,923,673,977)),('header',(12,548,247,591))]:
+            out=im.copy()
+            ImageDraw.Draw(out).rectangle([v*(im.width,im.height)[i%2]//1000 for i,v in enumerate(roi)],fill=(130,139,145))
+            out.save(f'no-{n}.png')
+          PY
+      - name: Inspect, compare and reject partials in ordinary CLI
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          bin="$GITHUB_WORKSPACE/rust/target/debug/lap-auto-linux"
+          for image in stars-{520,360,320}.png; do
+            for focus in tutorial any; do
+              if [ "$focus" = tutorial ]; then args=(tutorial); else args=(); fi
+              out=$("$bin" --inspect-game-image "$image" ru "${args[@]}")
+              echo "$image $focus: $out"
+              grep -Fq 'Клиника · доступна награда за 17 звёзд' <<< "$out"
+            done
+          done
+          for image in receipt.png no-{count,header,button}.png; do
+            code=0
+            "$bin" --inspect-game-image "$image" ru tutorial || code=$?
+            test "$code" = 3
+          done
+          same=$("$bin" --compare-tutorial stars-520.png stars-520.png ru)
+          echo "$same"; grep -Fq 'один тип подсказки' <<< "$same"
+          code=0
+          "$bin" --compare-tutorial stars-520.png receipt.png ru > lost.txt || code=$?
+          cat lost.txt; test "$code" = 3; grep -Fq 'Исчезновение подсказки не подтверждает' lost.txt
