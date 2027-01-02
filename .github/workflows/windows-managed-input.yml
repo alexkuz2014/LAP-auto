@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: ae9031fc1607712ae70ca504fa3afe6f65cfb4f6
+          ref: 5da91d6023c69dbd7be812b0e691496a3beaa958
           path: stable
           persist-credentials: false
       - name: Verify native toolchain and official x86_64 Google Play API35 image
@@ -43,11 +43,23 @@ jobs:
           New-Item -ItemType Directory -Path $sdk -Force | Out-Null
           $p=Get-Item -LiteralPath $sdk
           while ($p) {if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Cannot form ordinary local SDK root'}; $p=$p.Parent}
-          foreach ($item in @('emulator','platform-tools','cmdline-tools/latest','system-images/android-35/google_apis_playstore/x86_64')) {
+          foreach ($item in @('emulator','platform-tools','system-images/android-35/google_apis_playstore/x86_64')) {
             $to=Join-Path $sdk $item
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
             Copy-Item -LiteralPath (Join-Path $oldSdk $item) -Destination $to -Recurse
           }
+          # Match LAP's actual immutable official CLI ZIP, not the runner's default avdmanager.
+          $zip=Join-Path $lab 'commandlinetools.zip'
+          $url='https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip'
+          Invoke-WebRequest $url -OutFile $zip -TimeoutSec 120 -MaximumRedirection 0
+          if((Get-FileHash $zip -Algorithm SHA256).Hash -ine '90ae805d20434428bffcb699c290860f19bb5f66a67e6b330067e3de801fb04a'){throw 'Official pinned Windows CLI digest mismatch'}
+          $stage=Join-Path $lab 'pinned-cli'; Expand-Archive $zip -DestinationPath $stage
+          $parent=Join-Path $sdk 'cmdline-tools';New-Item $parent -ItemType Directory | Out-Null
+          Move-Item -LiteralPath (Join-Path $stage 'cmdline-tools') -Destination (Join-Path $parent 'latest')
+          $props=Get-Content -Raw -LiteralPath (Join-Path $parent 'latest/source.properties')
+          $revision=[regex]::Match($props,'(?im)^Pkg\.Revision[ \t]*=[ \t]*([0-9]{1,3}(?:\.[0-9]{1,3}){0,3})[ \t]*\r?$')
+          if(!$revision.Success){throw 'Pinned CLI revision unavailable'}
+          Write-Host ("Official Windows command-line tools build 15859902, revision "+$revision.Groups[1].Value+"; hash verified before avd creation.")
           $env:ANDROID_HOME=$sdk;$env:ANDROID_SDK_ROOT=$sdk
           "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
           "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
