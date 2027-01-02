@@ -36,6 +36,8 @@ pub use launch_diagnostic::{StartupDiagnostic,StartupOutput};
 use launch_diagnostic::Stage;
 #[cfg(windows)]
 mod windows_owned;
+#[cfg(windows)]
+mod windows_listener;
 use registry_binding::{RegistryIdentity, StrictEvidence};
 
 mod proto {
@@ -130,15 +132,40 @@ pub struct ManagedEmulator {
     last_startup: Mutex<Option<StartupDiagnostic>>,
 }
 
+#[cfg(windows)]
+#[derive(Clone,PartialEq,Eq)]
+enum WindowOwner {
+    Job(windows_owned::JobWitness),
+    // Only unit fixtures use the test executable's own listener.
+    #[cfg(test)]
+    Fixture,
+}
+#[cfg(windows)]
+impl WindowOwner {
+    fn contains(&self,pid:u32)->Result<bool,ControlError>{
+        match self {
+            Self::Job(job)=>job.contains_live_pid(pid),
+            #[cfg(test)]
+            Self::Fixture=>Ok(pid==std::process::id()),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Session {
     port: u16,
     authorization: MetadataValue<Ascii>,
     #[cfg(target_os = "linux")]
     listener: Option<(u32, std::net::SocketAddr)>,
+    #[cfg(windows)]
+    win_binding: Option<(windows_listener::Binding,WindowOwner)>,
+    #[cfg(windows)]
+    registration_pid: Option<u32>,
 }
 impl Session {
     fn address(&self) -> std::net::SocketAddr {
+        #[cfg(windows)]
+        if let Some((binding,_))=&self.win_binding { return binding.addr; }
         #[cfg(target_os = "linux")]
         if let Some((_,addr)) = self.listener { return addr; }
         std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port)
@@ -149,6 +176,14 @@ impl Session {
             let (pid,addr)=self.listener.ok_or_else(||err("Missing owned emulator loopback binding."))?;
             if linux_listener::find(pid,self.port)?!=Some(addr) {
                 return Err(err("Owned emulator loopback binding changed."));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (binding,owner)=self.win_binding.as_ref().ok_or_else(||err("Missing owned Windows emulator loopback binding."))?;
+            let pid=self.registration_pid.ok_or_else(||err("Missing owned Windows emulator registration PID."))?;
+            if !owner.contains(pid)? || windows_listener::find(self.port,|member|owner.contains(member))?!=Some(*binding) {
+                return Err(err("Owned Windows emulator loopback binding changed."));
             }
         }
         Ok(self.address())
@@ -163,7 +198,18 @@ impl Session {
             session.listener=Some((pid,addr));
             Ok(Some(session))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let mut session=self;
+            let OwnedChild::WindowsJob(child)=child;
+            let owner=WindowOwner::Job(child.witness());
+            let pid=session.registration_pid.ok_or_else(||err("Missing owned Windows emulator registration PID."))?;
+            if !owner.contains(pid)? {return Err(err("Private Windows registration is not from the owned emulator."));}
+            let Some(binding)=windows_listener::find(session.port,|member|owner.contains(member))? else {return Ok(None);};
+            session.win_binding=Some((binding,owner));
+            Ok(Some(session))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         { let _=child; Ok(Some(self)) }
     }
 }
@@ -302,6 +348,35 @@ fn private_discovery() -> Result<TempDir, ControlError> {
     Ok(directory)
 }
 
+// AOSP ConfigDirs::getDiscoveryDirectory uses LOCALAPPDATA/Temp/avd/running on Windows.
+// The folder only belongs to this launch. Never enumerate the user's ordinary Temp/avd directory.
+#[cfg(windows)]
+fn windows_discovery_root(private_base:&Path,headless:bool)->Result<PathBuf,ControlError> {
+    if !headless {return Ok(private_base.to_path_buf());}
+    let private_temp=private_base.join("Temp");
+    // Refuse to reuse a pre-existing directory, including a junction.
+    fs::create_dir(&private_temp).map_err(|_|err("Could not prepare private Android runtime directory."))?;
+    Ok(private_temp)
+}
+#[cfg(windows)]
+fn owned_windows_discovery_root(private_base:&Path,headless:bool)->Result<PathBuf,ControlError>{
+    if !headless{return Ok(private_base.to_path_buf());}
+    let root=private_base.join("Temp");
+    let metadata=fs::symlink_metadata(&root).map_err(|_|err("Private Windows runtime directory disappeared."))?;
+    if !metadata.file_type().is_dir() || fs::canonicalize(&root).ok().as_deref()!=Some(root.as_path()){
+        return Err(err("Private Windows runtime directory changed."));
+    }
+    Ok(root)
+}
+#[cfg(windows)]
+fn windows_child_discovery(command:&mut Command,root:&Path,headless:bool)->Result<(),ControlError> {
+    if headless {
+        let parent=root.parent().filter(|_|root.file_name().is_some_and(|s|s=="Temp"))
+            .ok_or_else(||err("Private Android runtime parent missing."))?;
+        command.env("LOCALAPPDATA",parent);
+    }
+    Ok(())
+}
 fn sensitive_env_name(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     key.contains("BOT_TOKEN") || key.contains("ALLOWED_USER_IDS") || key.contains("TELEGRAM") || key.contains("TRACKER_API_KEY")
@@ -576,7 +651,7 @@ fn parse_registration(text: &str, config: &EmulatorConfig, root: &Path) -> Resul
     let mut authorization = MetadataValue::<Ascii>::try_from(format!("Bearer {token}"))
         .map_err(|_| err("Invalid emulator authentication metadata."))?;
     authorization.set_sensitive(true);
-    Ok(Session { port, authorization, #[cfg(target_os = "linux")] listener: None })
+    Ok(Session { port, authorization, #[cfg(target_os = "linux")] listener: None, #[cfg(windows)] win_binding:None, #[cfg(windows)] registration_pid:None })
 }
 
 fn registration_filename(name: &str) -> bool {
@@ -614,7 +689,15 @@ fn find_registration(root: &Path, config: &EmulatorConfig) -> Result<Option<Sess
             let mut text = String::new();
             file.take(MAX_REGISTRATION + 1).read_to_string(&mut text).map_err(|_| err("Could not read emulator registration."))?;
             if text.len() as u64 > MAX_REGISTRATION { return Err(err("Oversized emulator registration.")); }
-            record = Some(parse_registration(&text, config, root)?);
+            let session=parse_registration(&text,config,root)?;
+            #[cfg(windows)]
+            let session={
+                let name=entry.file_name();
+                let n=name.to_str().and_then(|n|n.strip_prefix("pid_")).and_then(|n|n.strip_suffix(".ini")).ok_or_else(||err("Invalid private Windows registration name."))?;
+                let pid=n.strip_suffix("_info").unwrap_or(n).parse::<u32>().ok().filter(|n|*n!=0).ok_or_else(||err("Invalid private Windows registration PID."))?;
+                Session {registration_pid:Some(pid),..session}
+            };
+            record=Some(session);
         }
     }
     Ok(record)
@@ -623,20 +706,28 @@ fn find_registration(root: &Path, config: &EmulatorConfig) -> Result<Option<Sess
 struct Rpc {
     client: EmulatorControllerClient<Channel>,
     auth: MetadataValue<Ascii>,
+    #[cfg(windows)]
+    session: Session,
 }
 
 impl Rpc {
-    fn request<T>(&self, body: T) -> Request<T> {
+    fn request<T>(&self, body: T) -> Result<Request<T>,ControlError> {
+        // On Windows recheck the same listener/PID against the retained Job
+        // immediately before *each* credential-bearing RPC, not just connect.
+        #[cfg(windows)]
+        self.session.checked_address()?;
         let mut req = Request::new(body);
         req.set_timeout(RPC_TIMEOUT);
         req.metadata_mut().insert("authorization", self.auth.clone());
-        req
+        Ok(req)
     }
     async fn status(&mut self) -> Result<EmulatorStatus, ControlError> {
-        let req = self.request(Empty {});
+        let req = self.request(Empty {})?;
         self.client.get_status(req).await.map(|r| r.into_inner()).map_err(rpc_error)
     }
     async fn prove_auth(&mut self) -> Result<(), ControlError> {
+        #[cfg(windows)]
+        self.session.checked_address()?;
         let mut req = Request::new(Empty {});
         req.set_timeout(RPC_TIMEOUT);
         match self.client.get_status(req).await {
@@ -647,12 +738,12 @@ impl Rpc {
         Ok(())
     }
     async fn image(&mut self) -> Result<(Frame, bool), ControlError> {
-        let req = self.request(ImageFormat { format: 0, display: 0, width: 0, height: 0, ..Default::default() });
+        let req = self.request(ImageFormat { format: 0, display: 0, width: 0, height: 0, ..Default::default() })?;
         let image = self.client.get_screenshot(req).await.map_err(rpc_error)?.into_inner();
         frame_from_image(image)
     }
     async fn touch(&mut self, x: u32, y: u32, pressure: i32) -> Result<(), ControlError> {
-        let req = self.request(TouchEvent { touches: vec![Touch { x: x as i32, y: y as i32, identifier: 0, pressure }], display: 0 });
+        let req = self.request(TouchEvent { touches: vec![Touch { x: x as i32, y: y as i32, identifier: 0, pressure }], display: 0 })?;
         self.client.send_touch(req).await.map(|_| ()).map_err(rpc_error)
     }
     async fn tap(&mut self, x: u32, y: u32) -> Result<(), ControlError> {
@@ -681,11 +772,11 @@ impl Rpc {
     async fn key(&mut self, key: ControlKey) -> Result<(), ControlError> {
         // Verified AOSP GoBack/GoHome named key mappings, keypress=2.
         let key = match key { ControlKey::Back => "GoBack", ControlKey::Home => "GoHome" };
-        let req = self.request(KeyboardEvent { event_type: 2, key: key.to_string(), ..Default::default() });
+        let req = self.request(KeyboardEvent { event_type: 2, key: key.to_string(), ..Default::default() })?;
         self.client.send_key(req).await.map(|_| ()).map_err(rpc_error)
     }
     async fn shutdown(&mut self) -> Result<(), ControlError> {
-        let req = self.request(VmRunState { state: 5 }); // AOSP SHUTDOWN, not TERMINATE.
+        let req = self.request(VmRunState { state: 5 })?; // AOSP SHUTDOWN, not TERMINATE.
         self.client.set_vm_state(req).await.map(|_| ()).map_err(rpc_error)
     }
 }
@@ -718,7 +809,7 @@ where
                 .connect_timeout(RPC_TIMEOUT).timeout(RPC_TIMEOUT);
             let channel = endpoint.connect().await.map_err(|_| err("Could not connect to the authenticated loopback emulator gRPC endpoint."))?;
             let client = EmulatorControllerClient::new(channel).max_decoding_message_size(MAX_FRAME);
-            action(Rpc { client, auth: session.authorization }).await
+            action(Rpc { client, auth: session.authorization.clone(), #[cfg(windows)] session }).await
         };
         match deadline {
             Some(deadline) => rt.block_on(async move {
@@ -807,10 +898,26 @@ impl Owned {
         if let Some(session) = self.session.clone() {
             // A shutdown RPC can be interrupted when the server exits. Use the
             // process handle to verify exit rather than the RPC receipt alone.
+            #[cfg(windows)]
+            if session.checked_address().is_err() {
+                self.session=None;
+                self.kill_owned()?;
+                return Err(err("Owned Windows listener changed; stopped only the retained job. Graceful save was not confirmed."));
+            }
+            #[cfg(windows)]
+            if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true") && std::env::var("LAP_DISPOSABLE_BOOT_CI").as_deref()==Ok("1") {
+                let OwnedChild::WindowsJob(child)=&self.child;
+                println!("LAP_QA_MEMBER_PRE {:?}",child.qa_categories());
+            }
             let _ = run_rpc(session, |mut rpc| async move { rpc.shutdown().await });
             let deadline = Instant::now() + STOP_TIMEOUT;
             while Instant::now() < deadline {
                 if self.has_exited()? { return Ok(()); }
+                #[cfg(windows)]
+                if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true") && std::env::var("LAP_DISPOSABLE_BOOT_CI").as_deref()==Ok("1") && (deadline.saturating_duration_since(Instant::now()).as_millis()%5000)<120 {
+                    let OwnedChild::WindowsJob(child)=&self.child;
+                    println!("LAP_QA_MEMBER_STOP elapsed_ms={} {:?}",STOP_TIMEOUT.saturating_sub(deadline.saturating_duration_since(Instant::now())).as_millis(),child.qa_categories());
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         }
@@ -915,8 +1022,12 @@ impl ManagedEmulator {
         if owned.has_exited()? { return Err(err("The owned emulator has exited.")); }
         if owned.visible_only {return Err(err("Visible Android is for local sign-in only; gRPC/capture/control is disabled."));}
         let original = owned.session.clone().ok_or_else(|| err("The owned emulator does not have a verified authenticated session."))?;
+        #[cfg(windows)]
+        original.checked_address()?;
         if let Some(identity) = &self.registry_identity {
             let root = fs::canonicalize(owned._discovery.path()).map_err(|_| err("Could not resolve the owned registry discovery directory."))?;
+            #[cfg(windows)]
+            let root=owned_windows_discovery_root(&root,self.config.headless)?;
             let (current, evidence) = registry_binding::strict_registration(&root, &self.config, identity, |pid| owned.child.owns_advertised_pid(pid))?
                 .ok_or_else(|| err("Private registry advertisement is no longer available."))?;
             if owned.registry_evidence.as_ref() != Some(&evidence) || current.port != original.port {
@@ -924,9 +1035,20 @@ impl ManagedEmulator {
             }
             #[cfg(target_os = "linux")]
             let current=Session {listener:original.listener,..current};
+            #[cfg(windows)]
+            let current=Session {win_binding:original.win_binding.clone(),..current};
             run_rpc(current.clone(), |mut rpc| async move { rpc.prove_auth().await })?;
             if owned.has_exited()? || !owned.child.owns_advertised_pid(evidence.pid)? { return Err(err("The owned registry worker exited during verification.")); }
             return Ok(current);
+        }
+        #[cfg(windows)]
+        {
+            let root=fs::canonicalize(owned._discovery.path()).map_err(|_|err("Could not resolve the private Windows discovery directory."))?;
+            let root=owned_windows_discovery_root(&root,self.config.headless)?;
+            let current=find_registration(&root,&self.config)?.ok_or_else(||err("Private Windows registration disappeared."))?;
+            if current.port!=original.port || current.authorization!=original.authorization || current.registration_pid!=original.registration_pid {
+                return Err(err("Private Windows registration changed; refusing control."));
+            }
         }
         Ok(original)
     }
@@ -937,7 +1059,7 @@ impl ManagedEmulator {
         let mut state = self.lock()?;
         if let Some(owned) = state.as_mut() {
             if !owned.has_exited()? && (owned.session.is_some() || owned.visible_only) {
-                if self.registry_identity.is_some() { self.session(&mut state)?; }
+                if self.registry_identity.is_some() || (cfg!(windows) && !owned.visible_only) { self.session(&mut state)?; }
                 return Ok(());
             }
             if !owned.has_exited()? { owned.close()?; }
@@ -951,6 +1073,8 @@ impl ManagedEmulator {
         }
         let discovery = private_discovery()?;
         let root = fs::canonicalize(discovery.path()).map_err(|_| err("Could not resolve the private emulator discovery directory."))?;
+        #[cfg(windows)]
+        let root = windows_discovery_root(&root,self.config.headless)?;
         let mut command = self.launch_command(&executable, &root, avd_root.as_deref());
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
@@ -961,6 +1085,8 @@ impl ManagedEmulator {
         if strict && avd_root.is_none() { return Err(err("Registry AVD parent is required.")); }
         if strict || cfg!(windows) { strict_environment(&mut command,&executable,&root,avd_root.as_deref())?; }
         private_discovery_env(&mut command,&root,self.config.headless);
+        #[cfg(windows)]
+        windows_child_discovery(&mut command,&root,self.config.headless)?;
         *phase=Stage::Spawn;
         // Both Windows modes must retain the complete native Job, not only
         // the launcher handle. CREATE_NO_WINDOW suppresses the console, not
@@ -1004,6 +1130,8 @@ impl ManagedEmulator {
             }
             let deadline = Instant::now() + timeout;
             let mut first:Option<(Session,Option<StrictEvidence>)>=None;
+            #[cfg(windows)]
+            let mut first_win_binding=None;
             while Instant::now() < deadline {
                 if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited before authenticated startup.")); }
                 let candidate = if let Some(identity) = &self.registry_identity {
@@ -1015,15 +1143,25 @@ impl ManagedEmulator {
                         if original!=&session || original_evidence!=&evidence {return Err(err("The private registration changed while waiting for the listener."));}
                     }else{first=Some((session.clone(),evidence.clone()));}
                     let Some(session)=session.pin_listener(&owned.child)? else {
+                        #[cfg(windows)]
+                        if first_win_binding.is_some(){return Err(err("Private Windows listener disappeared during startup."));}
                         thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
                         continue;
                     };
+                    #[cfg(windows)]
+                    {
+                        let binding=session.win_binding.as_ref().map(|(binding,_)|*binding).ok_or_else(||err("Private Windows binding unavailable."))?;
+                        if first_win_binding.is_some_and(|previous|previous!=binding){return Err(err("Private Windows listener changed during startup."));}
+                        first_win_binding=Some(binding);
+                    }
                     if !startup_listener_ready(&session,deadline)? {
                         thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
                         continue;
                     }
                     run_rpc_with_deadline(session.clone(), |mut rpc| async move { rpc.prove_auth().await },Some(deadline))?;
                     if owned.has_exited()? { *phase=Stage::ProcessExit;return Err(err("The owned emulator exited during authenticated startup.")); }
+                    #[cfg(windows)]
+                    session.checked_address()?;
                     if let Some(ref evidence) = evidence {
                         if !owned.child.owns_advertised_pid(evidence.pid)? { *phase=Stage::ProcessExit;return Err(err("The owned registry worker exited during authenticated startup.")); }
                     }
@@ -1102,7 +1240,7 @@ impl Control for ManagedEmulator {
         }
         // Strict graceful shutdown is permitted only with a freshly verified
         // owned binding; otherwise terminate the retained child/job directly.
-        if self.registry_identity.is_some() && self.session(&mut state).is_err() {
+        if (self.registry_identity.is_some() || cfg!(windows)) && self.session(&mut state).is_err() {
             if let Some(owned) = state.as_mut() { owned.session = None; }
         }
         let Some(owned) = state.as_mut() else { return Ok(()) };
@@ -1468,5 +1606,29 @@ fn selected_windows_sdk_root_overrides_stale_environment_child_only(){
     for key in ["ANDROID_HOME","ANDROID_SDK_ROOT"]{
         let value=command.get_envs().find(|(k,_)|*k==key).and_then(|(_,v)|v).unwrap();
         assert_eq!(fs::canonicalize(value).unwrap(),fs::canonicalize(&sdk).unwrap());
+    }
+}
+
+#[cfg(all(test,windows))]
+mod private_windows_discovery_tests {
+    use super::*;
+    #[test]
+    fn headless_aosp_gets_only_an_owned_per_launch_root_and_visible_keeps_profile() {
+        let private=tempfile::tempdir().unwrap();
+        let base=fs::canonicalize(private.path()).unwrap();
+        let original=std::env::var_os("LOCALAPPDATA");
+        let visible=windows_discovery_root(&base,false).unwrap();
+        assert_eq!(visible,base);
+        let mut visible_cmd=Command::new("unused");
+        windows_child_discovery(&mut visible_cmd,&visible,false).unwrap();
+        assert!(!visible_cmd.get_envs().any(|(k,_)|k.eq_ignore_ascii_case("LOCALAPPDATA")));
+        let headless=windows_discovery_root(&base,true).unwrap();
+        assert_eq!(headless,base.join("Temp"));
+        let mut child=Command::new("unused");
+        windows_child_discovery(&mut child,&headless,true).unwrap();
+        assert!(child.get_envs().any(|(k,v)|k.eq_ignore_ascii_case("LOCALAPPDATA") && v==Some(base.as_os_str())));
+        assert_eq!(std::env::var_os("LOCALAPPDATA"),original);
+        assert!(windows_discovery_root(&base,true).is_err(),"must not reuse an existing Temp directory");
+        assert!(windows_child_discovery(&mut child,&base,true).is_err());
     }
 }

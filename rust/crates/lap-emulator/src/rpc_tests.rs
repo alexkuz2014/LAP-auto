@@ -123,7 +123,7 @@ impl Mock {
     fn session(&self, auth: &str) -> Session {
         let mut authorization = MetadataValue::<Ascii>::try_from(auth.to_owned()).unwrap();
         authorization.set_sensitive(true);
-        Session { port: self.port, authorization, #[cfg(target_os = "linux")] listener:Some((std::process::id(),std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port))) }
+        Session { port: self.port, authorization, #[cfg(target_os = "linux")] listener:Some((std::process::id(),std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port))), #[cfg(windows)] win_binding:Some((windows_listener::Binding {addr:std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(),self.port),pid:std::process::id()},WindowOwner::Fixture)), #[cfg(windows)] registration_pid:Some(std::process::id()) }
     }
     fn calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.state.lock().unwrap().calls)
@@ -215,9 +215,22 @@ fn pinned_aosp_protobuf_field_numbers() {
 fn private_listener_preflight_checks_only_declared_ipv6_loopback() {
     let listener=TcpListener::bind("[::1]:0").unwrap();
     let port=listener.local_addr().unwrap().port();
-    let session=Session{port,authorization:MetadataValue::from_static(AUTH), #[cfg(target_os = "linux")] listener:Some((std::process::id(),listener.local_addr().unwrap()))};
+    let session=Session{port,authorization:MetadataValue::from_static(AUTH), #[cfg(target_os = "linux")] listener:Some((std::process::id(),listener.local_addr().unwrap())), #[cfg(windows)] win_binding:Some((windows_listener::Binding{addr:listener.local_addr().unwrap(),pid:std::process::id()},WindowOwner::Fixture)), #[cfg(windows)] registration_pid:Some(std::process::id())};
     assert!(startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());
     drop(listener);
     assert!(!startup_listener_ready(&session,Instant::now()+Duration::from_secs(2)).unwrap());
     assert!(!startup_listener_ready(&session,Instant::now()).unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn changed_or_missing_windows_listener_refuses_before_authenticated_rpc(){
+    let mock=Mock::start();
+    let mut session=mock.session(AUTH);
+    session.win_binding.as_mut().unwrap().0.pid=0;
+    assert!(run_rpc(session,|mut rpc|async move{rpc.status().await}).is_err());
+    let mut session=mock.session(AUTH);
+    session.win_binding=None;
+    assert!(run_rpc(session,|mut rpc|async move{rpc.status().await}).is_err());
+    assert!(mock.calls().is_empty());
 }
