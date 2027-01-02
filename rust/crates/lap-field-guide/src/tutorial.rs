@@ -302,7 +302,14 @@ pub(crate) fn supplement(
         if !active() {
             return vec![];
         }
-        crop(f, p, (513, 164, 609, 177), true, &["0/3"], &mut out);
+        // In reduced renders the pale frame above the counter occupies an
+        // entire pixel. Isolate the same ratio, without interpreting a dim 3 as 0/3.
+        let ratio = if f.width <= 460 {
+            (525, 165, 594, 177)
+        } else {
+            (513, 164, 609, 177)
+        };
+        crop(f, p, ratio, true, &["0/3"], &mut out);
     } else if dialog_card(f) {
         crop(
             f,
