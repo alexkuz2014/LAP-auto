@@ -21,7 +21,7 @@ pub struct Guide{
     pair_message:Option<&'static str>,
     pub demo_message:Option<String>,
     job:Option<FileJob>,
-    #[cfg(test)] picks:std::collections::VecDeque<Option<PathBuf>>,
+    #[cfg(test)] pub(super) picks:std::collections::VecDeque<Option<PathBuf>>,
 }
 /// Keep the result short enough for the phone-sized viewport; full ledger is
 /// available through the CLI / Telegram. Never invent a delta if either read failed.
@@ -119,6 +119,20 @@ impl Guide{
         }else{
             FileAnswer::Pair(default_provider(lang).and_then(|p|lap_field_guide::reader::compare_pngs_focused(&path,std::path::Path::new(&after),&p,focus)).map(|r|r.message))
         };let _=tx.send(r);});
+    }
+    /// One source at a time. No simulation, coordinate controls or capture
+    /// side effects from opening this page or selecting a language.
+    pub fn home_sources(&mut self,ui:&mut egui::Ui,live:bool,busy:bool)->bool{
+        self.poll();
+        let enabled=!busy && self.job.is_none();
+        ui.add_enabled_ui(enabled,|ui|self.language(ui));
+        let scan=if live{
+            design::action(ui,"Разобрать текущий кадр",Icon::Search,true,enabled).clicked()
+        }else{ui.add_enabled_ui(!busy,|ui|self.file(ui));false};
+        if busy || self.job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
+        if let Some(text)=self.pair_message{design::notice(ui,"Сравнение кадров",text,design::VIOLET);}
+        self.show_observation(ui,live);
+        scan
     }
     pub fn panel(&mut self,ui:&mut egui::Ui,live:bool,busy:bool)->bool{
         self.poll();

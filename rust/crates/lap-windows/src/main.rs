@@ -4,6 +4,7 @@
 
 mod design;
 mod field_ui;
+mod home_inspection;
 mod native_file_dialog;
 mod home_ui;
 mod login_repaint;
@@ -176,6 +177,7 @@ enum Work {
     Barrier(u64),
     Refresh(u64),
     InspectGame(u64, GameLanguage, lap_field_guide::Focus),
+    ReadHint(u64, Arc<ManagedEmulator>, GameLanguage, lap_field_guide::Focus),
     Tap(u64, u32, u32),
     Swipe(u64, u32, u32, u32, u32),
     Key(u64, ControlKey),
@@ -212,6 +214,7 @@ enum Event {
     PreviewReady(u64),
     Frame(u64, Result<PreviewPixels, ControlError>),
     GameFrame(u64, Result<(PreviewPixels,field_ui::Answer),ControlError>),
+    ReadHint(u64,field_ui::Answer),
     LocalAction(u64, bool),
     BotStopped(Result<(), TelegramReceiverIssue>),
     PairingReady(String),
@@ -512,6 +515,12 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     .and_then(PreviewPixels::decode);
                 if privacy.preview(epoch) { let _ = tx.send(Event::Frame(epoch, result)); }
             }
+            Work::ReadHint(epoch,target,lang,focus) => {
+                let answer=home_inspection::read_hint(runtime.as_ref(),&target,&privacy,epoch,lang,focus);
+                if privacy.mode()==home_inspection::READ_HINT && privacy.epoch()==epoch {
+                    let _=tx.send(Event::ReadHint(epoch,answer));
+                }
+            }
             Work::InspectGame(epoch,lang,focus) => {
                 let result = local_call(&runtime,&privacy,epoch,|c|c.screenshot()).and_then(PreviewPixels::decode)
                     .map(|px| {
@@ -581,6 +590,7 @@ struct LapApp {
     multi:MultiUi,
     local_ui: LocalUi,
     guide:field_ui::Guide,
+    home_inspector:home_inspection::HomeInspector,
     local_session: Option<Arc<LocalSaas>>,
     link_ui: LinkUi,
     local_worker: Option<Sender<LocalWork>>,
@@ -664,7 +674,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            home_inspector:Default::default(),guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,observed_graphics:VisibleGraphicsObservation::Unknown,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
@@ -910,6 +920,7 @@ impl LapApp {
     }
     fn apply_window_action(&mut self,action:WindowAction,ctx:&egui::Context){
         if matches!(action,WindowAction::HideToTray|WindowAction::Minimize|WindowAction::Exit){
+            self.close_home_inspection();
             self.local_ui.suspend_lab();
             if self.privacy.mode()==PREVIEW{self.close_preview();}
             self.multi.close_preview();
@@ -1114,6 +1125,7 @@ impl LapApp {
                     self.privacy.set(PREVIEW); self.busy = false;
                     self.status = "Локальный просмотр: Telegram остановлен. Нажмите «Обновить кадр».".into();
                 }
+                Event::ReadHint(epoch,answer)=>self.receive_home_hint(epoch,answer),
                 Event::GameFrame(epoch,result) if self.privacy.preview(epoch)=>{
                     self.preview_busy=false;
                     match result{
@@ -1231,7 +1243,7 @@ fn pixel_at(rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) -> (u32,
 
 impl LapApp {
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab != tab { self.host_budget.hide(); }
+        if self.tab != tab { self.close_home_inspection(); self.host_budget.hide(); }
         if self.tab == Tab::Tools && tab != Tab::Tools { self.local_ui.leave_plan(); }
         if self.tab == Tab::Settings && tab != Tab::Settings { self.local_ui.suspend_lab(); self.guide.reset(); }
         if self.tab == Tab::Device && tab != Tab::Device {if self.privacy.mode() == PREVIEW { self.close_preview(); }self.multi.close_preview();self.guide.reset();}
@@ -1343,7 +1355,7 @@ impl LapApp {
             if design::action(ui,"Видимый Google-вход",Icon::Shield,false,ready).clicked(){self.request_launch(false);}
         }
     }
-    fn overview_view(&mut self,ui:&mut egui::Ui){self.simple_home(ui);}
+    fn overview_view(&mut self,ui:&mut egui::Ui){if self.home_inspector.open{self.home_inspection_view(ui);}else{self.simple_home(ui);}}
     fn device_view(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         if self.multi.owns_registry(){self.multi_view=true;}
         if self.multi_view {
@@ -1528,7 +1540,7 @@ impl LapApp {
     fn render(&mut self,ctx:&egui::Context)->(f32,f32){
         self.drain_events(ctx);
         self.multi.drain(ctx);
-        if ctx.input(|i|i.viewport().minimized==Some(true)){self.multi.close_preview();}
+        if ctx.input(|i|i.viewport().minimized==Some(true)){self.close_home_inspection();self.multi.close_preview();}
         // Bot settings are immutable while running. If a changed identity set
         // is ever observed, revoke and stop rather than leave a stale route.
         if self.bot_state==BotState::Running&&!self.link_ui.allowlist_matches(parse_allowlist(self.allowed.trim()).ok().as_ref()){
@@ -1682,6 +1694,7 @@ mod tests {
             }]);
         }
     }
+    mod home_inspect_tests { include!("home_inspect_tests.rs"); }
     #[test]
     fn portrait_home_routes_real_clicks_without_android_or_a_token() {
         for w in [360.,390.,420.] {
@@ -2267,7 +2280,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let privacy = Arc::new(Privacy::default());
         let remote = RemoteControl { inner: fake.clone(), privacy: privacy.clone() };
-        for mode in [IDLE, LOGIN, PREVIEW, TRANSITION] {
+        for mode in [IDLE, LOGIN, PREVIEW, TRANSITION, home_inspection::READ_HINT] {
             privacy.set(mode);
             assert!(remote.screenshot().is_err()); assert!(remote.tap(0,0).is_err());
             assert!(remote.swipe(0,0,1,1,300).is_err()); assert!(remote.key(ControlKey::Home).is_err());
