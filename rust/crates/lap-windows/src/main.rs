@@ -197,10 +197,10 @@ fn pairing_outcome(result: Result<Option<i64>, ControlError>) -> PairingOutcome 
 enum Event {
     Runtime(u64, Option<RuntimeInfo>, bool, Option<Detail>),
     Avds(PathBuf, Option<PathBuf>, Result<Vec<String>, ControlError>),
-    SetupDetected(Result<ProvisionPlan, String>),
+    SetupDetected(Result<ProvisionPlan, String>, Option<lap_provision::ManagedKeyboardState>),
     Keyboard(u64, ProvisionedRuntime, login_ui::KeyboardWork, lap_provision::ManagedKeyboardState),
     ProvisionProgress(ProvisionEvent),
-    ProvisionFinished(Result<ProvisionedRuntime, String>),
+    ProvisionFinished(Result<ProvisionedRuntime, String>, Option<lap_provision::ManagedKeyboardState>),
     LaunchCheckFailed(u64, String, Detail),
     StartupFeedback(u64, Incident, String),
     Status(String),
@@ -299,7 +299,8 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     ProvisionConfig::managed().and_then(|cfg| detect(&cfg)).map_err(|error| error.to_string())
                 } else { Err("Проверка доступна только при остановленной среде.".into()) };
                 report(&dev, DevEvent::SetupDetect, if result.is_err() { DevClass::Failed } else if result.as_ref().is_ok_and(|p| p.existing_runtime.is_some()) { DevClass::Succeeded } else { DevClass::Unavailable }, None);
-                let _ = tx.send(Event::SetupDetected(result));
+                let state = result.as_ref().ok().and_then(|p| p.existing_runtime.as_ref()).map(lap_provision::managed_keyboard_state);
+                let _ = tx.send(Event::SetupDetected(result, state));
             }
             Work::Provision { approved, stop } => {
                 report(&dev, DevEvent::Provision, DevClass::Started, None);
@@ -310,7 +311,8 @@ fn run_emulator_worker(rx: Receiver<Work>, tx: Sender<Event>, privacy: Arc<Priva
                     }).map_err(|error| error.to_string())
                 } else { Err("Подготовка не начата: отменена или среда занята.".into()) };
                 report(&dev, DevEvent::Provision, if stop.load(Ordering::Acquire) { DevClass::Cancelled } else if result.is_ok() { DevClass::Succeeded } else { DevClass::Failed }, None);
-                let _ = tx.send(Event::ProvisionFinished(result));
+                let state = result.as_ref().ok().map(lap_provision::managed_keyboard_state);
+                let _ = tx.send(Event::ProvisionFinished(result, state));
             }
             Work::ListAvds(path, root) => {
                 // The explicit local probe never touches a running Android
@@ -703,10 +705,12 @@ impl LapApp {
             self.setup_message = "Отмена запрошена; ждём завершения операции SDK…".into();
         }
     }
-    fn accept_provisioned_runtime(&mut self, runtime: ProvisionedRuntime) {
+    fn accept_provisioned_runtime(&mut self, runtime: ProvisionedRuntime, state: Option<lap_provision::ManagedKeyboardState>) {
         self.keyboard = Default::default();
         // OS-wide/external AVDs are never candidates for an app-managed edit.
-        if runtime.avd_root.is_some() {
+        if let Some(state) = state {
+            self.keyboard.select(&runtime, state);
+        } else if runtime.avd_root.is_some() {
             self.post(Work::Keyboard(self.privacy.epoch(), runtime.clone(), login_ui::KeyboardWork::Inspect));
         }
         self.emulator_path = runtime.emulator_path.to_string_lossy().into_owned();
@@ -956,12 +960,12 @@ impl LapApp {
                     if detail.0 == DevEvent::SdkPrerequisite { self.setup = SetupState::Failed; }
                 }
                 Event::Keyboard(epoch, target, op, state) => self.receive_keyboard(epoch, target, op, state),
-                Event::SetupDetected(result) => {
+                Event::SetupDetected(result, state) => {
                     self.busy = false;
                     match result {
                         Ok(plan) => {
                             self.java_found = plan.java_home.is_some();
-                            if let Some(runtime) = plan.existing_runtime { self.accept_provisioned_runtime(runtime); }
+                            if let Some(runtime) = plan.existing_runtime { self.accept_provisioned_runtime(runtime, state); }
                             else {
                                 self.setup = SetupState::NeedInstall;
                                 self.setup_message = if plan.managed_platform_tools_missing { "Существующий AVD найден; в управляемом SDK не хватает обязательного пакета Platform-Tools. Подготовьте SDK после подтверждения лицензии. Установщик сохранит существующий образ и данные AVD; команды ADB не используются." }
@@ -983,7 +987,7 @@ impl LapApp {
                         self.setup_message = safe_status(event.message);
                     }
                 }
-                Event::ProvisionFinished(result) => {
+                Event::ProvisionFinished(result, state) => {
                     let cancelled = self.provision_stop.take().is_some_and(|stop| stop.load(Ordering::Acquire));
                     self.busy = false;
                     if cancelled {
@@ -991,7 +995,7 @@ impl LapApp {
                         self.setup_message = "Установка остановлена или достигла завершения до отмены. Повторите проверку, чтобы узнать фактическое состояние.".into();
                     } else {
                         match result {
-                            Ok(runtime) => self.accept_provisioned_runtime(runtime),
+                            Ok(runtime) => self.accept_provisioned_runtime(runtime, state),
                             Err(reason) => {
                                 self.setup = SetupState::Failed;
                                 self.incident=Incident::SdkSetup;
@@ -1296,7 +1300,7 @@ impl LapApp {
             if !self.multi.blocks_single() && ui.link("Вернуться к одному Android").clicked(){self.multi.close_preview();self.multi_view=false;self.switch_tab(Tab::Overview);return;}
             let can_mutate=self.runtime.is_none()&&!self.busy&&self.bot_state==BotState::Stopped&&self.privacy.mode()==IDLE;
             self.multi.draw(ui,ctx,can_mutate);
-            if let Some(runtime)=self.multi.take_login_request(){if can_mutate&&!self.multi.blocks_single(){self.accept_provisioned_runtime(runtime);self.multi_view=false;self.setup_open=true;self.last_launch_headless=None;self.switch_tab(Tab::Overview);self.status="Выбран отдельный Android. Откройте официальное видимое окно для входа в Google.".into();}}
+            if let Some(runtime)=self.multi.take_login_request(){if can_mutate&&!self.multi.blocks_single(){self.accept_provisioned_runtime(runtime, None);self.multi_view=false;self.setup_open=true;self.last_launch_headless=None;self.switch_tab(Tab::Overview);self.status="Выбран отдельный Android. Откройте официальное видимое окно для входа в Google.".into();}}
             return;
         }
         if !self.runtime.as_ref().is_some_and(|r|r.settings.headless && r.ready){self.simple_home(ui);return;}
@@ -1638,7 +1642,7 @@ mod tests {
             click_label(&mut app,&ctx,w,"Игра");assert!(app.tab==Tab::Overview,"game unavailable before setup");
             click_label(&mut app,&ctx,w,"Настроить Android");assert!(matches!(calls.try_recv(),Ok(Work::DetectSetup)));assert!(app.setup==SetupState::Checking);
             let provisioned=ProvisionedRuntime{emulator_path:PathBuf::from("fixture-emulator"),avd_name:"Fixture_AVD".into(),avd_root:None};
-            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}))).unwrap();
+            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(provisioned.clone()),java_home:Some(PathBuf::from("fixture-java")),managed_platform_tools_missing:false,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::from("fixture-sdk"),managed_avd_root:PathBuf::from("fixture-avd")}),None)).unwrap();
             click_label(&mut app,&ctx,w,"Войти в Google");
             let settings=match calls.try_recv().unwrap(){Work::Reconfigure(_,settings,_)=>settings,_=>panic!("expected visible launch")};assert!(!settings.headless&&app.tab==Tab::Overview);
             app.tx.send(Event::Runtime(app.attempt,Some(RuntimeInfo{control:Arc::new(ManagedEmulator::new(settings.config()).unwrap()),settings,ready:true}),true,None)).unwrap();
@@ -1697,7 +1701,7 @@ mod tests {
             let mut app=LapApp::new(); let ctx=egui::Context::default(); design::configure(&ctx);
             let (work,calls)=mpsc::channel(); app.worker=work; app.worker_join.take().unwrap().join().unwrap();
             let target=ProvisionedRuntime{emulator_path:"fixture".into(),avd_name:"LAP_Auto".into(),avd_root:Some("owned-fixture".into())};
-            app.accept_provisioned_runtime(target.clone());
+            app.accept_provisioned_runtime(target.clone(), None);
             let epoch=app.privacy.epoch();
             assert!(matches!(calls.try_recv(),Ok(Work::Keyboard(e, ref t, Inspect)) if e==epoch && *t==target));
             let btn="Включить клавиатуру и войти";
@@ -1725,6 +1729,42 @@ mod tests {
             let page=draw(&mut app);assert!(app.busy && text_at(&page,btn).is_none());
             assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.avd==target.avd_name && run.visible_graphics==VisibleGraphics::Auto));
             assert!(calls.try_recv().is_err(),"one explicit click starts at most one login");
+        }
+    }
+    #[test]
+    fn one_shot_host_and_repair_never_override_default_or_launch_on_uncertainty() {
+        use lap_provision::ManagedKeyboardState::*;
+        use login_ui::KeyboardWork::Enable;
+        let width=360.;
+        for scenario in ["normal","repair","reject","cancel"] {
+            let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
+            ctx.style_mut(|s|s.animation_time=0.);
+            let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
+            let target=ProvisionedRuntime{emulator_path:"fixture".into(),avd_name:"LAP_Auto".into(),avd_root:Some("owned-fixture".into())};
+            // State arrives from the initial worker probe in the same event as
+            // profile selection; no transient default CTA or edit of an AVD.
+            let state=if scenario=="normal"{Enabled}else{NeedsEnable};
+            app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:Some(target.clone()),java_home:None,
+                managed_platform_tools_missing:false,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}),Some(state))).unwrap();
+            let page=portrait_frame(&mut app,&ctx,width,vec![]);
+            assert_eq!(text_at(&page,"Включить клавиатуру и войти").is_some(),scenario!="normal");
+            assert!(calls.try_recv().is_err());
+            click_label(&mut app,&ctx,width,"Окно тормозит или не печатает?");
+            click_label(&mut app,&ctx,width,if scenario=="normal"{"Открыть с видеокартой"}else{"Войти с клавиатурой и видеокартой"});
+            if scenario!="normal" {
+                let epoch=app.privacy.epoch();
+                assert!(matches!(calls.try_recv(),Ok(Work::Keyboard(e, ref t, Enable)) if e==epoch && *t==target));
+                if scenario=="cancel" {app.request_stop_all();}
+                app.tx.send(Event::Keyboard(epoch,target.clone(),Enable,if scenario=="reject"{Unavailable}else{Enabled})).unwrap();
+                portrait_frame(&mut app,&ctx,width,vec![]);
+            }
+            assert_eq!(app.next_visible_graphics,VisibleGraphics::Auto);
+            if matches!(scenario,"reject"|"cancel") {
+                assert!(calls.try_recv().is_err() && app.runtime.is_none() && !app.busy);
+            } else {
+                assert!(matches!(calls.try_recv(),Ok(Work::Reconfigure(_,ref run,_)) if !run.headless && run.avd==target.avd_name && run.visible_graphics==VisibleGraphics::Host));
+                assert!(calls.try_recv().is_err());
+            }
         }
     }
     #[test]
@@ -1898,7 +1938,7 @@ mod tests {
     fn setup_detected_intact_avd_with_missing_platform_tools_enters_repair() {
         let mut app=LapApp::new();app.busy=true;
         app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
-            managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}))).unwrap();
+            managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:std::path::PathBuf::new(),managed_avd_root:std::path::PathBuf::new()}),None)).unwrap();
         app.drain_events(&egui::Context::default());
         assert!(app.setup==SetupState::NeedInstall);assert!(!app.busy);assert!(app.runtime.is_none());
         assert!(app.setup_message.contains("Platform-Tools"));assert!(app.setup_message.contains("сохранит"));
@@ -1909,7 +1949,7 @@ mod tests {
     fn damaged_owned_sdk_shows_repair_not_google_or_another_account() {
         let mut app=LapApp::new();let ctx=egui::Context::default();design::configure(&ctx);
         app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:None,
-            managed_platform_tools_missing:false,managed_runtime_needs_repair:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+            managed_platform_tools_missing:false,managed_runtime_needs_repair:true,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}),None)).unwrap();
         let page=portrait_frame(&mut app,&ctx,360.,vec![]);
         assert!(app.setup==SetupState::NeedInstall && app.runtime.is_none());
         assert!(app.setup_message.contains("без замены профиля"));
@@ -1922,7 +1962,7 @@ mod tests {
             let (work,calls)=mpsc::channel();app.worker=work;app.worker_join.take().unwrap().join().unwrap();
             app.busy=true;
             app.tx.send(Event::SetupDetected(Ok(ProvisionPlan{existing_runtime:None,java_home:Some(PathBuf::from("fixture-java")),
-                managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}))).unwrap();
+                managed_platform_tools_missing:true,managed_runtime_needs_repair:false,managed_sdk_root:PathBuf::new(),managed_avd_root:PathBuf::new()}),None)).unwrap();
             let page=portrait_frame(&mut app,&ctx,w,vec![]);
             assert!(app.setup==SetupState::NeedInstall && app.tab==Tab::Overview);
             assert!(app.setup_message.contains("Platform-Tools"));
