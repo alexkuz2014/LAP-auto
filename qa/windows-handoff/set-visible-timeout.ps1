@@ -170,46 +170,12 @@ try {
  ClickWord $setting;Start-Sleep -Seconds 2
  $display=FindTarget '^display$' '' $true '(?i)settings|battery|storage|notifications|sound|network|apps'
  ClickWord $display;Start-Sleep -Seconds 1
- $timeout=FindTarget '^screen $timeout;Start-Sleep -Seconds 1
- $long=FindTarget '^10$' '^minutes$' $true '(?i)screen timeout'
- ClickWord $long;Start-Sleep -Seconds 2
- # Android's top navigation button leads to Display. Verify that same screen
- # and its currently chosen timeout summary, rather than a list of options.
- $w=@(Words);$all=($w.text -join ' ')
- if($all -match '(?i)screen timeout' -and $all -match '(?i)(15|30)\s+seconds') {
-   [LabHostInput]::ClickBack($h,$owner);Start-Sleep -Seconds 1
- }
- $display=FindTarget '^screen$' '^timeout$' $true '(?i)display|brightness|theme|colors|font'
- $w=@(Words);$all=($w.text -join ' ')
- if($all -notmatch '(?i)10\s+minutes' -or $all -match '(?i)(15|30)\s+seconds'){throw '10-minute Display summary not confirmed'}
- Write-Host 'VERIFIED visible Android settings now summarize a 10-minute screen timeout.'
- # Normal native editor/window shutdown only; no termination or account action.
- [LabHostInput]::CloseNormally($h,$owner)
-} finally {if(Test-Path -LiteralPath $scratch){[IO.File]::Delete($scratch)}}
- '^timeout $timeout;Start-Sleep -Seconds 1
- $long=FindTarget '^10$' '^minutes$' $true '(?i)screen timeout'
- ClickWord $long;Start-Sleep -Seconds 2
- # Android's top navigation button leads to Display. Verify that same screen
- # and its currently chosen timeout summary, rather than a list of options.
- $w=@(Words);$all=($w.text -join ' ')
- if($all -match '(?i)screen timeout' -and $all -match '(?i)(15|30)\s+seconds') {
-   [LabHostInput]::ClickBack($h,$owner);Start-Sleep -Seconds 1
- }
- $display=FindTarget '^screen$' '^timeout$' $true '(?i)display|brightness|theme|colors|font'
- $w=@(Words);$all=($w.text -join ' ')
- if($all -notmatch '(?i)10\s+minutes' -or $all -match '(?i)(15|30)\s+seconds'){throw '10-minute Display summary not confirmed'}
- Write-Host 'VERIFIED visible Android settings now summarize a 10-minute screen timeout.'
- # Normal native editor/window shutdown only; no termination or account action.
- [LabHostInput]::CloseNormally($h,$owner)
-} finally {if(Test-Path -LiteralPath $scratch){[IO.File]::Delete($scratch)}}
- $true '(?i)display|brightness|theme|colors|font'
+ $timeout=FindTarget '^screen$' '^timeout$' $true '(?i)display|brightness|theme|colors|font'
  $w=@(Words);$all=($w.text -join ' ')
  if($all -match '(?i)10\s+minutes'){throw 'Initial screen timeout was already the marker; invalid fixture'}
  ClickWord $timeout;Start-Sleep -Seconds 1
  $long=FindTarget '^10$' '^minutes$' $true '(?i)screen timeout'
  ClickWord $long;Start-Sleep -Seconds 2
- # Android's top navigation button leads to Display. Verify that same screen
- # and its currently chosen timeout summary, rather than a list of options.
  $w=@(Words);$all=($w.text -join ' ')
  if($all -match '(?i)screen timeout' -and $all -match '(?i)(15|30)\s+seconds') {
    [LabHostInput]::ClickBack($h,$owner);Start-Sleep -Seconds 1
@@ -218,6 +184,5 @@ try {
  $w=@(Words);$all=($w.text -join ' ')
  if($all -notmatch '(?i)10\s+minutes' -or $all -match '(?i)(15|30)\s+seconds'){throw '10-minute Display summary not confirmed'}
  Write-Host 'VERIFIED visible Android settings now summarize a 10-minute screen timeout.'
- # Normal native editor/window shutdown only; no termination or account action.
  [LabHostInput]::CloseNormally($h,$owner)
 } finally {if(Test-Path -LiteralPath $scratch){[IO.File]::Delete($scratch)}}

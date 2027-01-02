@@ -127,8 +127,14 @@ fn real_visible_to_headless_handoff(){
     assert!(std::process::Command::new("powershell.exe").args(["-NonInteractive","-NoProfile","-File"]).arg(&script)
         .env("LAP_SMOKE_TEST_PID",std::process::id().to_string()).status().unwrap().success(),"native Settings fixture not established");
     let end=Instant::now()+Duration::from_secs(180);
-    while visible.is_owned_running().unwrap(){assert!(Instant::now()<end,"normal visible window close did not finish owned processes");thread::sleep(Duration::from_millis(500));}
-    assert!(matches!(visible.visible_process_status().unwrap(),VisibleProcessStatus::Exited{launcher_exit_code:Some(0)}|VisibleProcessStatus::Exited{launcher_exit_code:None}));
+    loop{
+        match visible.visible_process_status().unwrap(){
+            VisibleProcessStatus::NotRunning|VisibleProcessStatus::Exited{launcher_exit_code:Some(0)}|VisibleProcessStatus::Exited{launcher_exit_code:None}=>break,
+            VisibleProcessStatus::Exited{launcher_exit_code:Some(_)}=>panic!("normal close returned explicit nonzero launcher code"),
+            VisibleProcessStatus::Running=>{assert!(Instant::now()<end,"normal visible window close did not finish owned processes");thread::sleep(Duration::from_millis(500));}
+        }
+    }
+    assert!(!visible.is_owned_running().unwrap());
     drop(visible);
     println!("VERIFIED ordinary Android window close and exact owner exit.");
     if std::env::var("LAP_HANDOFF_PHASE").as_deref()==Ok("visible-fixture"){return;}

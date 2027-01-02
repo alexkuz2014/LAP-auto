@@ -23,6 +23,12 @@ jobs:
           ref: 730aed3fbc663c4cd348c286a7d118393e037db3
           path: stable
           persist-credentials: false
+      - name: Parse disposable UI driver before any guest is created
+        shell: pwsh
+        run: |
+          $t=$null;$e=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE 'qa/windows-handoff/set-visible-timeout.ps1'),[ref]$t,[ref]$e)|Out-Null
+          if($e.Count -ne 0){throw 'QA PowerShell syntax invalid; no runtime claim'}
       - name: Verify native toolchain and official x86_64 AOSP-only image
         shell: pwsh
         run: |
