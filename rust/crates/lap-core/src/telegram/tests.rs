@@ -336,6 +336,35 @@ fn scoped_poller_preserves_identity_ignores_backlog_and_never_uses_extensions() 
 }
 
 #[test]
+fn tutorial_only_dispatches_a_new_private_owner_request() {
+    struct Inspection(Mutex<Vec<String>>);
+    impl BotExtension for Inspection {
+        fn accepts(&self, name: &str) -> bool { name == "/inspectgame" }
+        fn handle(&self, _: i64, _: &str) -> Option<String> { panic!("no unleased capture") }
+        fn with_reply(&self, owner: i64, cmd: &str, send: &mut dyn FnMut(&str)) -> bool {
+            assert_eq!(owner, 23);
+            self.0.lock().unwrap().push(cmd.into());
+            send("fixed tutorial hint"); true
+        }
+    }
+    let now = unix_now()+1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let command = "/inspectgame en tutorial";
+    let bot = Inspection(Mutex::new(Vec::new()));
+    let transport = FakeTransport {
+        batches:Mutex::new(VecDeque::from([vec![msg(1,23,23,"private",now-1000,command)],vec![
+            msg(2,23,23,"group",now,command), msg(3,27,27,"private",now,command),
+            msg(4,23,23,"private",now-1000,command), msg(5,23,23,"private",now,command),
+            msg(5,23,23,"private",now,command), // delivery replay cannot start another capture
+        ]])),
+        polls: Mutex::new(vec![]), replies: Mutex::new(vec![]), stop:stop.clone(),
+    };
+    run_loop(&transport,&BTreeSet::from([23]),Some(&FakeControl::default()),&stop,Some(&bot)).unwrap();
+    assert_eq!(*bot.0.lock().unwrap(), [command]);
+    assert_eq!(*transport.replies.lock().unwrap(),[(23, "fixed tutorial hint".to_owned())]);
+}
+
+#[test]
 fn leased_extension_displays_only_once_during_lease_and_remains_optional() {
     struct Leased(Arc<AtomicBool>);
     impl BotExtension for Leased {

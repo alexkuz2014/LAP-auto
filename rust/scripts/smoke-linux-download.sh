@@ -69,6 +69,19 @@ wrong=0000000000000000000000000000000000000000
 expect_exit 2 bin/lap-auto-linux "--check-build=$wrong"
 expect_exit 2 bin/lap-auto-linux "--check-build=$GITHUB_SHA" --start
 
+# Both read-only tutorial commands must route before Telegram/device setup,
+# including on the ARM64 package with no OCR installed. No user's image needed.
+expect_exit 0 bin/lap-auto-linux --help
+grep -Fq -- '--compare-tutorial BEFORE.png AFTER.png en|ru' stdout
+expect_exit 1 bin/lap-auto-linux --inspect-game-image PRIVATE-FRAME.png en tutorial
+grep -Fq 'обычный локальный файл' stderr
+if grep -Fq 'PRIVATE-FRAME' stderr; then exit 1; fi
+expect_exit 2 bin/lap-auto-linux --compare-tutorial a.png b.png xx
+expect_exit 1 bin/lap-auto-linux --compare-tutorial PRIVATE-FRAME.png b.png en
+grep -Fq 'два обычных локальных PNG' stderr
+if grep -Fq 'PRIVATE-FRAME' stderr; then exit 1; fi
+[[ ! -e home/unexpected-start ]]
+
 expect_exit 0 bin/lap-auto-linux --expedition caravan shard,grain win
 grep -Fq 'Локальный стенд' stdout
 expect_exit 0 bin/lap-auto-linux --expedition covert 244 243 pending
