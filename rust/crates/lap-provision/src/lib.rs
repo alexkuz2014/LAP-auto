@@ -408,6 +408,8 @@ fn extract_archive_kind(reader: impl Read + Seek, destination: &Path, cancel: &A
     archive_root.map(|root| destination.join(root)).ok_or_else(|| err("Official archive had no root directory."))
 }
 
+mod keyboard;
+pub use keyboard::{ManagedKeyboardState, managed_keyboard_state, enable_managed_keyboard};
 mod disk;
 pub use disk::{probe_managed_disk,ManagedDiskSpace};
 mod multi;

@@ -268,6 +268,8 @@ pub(super) fn provision_windows(config: &ProvisionConfig, plan: ProvisionPlan, c
         let java = match java { Some(home) => home, None => ensure_java(config, cancel, progress)? };
         let mut avd=java_command(config,&java,true); avd.args(["create","avd","-n",MANAGED_AVD,"-k",PLAY_IMAGE]);
         wait_child(avd,false,cancel,TOOL_TIMEOUT,true)?;
+        // Only this newly created managed device; reuse never changes user choices.
+        super::keyboard::enable_fresh(config,&runtime)?;
     }
     let verified=runtime_at(&config.sdk_root,&config.avd_root,MANAGED_AVD).ok_or_else(|| err("Official AVD Manager did not create a verified LAP_Auto profile. Existing data was preserved."))?;
     emit(progress,"ready","Official Google Play Android runtime prepared. No Google account sign-in or game installation was performed.");
