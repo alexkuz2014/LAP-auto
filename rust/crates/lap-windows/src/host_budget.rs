@@ -52,6 +52,14 @@ fn physical_memory() -> Option<PhysicalMemory> {
     valid_memory(m.ullTotalPhys, m.ullAvailPhys)
 }
 
+/// Reuse the same validated Win32 probe when planning several AVDs. These
+/// are physical MiB of the whole computer, not memory allocated by LAP.
+#[cfg(windows)]
+pub(super) fn capacity_memory_mib() -> Option<(u32,u32)> {
+    let m = physical_memory()?;
+    Some((u32::try_from(m.total / MIB).ok()?, u32::try_from(m.available / MIB).ok()?))
+}
+
 #[cfg(windows)]
 fn cpu_times() -> Option<CpuTimes> {
     use windows_sys::Win32::Foundation::FILETIME;

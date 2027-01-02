@@ -5,6 +5,8 @@ use crate::{design::{self,Icon},instance_selector::{InstanceCard,InstanceIntent,
 use eframe::egui;
 #[path="multi_telegram.rs"]
 mod group;
+#[path="multi_capacity.rs"]
+mod capacity;
 use lap_core::ControlKey;
 use lap_multi_config::{plan_multi_config,BudgetConfig,HostAssessment,HostCapacity,InstanceSpec,MultiConfig,MultiPlan,MultiSummary,RegistryInput,CONFIG_VERSION};
 use lap_provision::{estimate_managed_avds,plan_managed_avds,probe_managed_disk,provision_managed_avds_with_disk_fallback,ManagedDiskSpace,ManagedAvdAction,ManagedAvdInstance,ManagedAvdPlan,ManagedAvdSpec,ProvisionConfig,ProvisionEvent,ProvisionedRuntime};
@@ -33,7 +35,7 @@ struct Prepared { summary:MultiSummary,rows:Vec<PreparedRow> }
 enum Manual { Frame,Tap(u32,u32),Swipe(u32,u32,u32,u32),Key(ControlKey) }
 enum Work {
     Plan(Vec<ManagedAvdSpec>),
-    Provision{expected:ManagedAvdPlan,host:HostCapacity,manual_disk:Option<u64>,licenses:bool,cancel:Arc<AtomicBool>},
+    Provision{expected:ManagedAvdPlan,manual_host:capacity::Manual,manual_disk:Option<u64>,licenses:bool,cancel:Arc<AtomicBool>},
     Approve(Vec<String>),
     Instance(InstanceIntent,u64),
     Manual(ViewportTicket,Manual),
@@ -42,7 +44,7 @@ enum Work {
     StopAll,Release,Shutdown,
 }
 enum Event {
-    Plan(Result<(ManagedAvdPlan,ManagedDiskSpace),String>),
+    Plan(Result<(ManagedAvdPlan,ManagedDiskSpace,capacity::Measured),String>),
     Progress(ProvisionEvent),
     Prepared(Result<Prepared,String>),
     Registry{snapshot:Option<OwnerSnapshot>,message:String},
@@ -107,10 +109,10 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
             };let _=tx.send(Event::Telegram(state));
         }
         Work::Plan(specs)=>{
-            let result=if active.is_some(){Err("Сначала завершите текущую группу AVD.".into())}else{ProvisionConfig::managed().map_err(msg).and_then(|config|{let disk=probe_managed_disk(&config).map_err(msg)?;let plan=plan_managed_avds(&config,&specs).map_err(msg)?;Ok((plan,disk))})};
+            let result=if active.is_some(){Err("Сначала завершите текущую группу AVD.".into())}else{ProvisionConfig::managed().map_err(msg).and_then(|config|{let disk=probe_managed_disk(&config).map_err(msg)?;let plan=plan_managed_avds(&config,&specs).map_err(msg)?;Ok((plan,disk,capacity::probe()))})};
             let _=tx.send(Event::Plan(result));
         }
-        Work::Provision{expected,host,manual_disk,licenses,cancel}=>{
+        Work::Provision{expected,manual_host,manual_disk,licenses,cancel}=>{
             let result=(||->Result<Prepared,String>{
                 if active.is_some()||builder.is_none(){return Err("Нет проверенного многосеансового backend; загрузка не начата.".into());}
                 let mut config=ProvisionConfig::managed().map_err(msg)?;config.review_licenses=licenses;
@@ -118,7 +120,10 @@ fn worker(rx:Receiver<Work>,tx:Sender<Event>,builder:Option<RegistryBuilder>,gat
                 if !(2..=5).contains(&specs.len()){return Err("Нужно выбрать 2–5 AVD.".into());}
                 let actual=plan_managed_avds(&config,&specs).map_err(msg)?;
                 if actual!=expected{return Err("План изменился на диске. Повторите проверку, ничего не запущено.".into());}
-                if host.ram_mib.is_some_and(|ram|ram<actual.estimate.guest_ram_mb)||host.logical_cpu_cores.is_some_and(|cpu|cpu<actual.estimate.guest_cpu_cores){return Err("Указанные ресурсы хоста меньше бюджета гостевых AVD.".into());}
+                let disk_now=probe_managed_disk(&config).map_err(msg)?;
+                let host=capacity::probe().capacity(manual_host,disk_now.available_gib.or(manual_disk))
+                    .ok_or("Не удалось повторно проверить ОЗУ/CPU. Повторите проверку плана.")?;
+                if !capacity::fits(&host,actual.estimate){return Err("Ресурсов ПК недостаточно для суммарного бюджета группы; подготовка не начата.".into());}
                 let batch=provision_managed_avds_with_disk_fallback(&config,&specs,&cancel,manual_disk,|event|{let _=tx.send(Event::Progress(event));}).map_err(msg)?;
                 if cancel.load(Ordering::Acquire){return Err("Подготовка отменена. Созданные AVD сохранены.".into());}
                 let (plan,view)=config_for(&batch,host)?;prepared=Some((batch,plan));Ok(view)
@@ -190,7 +195,7 @@ struct Display {texture:egui::TextureHandle,width:u32,height:u32}
 pub struct MultiUi {
     available:bool,tx:Sender<Work>,rx:Receiver<Event>,join:Option<JoinHandle<()>>,
     specs:Vec<ManagedAvdSpec>,host_ram:String,host_cpu:String,host_disk:String,
-    plan:Option<ManagedAvdPlan>,disk:Option<ManagedDiskSpace>,prepared:Option<Prepared>,approved:BTreeSet<String>,
+    plan:Option<ManagedAvdPlan>,measured:capacity::Measured,disk:Option<ManagedDiskSpace>,prepared:Option<Prepared>,approved:BTreeSet<String>,
     license:bool,provision_consent:bool,registry_consent:bool,
     cancel:Option<Arc<AtomicBool>>,busy:bool,mutating:bool,stopping:bool,registry_active:bool,
     selector:InstanceSelector,preview_generation:u64,gate:Arc<Mutex<Option<ViewportTicket>>>,display:Option<Display>,drag_start:Option<(u32,u32)>,manual_busy:bool,
@@ -204,7 +209,7 @@ impl MultiUi {
     fn with_runner(builder:Option<RegistryBuilder>,runner:Option<group::Runner>)->Self{
         let telegram_available=runner.is_some();let available=builder.is_some();let (tx,work_rx)=mpsc::channel();let(event_tx,rx)=mpsc::channel();let gate=Arc::new(Mutex::new(None));let worker_gate=gate.clone();
         let join=thread::spawn(move||worker(work_rx,event_tx,builder,worker_gate,runner));
-        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None,telegram:group::Panel::new(telegram_available),telegram_busy:false,telegram_stop:None}
+        Self{available,tx,rx,join:Some(join),specs:vec![default_spec(0),default_spec(1)],host_ram:String::new(),host_cpu:String::new(),host_disk:String::new(),plan:None,measured:capacity::Measured::default(),disk:None,prepared:None,approved:BTreeSet::new(),license:false,provision_consent:false,registry_consent:false,cancel:None,busy:false,mutating:false,stopping:false,registry_active:false,selector:InstanceSelector::default(),preview_generation:0,gate,display:None,drag_start:None,manual_busy:false,stage:String::new(),status:"Проверьте план независимых AVD. Ничего не запущено.".into(),login_request:None,telegram:group::Panel::new(telegram_available),telegram_busy:false,telegram_stop:None}
     }
     pub fn owns_registry(&self)->bool{self.registry_active}
     pub fn telegram_pending_or_running(&self)->bool{self.telegram_busy||self.telegram.running()}
@@ -215,16 +220,16 @@ impl MultiUi {
     fn request_telegram_stop(&self){if let Some(stop)=&self.telegram_stop{stop.store(true,Ordering::Release);}}
     pub fn stop_all(&mut self){self.request_telegram_stop();self.close_preview();self.cancel();if (self.registry_active||self.mutating)&&!self.stopping{self.stopping=true;let _=self.tx.send(Work::StopAll);}}
     fn post(&mut self,work:Work,mutating:bool){if self.busy||self.stopping{return;}if self.tx.send(work).is_ok(){self.busy=true;self.mutating=mutating;}else{self.status="Многосеансовый рабочий поток недоступен.".into();}}
-    fn host(&self)->Result<HostCapacity,()> {
-        let host=HostCapacity{ram_mib:optional(&self.host_ram)?,logical_cpu_cores:optional(&self.host_cpu)?,free_disk_gib:self.disk.as_ref().and_then(|d| d.available_gib).or(self.manual_disk()?)};
-        if host.ram_mib==Some(0)||host.logical_cpu_cores==Some(0){Err(())}else{Ok(host)}
+    fn manual_host(&self)->Option<capacity::Manual>{self.measured.fallback(&self.host_ram,&self.host_cpu)}
+    fn host(&self)->Option<HostCapacity>{
+        self.measured.capacity(self.manual_host()?,self.disk.as_ref().and_then(|d| d.available_gib).or(self.manual_disk().ok()?))
     }
     fn manual_disk(&self)->Result<Option<u64>,()> {
         if self.disk.as_ref().is_some_and(|d|d.available_gib.is_none()){optional(&self.host_disk)}else{Ok(None)}
     }
-    fn invalidate_plan(&mut self){self.plan=None;self.disk=None;self.host_disk.clear();self.license=false;self.provision_consent=false;}
+    fn invalidate_plan(&mut self){self.plan=None;self.measured=Default::default();self.host_ram.clear();self.host_cpu.clear();self.disk=None;self.host_disk.clear();self.license=false;self.provision_consent=false;}
     pub fn drain(&mut self,ctx:&egui::Context){while let Ok(event)=self.rx.try_recv(){match event{
-        Event::Plan(result)=>{self.busy=false;self.mutating=false;self.invalidate_plan();match result{Ok((plan,disk))=>{self.plan=Some(plan);self.disk=Some(disk);self.status="План проверен. Проверьте имена, ресурсы и лицензии.".into();},Err(error)=>self.status=error}}
+        Event::Plan(result)=>{self.busy=false;self.mutating=false;self.invalidate_plan();match result{Ok((plan,disk,measured))=>{self.plan=Some(plan);self.measured=measured;self.disk=Some(disk);self.status="План проверен. Проверьте имена, ресурсы и лицензии.".into();},Err(error)=>self.status=error}}
         Event::Progress(event)=>{self.stage=event.stage.into();self.status=msg(event.message);}
         Event::Prepared(result)=>{self.busy=false;self.mutating=false;self.cancel=None;self.stage.clear();self.provision_consent=false;self.license=false;
             match result{Ok(prepared)=>{self.prepared=Some(prepared);self.approved.clear();self.registry_consent=false;self.status="Отдельные AVD подготовлены. Подтвердите ровно эти экземпляры; при необходимости войдите в каждый отдельно.".into();},Err(error)=>{self.invalidate_plan();self.status=error;}}}
@@ -318,7 +323,7 @@ impl MultiUi {
         }else{
             design::card(ui,|ui|{
                 design::title(ui,Icon::Device,"Количество и ресурсы");
-                let before=self.specs.clone();let host_before=(self.host_ram.clone(),self.host_cpu.clone());
+                let before=self.specs.clone();
                 ui.add_enabled_ui(!self.busy,|ui|{
                     let mut count=self.specs.len();egui::ComboBox::from_id_salt("multi-count").width(ui.available_width()).selected_text(format!("{count} AVD")).show_ui(ui,|ui|for n in 2..=5{ui.selectable_value(&mut count,n,format!("{n} AVD"));});
                     while self.specs.len()<count{self.specs.push(default_spec(self.specs.len()));}self.specs.truncate(count);
@@ -326,23 +331,35 @@ impl MultiUi {
                         design::muted(ui,format!("AVD {} · уникальное имя",i+1));ui.add(egui::TextEdit::singleline(&mut spec.name).char_limit(64).desired_width(ui.available_width()));
                         ui.add(egui::Slider::new(&mut spec.memory_mb,3072..=8192).step_by(256.0).text("MiB RAM"));ui.add(egui::Slider::new(&mut spec.cpu_cores,1..=4).text("vCPU"));
                     });}
-                    ui.collapsing("Ресурсы компьютера · необязательно",|ui|{
-                        design::muted(ui,"Укажите проверенные вами значения, если известны; иначе оценка не является проверкой ПК.");
-                        for (label,field) in [("RAM хоста, MiB",&mut self.host_ram),("Логические CPU",&mut self.host_cpu)]{design::muted(ui,label);ui.add(egui::TextEdit::singleline(field).char_limit(10).desired_width(ui.available_width()));}
-                    });
                 });
-                if before!=self.specs||host_before!=(self.host_ram.clone(),self.host_cpu.clone()){self.invalidate_plan();}
+                if before!=self.specs{self.invalidate_plan();}
                 match estimate_managed_avds(&self.specs){Ok(estimate)=>{
                     design::badge(ui,&format!("{} MiB · {} vCPU",estimate.guest_ram_mb,estimate.guest_cpu_cores),design::ACCENT);
                     design::muted(ui,format!("Рекомендуемый хост: {} MiB RAM, {} логических CPU, ~{} GiB на диске Android (12 на каждый AVD + 10 общих).",estimate.recommended_host_ram_mb,estimate.recommended_host_logical_cores,estimate.estimated_free_disk_gib));
                     design::muted(ui,"Это оценка, не гарантия скорости или совместимости. SDK и образ общие; writable AVD отдельные.");
                 },Err(error)=>design::muted(ui,msg(error))}
-                if design::action(ui,"Проверить план AVD",Icon::Search,true,!self.busy&&self.host().is_ok()&&estimate_managed_avds(&self.specs).is_ok()).clicked(){self.post(Work::Plan(self.specs.clone()),false);}
+                if design::action(ui,"Проверить план AVD",Icon::Search,true,!self.busy&&estimate_managed_avds(&self.specs).is_ok()).clicked(){self.post(Work::Plan(self.specs.clone()),false);}
             });
             if let Some(plan)=self.plan.clone(){
                 design::card(ui,|ui|{
                     design::title(ui,Icon::Check,"План подготовки");
                     let fresh=!plan.sdk_ready||plan.entries.iter().any(|e|matches!(e.action,ManagedAvdAction::CreateFresh));
+                    let measured=self.measured;
+                    if let Some((total,available))=measured.ram {
+                        design::muted(ui,format!("Весь ПК: {available} MiB ОЗУ доступно из {total} MiB."));
+                        if available<plan.estimate.guest_ram_mb {
+                            design::muted(ui,"Сейчас доступно меньше ОЗУ, чем запрошено всеми AVD. Перед одновременным запуском освободите память или уменьшите группу.");
+                        }
+                    }else{
+                        design::muted(ui,"ОЗУ ПК не измерено. Укажите общий объём физической памяти.");
+                        if ui.add_enabled(!self.busy,egui::TextEdit::singleline(&mut self.host_ram).hint_text("ОЗУ ПК, MiB · вручную").char_limit(10).desired_width(ui.available_width())).changed(){self.provision_consent=false;}
+                    }
+                    if let Some(cpu)=measured.logical_cpu {
+                        design::muted(ui,format!("Доступно LAP логических CPU: {cpu}. Это не процент загрузки."));
+                    }else{
+                        design::muted(ui,"Не удалось измерить число логических CPU, доступных LAP.");
+                        if ui.add_enabled(!self.busy,egui::TextEdit::singleline(&mut self.host_cpu).hint_text("Логические CPU · вручную").char_limit(10).desired_width(ui.available_width())).changed(){self.provision_consent=false;}
+                    }
                     if let Some(disk)=&self.disk {
                         if let Some(gib)=disk.available_gib {
                             design::muted(ui,format!("Свободно на диске Android ({}): {} GiB. Повторно проверим перед подготовкой.",disk.volume,gib));
@@ -364,10 +381,10 @@ impl MultiUi {
                         if plan.requires_license_review{ui.hyperlink_to("Условия лицензии Android SDK","https://developer.android.com/studio/#command-tools");ui.checkbox(&mut self.license,"Я прочитал и принимаю условия загрузки SDK, дополнительные лицензии проверю в официальной консоли.");}
                         ui.checkbox(&mut self.provision_consent,"Подтверждаю подготовку именно этих независимых AVD и необходимые локальные загрузки. Существующие данные не стираются.");
                     });
-                    let host=self.host().ok();let enough=host.is_some_and(|h|!h.ram_mib.is_some_and(|ram|ram<plan.estimate.guest_ram_mb)&&!h.logical_cpu_cores.is_some_and(|cpu|cpu<plan.estimate.guest_cpu_cores)&&(!fresh||h.free_disk_gib.is_some_and(|d|d>=u64::from(plan.estimate.estimated_free_disk_gib))));
-                    if !enough{design::muted(ui,"Недостаточно ресурсов или не указано свободное место. Проверьте компьютер и повторите проверку плана.");}
+                    let host=self.host();let enough=host.is_some_and(|h|capacity::fits(&h,plan.estimate)&&(!fresh||h.free_disk_gib.is_some_and(|d|d>=u64::from(plan.estimate.estimated_free_disk_gib))));
+                    if !enough{design::muted(ui,"Бюджет группы не подтверждён: проверьте ОЗУ, число CPU и место на диске Android.");}
                     let ready=!conflict&&enough&&(!plan.requires_license_review||self.license)&&self.provision_consent&&self.available&&can_mutate&&!self.busy;
-                    if design::action(ui,"Подготовить отдельные AVD",Icon::Download,true,ready).clicked(){if let Some(host)=host{let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());self.post(Work::Provision{expected:plan,host,manual_disk:self.manual_disk().ok().flatten(),licenses:self.license,cancel},true);}}
+                    if design::action(ui,"Подготовить отдельные AVD",Icon::Download,true,ready).clicked(){if let Some(manual_host)=self.manual_host(){let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());self.post(Work::Provision{expected:plan,manual_host,manual_disk:self.manual_disk().ok().flatten(),licenses:self.license,cancel},true);}}
                 });
             }
         }
@@ -389,7 +406,7 @@ mod tests{
         let estimate=estimate_managed_avds(&ui.specs).unwrap();
         // Even a direct worker request cannot install when the trusted factory is absent.
         let expected=ManagedAvdPlan{entries:vec![],sdk_ready:false,requires_license_review:true,needs_java_bootstrap:true,estimate};
-        ui.tx.send(Work::Provision{expected,host:HostCapacity::default(),manual_disk:None,licenses:true,cancel:Arc::new(AtomicBool::new(false))}).unwrap();
+        ui.tx.send(Work::Provision{expected,manual_host:Default::default(),manual_disk:None,licenses:true,cancel:Arc::new(AtomicBool::new(false))}).unwrap();
         assert!(matches!(ui.rx.recv_timeout(std::time::Duration::from_secs(2)),Ok(Event::Prepared(Err(error))) if error.contains("backend")));
     }
     #[test]fn local_preview_ticket_gate_exact(){let a=ViewportTicket{target:InstanceId::parse("device-1").unwrap(),epoch:1};let b=ViewportTicket{target:InstanceId::parse("device-2").unwrap(),epoch:1};let gate=Mutex::new(Some(a.clone()));assert!(permit(&gate,&a));assert!(!permit(&gate,&b));*gate.lock().unwrap()=None;assert!(!permit(&gate,&a));}
@@ -410,27 +427,42 @@ mod tests{
             for pressed in [true,false]{frame(p,vec![egui::Event::PointerMoved(at),
                 egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
         };
-        let request_plan=|p:&mut MultiUi, measured:Option<u64>|{
+        let request_plan=|p:&mut MultiUi, measured:Option<u64>, pc:capacity::Measured|{
             click(p,"Проверить план AVD");
             let Work::Plan(specs)=requests.try_recv().unwrap()else{panic!("not a plan")};
             let estimate=estimate_managed_avds(&specs).unwrap();
             let entries=specs.into_iter().map(|spec|lap_provision::ManagedAvdPlanEntry{spec,action:ManagedAvdAction::CreateFresh}).collect();
             responses.send(Event::Plan(Ok((ManagedAvdPlan{entries,estimate,sdk_ready:true,requires_license_review:false,needs_java_bootstrap:false},
-                ManagedDiskSpace{volume:"D:".into(),available_gib:measured})))).unwrap();
+                ManagedDiskSpace{volume:"D:".into(),available_gib:measured},pc)))).unwrap();
             p.drain(&ctx);
         };
-        request_plan(&mut panel,Some(12));panel.provision_consent=true;
+        let pc=capacity::Measured{ram:Some((32768,16384)),logical_cpu:Some(8)};
+        request_plan(&mut panel,Some(12),pc);panel.provision_consent=true;
         panel.host_disk="999".into(); // a stale manual value cannot bypass a real low-space result
         click(&mut panel,"Подготовить отдельные AVD");assert!(requests.try_recv().is_err());
-        request_plan(&mut panel,None);panel.provision_consent=true;
+        request_plan(&mut panel,None,pc);panel.provision_consent=true;
         click(&mut panel,"Подготовить отдельные AVD");assert!(requests.try_recv().is_err());
         panel.host_disk="38".into();
         click(&mut panel,"Подготовить отдельные AVD");
         assert!(matches!(requests.try_recv(),Ok(Work::Provision{manual_disk:Some(38),..})));
         panel.busy=false;panel.mutating=false;
-        request_plan(&mut panel,Some(45));panel.provision_consent=true;
+        request_plan(&mut panel,Some(45),pc);panel.provision_consent=true;
         click(&mut panel,"Подготовить отдельные AVD");
-        assert!(matches!(requests.try_recv(),Ok(Work::Provision{manual_disk:None,host,..}) if host.free_disk_gib==Some(45)));
+        assert!(matches!(requests.try_recv(),Ok(Work::Provision{manual_disk:None,manual_host,..}) if manual_host==Default::default()));
+        panel.busy=false;panel.mutating=false;
+        for weak in [capacity::Measured{ram:Some((4096,2048)),..pc},capacity::Measured{logical_cpu:Some(2),..pc}] {
+            request_plan(&mut panel,Some(45),weak);panel.provision_consent=true;
+            panel.host_ram="99999".into();panel.host_cpu="99".into();
+            click(&mut panel,"Подготовить отдельные AVD");assert!(requests.try_recv().is_err());
+        }
+        request_plan(&mut panel,Some(45),capacity::Measured{ram:Some((32768,256)),logical_cpu:None});
+        panel.provision_consent=true;click(&mut panel,"Подготовить отдельные AVD");assert!(requests.try_recv().is_err());
+        panel.host_cpu="8".into();panel.provision_consent=true;
+        let low_headroom=frame(&mut panel,vec![]).shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Сейчас доступно меньше ОЗУ")));
+        assert!(low_headroom); // available memory is a warning, not installed capacity
+        click(&mut panel,"Подготовить отдельные AVD");
+        assert!(matches!(requests.try_recv(),Ok(Work::Provision{manual_host,..}) if capacity::Measured{logical_cpu:None,..pc}.capacity(manual_host,Some(45)).unwrap().logical_cpu_cores==Some(8)
+            && capacity::Measured::default().capacity(manual_host,Some(45)).is_none()));
     }
     #[test]fn narrow_multi_configuration_renders_without_runtime_or_network(){let mut panel=MultiUi::new(None);let ctx=egui::Context::default();design::configure(&ctx);for count in [2,5]{while panel.specs.len()<count{panel.specs.push(default_spec(panel.specs.len()));}let mut used=(0.0_f32,0.0_f32);let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(360.,800.))),..Default::default()},|ctx|{egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(14))).show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{let available=ui.available_width();ui.set_min_width(available);panel.draw(ui,ctx,true);used=(available,ui.min_rect().width());});});});assert!(!output.shapes.is_empty());assert!(used.0.is_finite()&&used.1<=used.0+4.0,"{} overflows: {:?}",count,used);}}
 }
