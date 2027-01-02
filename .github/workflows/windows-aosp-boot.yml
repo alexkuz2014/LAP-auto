@@ -2,7 +2,7 @@ name: Real Windows credential-free Android boot
 on:
   workflow_dispatch:
   push:
-    branches: ["qa/windows-headless-lifecycle-jan02"]
+    branches: ["qa/windows-headless-helper-difference-jan02"]
 permissions: { contents: read }
 jobs:
   boot:

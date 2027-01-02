@@ -1076,6 +1076,14 @@ impl ManagedEmulator {
         #[cfg(windows)]
         let root = windows_discovery_root(&root,self.config.headless)?;
         let mut command = self.launch_command(&executable, &root, avd_root.as_deref());
+        // A/B diagnostic on a disposable hosted AOSP only. This is not a
+        // supported disabling switch and is never a product recommendation.
+        #[cfg(windows)]
+        if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true") && std::env::var("LAP_DISPOSABLE_BOOT_CI").as_deref()==Ok("1") && self.config.headless && self.config.avd_name=="LAP_Smoke" {
+            let missing=root.join("qa-absent-adb.exe");
+            if fs::symlink_metadata(&missing).is_ok(){return Err(err("Expected deliberately absent diagnostic path."));}
+            command.arg("-adb-path").arg(missing);
+        }
         if let Some(resources)=self.resources { append_resource_args(&mut command,resources)?; }
         let strict = self.registry_identity.is_some();
         // A visible single-instance sign-in is deliberately local-only. It
