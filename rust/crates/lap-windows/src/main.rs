@@ -7,6 +7,7 @@ mod field_ui;
 mod home_ui;
 mod login_repaint;
 mod login_ui;
+mod host_budget;
 mod expedition_ui;
 mod world_plan_ui;
 use lap_field_guide::reader::Language as GameLanguage;
@@ -542,6 +543,7 @@ struct LapApp {
     setup_open: bool,
     next_visible_graphics: VisibleGraphics,
     keyboard: login_ui::KeyboardUi,
+    host_budget: host_budget::HostBudgetUi,
     last_launch_headless: Option<bool>,
     telegram_open: bool,
     advanced_open: bool,
@@ -632,7 +634,7 @@ impl LapApp {
         };
         Self {
             dev, incident: Incident::default(), attempt: 0, detail: None, support_feedback: support_ui::Feedback::default(),
-            guide:Default::default(),setup_open: false,keyboard:Default::default(),next_visible_graphics:VisibleGraphics::Auto,last_launch_headless:None,telegram_open:false,advanced_open:false,
+            guide:Default::default(),setup_open: false,keyboard:Default::default(),host_budget:Default::default(),next_visible_graphics:VisibleGraphics::Auto,last_launch_headless:None,telegram_open:false,advanced_open:false,
             tab: Tab::Overview, multi_view:false,multi:MultiUi::new(multi_ui::production_builder()),local_ui, local_session, link_ui:LinkUi::default(), local_worker, local_join, background:BackgroundPolicy::default(),tray:None,stop_requested:false,launch_cancel:None, setup: SetupState::Unknown,
             setup_message: "Проверьте установленный Android SDK или подготовьте управляемую среду.".into(),
             setup_stage: String::new(), java_found: false, license_review: false,
