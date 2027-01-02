@@ -50,23 +50,22 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/lap-release"
           sha256sum --check --strict SHA256SUMS
-          # Ref creation is atomic and fails if this tag already exists; no force.
-          test "$(gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$BUILD_SHA" --jq .object.sha)" = "$BUILD_SHA"
           test "$(gh api "repos/$REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$BUILD_SHA"
-          cat > RELEASE_NOTES.md <<'NOTES'
-          **Подсказки обучения без записи макросов.** В Windows откройте Настройки → Дополнительные инструменты → Распознавание игры → Проверить по своему снимку (PNG). Выберите язык игры и «Открыть и разобрать PNG». Общий режим сам ищет поддерживаемые признаки; «Обучение» ограничивает поиск ими. Проверены русская реплика доктора, задача «Забрать лекарство» с 0/3 и состояние пустых полок, таймер процедур Селии, а на английском — карточка таверны 1/1 с доступной наградой. Нераспознанный кадр не завершает урок, счётчик или надпись Claim не означает полученную награду. На ширине 320 и 360 px подтверждены реплика доктора, обе подсказки у лекарств и англоязычная карточка таверны. Для Селии проверен исходный кадр 520×1054, не уменьшенный. Поддержка зависит от языка, чёткости и вида экрана; это не автоматическое прохождение сюжета.
-          
-          **Отдельные профили.** В приватном просмотре выбранного AVD кнопка «Распознать экран» разбирает один свежий кадр только этой сессии. Переход на другой профиль отменяет старую подсказку. В мастере 2–5 AVD измеряются общая и доступная память ПК и доступные логические CPU; проверка повторяется перед подготовкой. Это планирование, не гарантия одновременного запуска 2–5 гостей.
-          
-          **Linux и Telegram.** `lap-auto-linux --compare-tutorial BEFORE.png AFTER.png ru` показывает, тот же это тип подсказки, другой или неизвестно. В разрешённой приватной сессии `/inspectgame ru tutorial` присылает только фиксированную подсказку без скриншота, произвольного OCR или игровых нажатий. Telegram не нужен для локального разбора на Windows. [Проверка приватного маршрута и CLI на настоящих кадрах](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255818339/job/164923339479). [Клики Windows и распознавание настоящих RU/EN PNG комплектным OCR](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255913576/job/164923634021).
-          
-          **Обновление.** Сохраните важный временный план, если он открыт, закройте Android обычным способом и распакуйте весь ZIP в отдельную папку. Удалять AVD/аккаунт или заново ставить SDK не нужно. Клавиатура и диагностика рендера/нагрузки из предыдущего релиза сохранены. Экспериментальный Windows headless backend не включён: выход QEMU не доказывает штатное завершение всех помощников или сохранение после холодного старта. Google-аккаунт или живой игровой аккаунт в этих проверках не использовались.
-          
-          [Исходный коммит](https://github.com/alexkuz2014/LAP-auto/commit/f6be2087dd288fbacd8e1b365a6d033ab610c54b) · [Нативные сборки всех трёх платформ](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255814861) · [Windows и Linux CI](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255814841) · [Разбор PNG точным исходным коммитом](https://github.com/alexkuz2014/LAP-auto/actions/runs/53255913576/job/164923634021). Контрольные суммы трёх ZIP находятся в SHA256SUMS. На Linux, если архиватор не сохранил атрибуты, выполните: chmod u+x lap-auto-linux lap-multi-check.
-          NOTES
-          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --prerelease --title "LAP-auto 0.2.0 Preview — Windows / Linux f6be208" --notes-file RELEASE_NOTES.md LAP-auto-Windows-x64-f6be208.zip LAP-auto-Linux-x64-f6be208.zip LAP-auto-Linux-arm64-f6be208.zip SHA256SUMS
-          gh release view "$RELEASE_TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true and .isPrerelease == true and ([.assets[].name]|sort) == ["LAP-auto-Linux-arm64-f6be208.zip","LAP-auto-Linux-x64-f6be208.zip","LAP-auto-Windows-x64-f6be208.zip","SHA256SUMS"] and any(.assets[]; .name == "LAP-auto-Windows-x64-f6be208.zip" and .size == 12243572) and any(.assets[]; .name == "LAP-auto-Linux-x64-f6be208.zip" and .size == 4129237) and any(.assets[]; .name == "LAP-auto-Linux-arm64-f6be208.zip" and .size == 4090363)' >/dev/null
-          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease
+          rid=507290868
+          gh api "repos/$REPO/releases/$rid" > "$RUNNER_TEMP/lap-release.json"
+          jq -e --arg tag "$RELEASE_TAG" --argjson rid "$rid" '.id == $rid and .tag_name == $tag and .prerelease == true and (.assets | length) == 4' "$RUNNER_TEMP/lap-release.json" >/dev/null
+          while read -r hash file; do
+            want_bytes=$(stat -c %s "$file")
+            jq -e --arg f "$file" --arg sum "sha256:$hash" --arg bytes "$want_bytes" '.assets | map(select(.name==$f and .state=="uploaded" and .digest==$sum and (.size|tostring)==$bytes)) | length == 1' "$RUNNER_TEMP/lap-release.json" >/dev/null
+          done < <(sha256sum LAP-auto-*.zip SHA256SUMS)
+          if jq -e ".draft" "$RUNNER_TEMP/lap-release.json" >/dev/null; then
+            for attempt in 1 2 3; do
+              gh api -X PATCH "repos/$REPO/releases/$rid" -F draft=false -F prerelease=true > /dev/null || true
+              if gh api "repos/$REPO/releases/$rid" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null; then break; fi
+              sleep 3
+            done
+          fi
+          gh api "repos/$REPO/releases/$rid" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null
       - name: Verify served release downloads by tag and compare every byte
         shell: bash
         run: |
